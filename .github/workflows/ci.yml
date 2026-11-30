@@ -90,7 +90,8 @@ jobs:
             -e POSTGRES_HOST_AUTH_METHOD=trust \
             --mount "type=bind,source=$RUNNER_TEMP/source-grants-socket,target=/fixture-socket" \
             "postgres:${{ matrix.postgres }}" \
-            -c listen_addresses= -c unix_socket_directories=/fixture-socket
+            -c listen_addresses= \
+            -c unix_socket_directories=/var/run/postgresql,/fixture-socket
           for attempt in $(seq 1 40); do
             if docker logs cockpit-source-grants 2>&1 | grep -q 'PostgreSQL init process complete' && \
               docker exec cockpit-source-grants pg_isready -h /fixture-socket -U fixture_admin -d cockpit_grants_fixture_ci; then
