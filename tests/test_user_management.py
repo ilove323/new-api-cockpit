@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from new_api_cockpit import user_management as manage
+from new_api_cockpit import auth, user_pat
 from new_api_cockpit.app import app
 
 
@@ -106,6 +107,87 @@ class UserManagementTest(unittest.TestCase):
                 with self.assertRaises(manage.Forbidden):
                     manage.call_api(self.user, owner, path, credential="member-session")
             self.assertEqual(opener.open.call_count, 1)
+
+    def test_all_cross_user_key_actions_use_owner_pat_and_keep_required_scopes(self):
+        """Real adapter; the requesting admin's PAT never becomes the KEY owner."""
+        owner_pat = "nap_" + "O" * 43
+        supplied = user_pat.RequestCredential(
+            "nap_" + "A" * 43,
+            auth.VerifiedPat(
+                self.operator,
+                frozenset(
+                    {"profile:read", "api_key:read", "api_key:write", "api_key:reveal"}
+                ),
+            ),
+        )
+        cases = (
+            ("detail", {}, ["api_key:read"]),
+            ("create", {"name": "new", "group": "b"}, ["api_key:write"]),
+            ("edit", {"name": "renamed"}, ["api_key:read", "api_key:write"]),
+            ("enable", {}, ["api_key:read", "api_key:write"]),
+            ("disable", {}, ["api_key:read", "api_key:write"]),
+            ("delete", {}, ["api_key:write"]),
+            ("reveal", {}, ["api_key:reveal"]),
+            ("group", {"group": "b"}, ["api_key:read", "api_key:write"]),
+        )
+
+        def response(req, **_kwargs):
+            data = (
+                {"key": "synthetic-model-key"}
+                if req.selector.endswith("/key")
+                else self.token
+                if req.get_method() == "GET"
+                else None
+            )
+            result = MagicMock()
+            result.__enter__.return_value.read.return_value = json.dumps(
+                {"success": True, "data": data}
+            ).encode()
+            return result
+
+        for action, changes, scopes in cases:
+            opener = MagicMock()
+            opener.open.side_effect = response
+            with (
+                self.subTest(action=action),
+                patch.object(manage, "actor", return_value=self.operator),
+                patch.object(manage, "target", return_value=self.user),
+                patch.object(manage, "token_owner", return_value=(self.user, 3)),
+                patch.object(manage, "selectable_groups", return_value=["a", "b"]),
+                patch.object(manage, "validate_group"),
+                patch.object(user_pat, "configured", return_value=True),
+                patch.object(
+                    user_pat, "get_user_pat", return_value=owner_pat
+                ) as resolve,
+                patch.object(manage, "owner_pat") as legacy,
+                patch.object(
+                    manage.urllib.request, "build_opener", return_value=opener
+                ),
+            ):
+                if action == "detail":
+                    manage.detail("admin", "token", 3, pat_credential=supplied)
+                else:
+                    manage._perform(
+                        self.operator,
+                        "token",
+                        2 if action == "create" else 3,
+                        action,
+                        changes,
+                        pat_credential=supplied,
+                    )
+                self.assertEqual(resolve.call_count, len(scopes))
+                for call, scope in zip(resolve.call_args_list, scopes, strict=True):
+                    self.assertEqual(call.args, (self.user, {scope}))
+                    self.assertEqual(
+                        call.kwargs, {"actor_id": self.operator["id"], "supplied": None}
+                    )
+                for call in opener.open.call_args_list:
+                    req = call.args[0]
+                    self.assertEqual(
+                        req.get_header("Authorization"), "Bearer " + owner_pat
+                    )
+                    self.assertEqual(req.get_header("New-api-user"), "2")
+                legacy.assert_not_called()
 
     def test_member_token_edit_retains_audit_and_preserves_quota_with_own_session(self):
         conn = MagicMock()

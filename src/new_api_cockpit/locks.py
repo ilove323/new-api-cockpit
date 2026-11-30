@@ -21,3 +21,7 @@ INTELLIGENCE_NAMESPACE = 90216326
 # Image requests use session locks on dedicated connections, never a pool.
 IMAGE_STUDIO_USER_NAMESPACE = 90216327
 IMAGE_STUDIO_SLOT_NAMESPACE = 90216328
+
+# A dedicated connection holds this session lock across pending/source/active
+# commits. The second int32 key hashes the stable source instance and user ID.
+USER_PAT_NAMESPACE = 90216329

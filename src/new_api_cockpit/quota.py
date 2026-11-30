@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 import psycopg
 from psycopg.rows import dict_row
 
-from new_api_cockpit import operation_records
+from new_api_cockpit import user_pat, operation_records
+from new_api_cockpit.integrations.new_api.account import NoRedirect
 
 
 QUOTA_PER_YUAN = Decimal("500000")
@@ -100,17 +101,34 @@ def validate_request(body):
     return ids, mode, int(units), amount
 
 
-def _operator(conn, username):
+def _operator(conn, username, *, pat_credential=None, require_pat=True):
+    scoped = user_pat.configured() or pat_credential is not None
     row = conn.execute(
-        """SELECT id,role,status,access_token FROM users
-           WHERE username=%s AND deleted_at IS NULL LIMIT 1""",
+        (
+            "SELECT id,username,role,status FROM users"
+            if scoped
+            else "SELECT id,username,role,status,access_token FROM users"
+        )
+        + " WHERE username=%s AND deleted_at IS NULL LIMIT 1",
         (username,),
     ).fetchone()
     if not row or row["role"] < 10 or row["status"] != 1:
         raise QuotaError("管理员账号已失效，请重新登录。")
-    if not row["access_token"]:
+    if scoped and require_pat:
+        return with_user_pat(row, supplied=pat_credential)
+    if not scoped and not row["access_token"]:
         raise QuotaError("当前管理员尚未生成 New API PAT，无法通过官方接口调整额度。")
     return row
+
+
+def with_user_pat(operator, *, supplied=None):
+    try:
+        value = user_pat.get_user_pat(
+            operator, {"user:write"}, actor_id=operator["id"], supplied=supplied
+        )
+    except user_pat.CredentialError as exc:
+        raise QuotaError(str(exc)) from None
+    return {**operator, "access_token": value}
 
 
 def _targets(conn, ids, operator):
@@ -129,10 +147,12 @@ def _targets(conn, ids, operator):
     return by_id
 
 
-def preview(username, body):
+def preview(username, body, *, pat_credential=None):
     ids, mode, units, amount = validate_request(body)
     with connect() as conn:
-        operator = _operator(conn, username)
+        operator = _operator(
+            conn, username, pat_credential=pat_credential, require_pat=False
+        )
         targets = _targets(conn, ids, operator)
     delta = units if mode == "add" else -units
     return {
@@ -170,7 +190,9 @@ def _call_manage(operator, user_id, mode, units):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.build_opener(NoRedirect()).open(
+            request, timeout=15
+        ) as response:
             result = json.load(response)
     except urllib.error.HTTPError as exc:
         raise QuotaRequestUncertain(
@@ -185,14 +207,13 @@ def _call_manage(operator, user_id, mode, units):
             "New API 响应无效，操作结果不明确，请先核对额度和审计日志。"
         )
     if not result["success"]:
-        message = result.get("message", "未知错误")
-        raise QuotaError(f"New API 拒绝了调整：{str(message)[:180]}")
+        raise QuotaError("New API 拒绝了调整，请核对用户权限及额度限制。")
 
 
-def apply(username, body):
+def apply(username, body, *, pat_credential=None):
     ids, mode, units, amount = validate_request(body)
     with connect() as conn:
-        operator = _operator(conn, username)
+        operator = _operator(conn, username, pat_credential=pat_credential)
         targets = _targets(conn, ids, operator)
     operation_id = operation_records.begin_quota(
         operator, username, targets, ids, mode, units

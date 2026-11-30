@@ -38,7 +38,7 @@
 
 ## 构建与打包
 
-Dockerfile 增加独立 Node 构建阶段：按 `vsix/package-lock.json` 安装构建依赖，从 `vsix/` 源码打包 VSIX，再生成安装包清单。Python 运行阶段只复制 VSIX 和清单，不带 Node、源码测试或 node_modules。
+Dockerfile 使用独立 Node 构建阶段：按 `vsix/package-lock.json` 安装构建依赖，从 `vsix/` 源码打包 VSIX，再生成安装包清单。Python 运行阶段只复制 VSIX 和清单，不带 Node、源码测试或 node_modules。
 清单与安装包一起进入 Python 包的 `bundled_clients/` 数据目录。运行时校验大小、SHA-256 和包内版本/扩展标识；包缺失或损坏时隐藏下载按钮，下载接口返回 404，不跳到外部地址或发送 HTML 假装安装包。
 构建失败会终止镜像构建，不会静默生成一个缺少插件的正式镜像。不新增数据库表、迁移、后台下载任务或 Nginx 路由。
 

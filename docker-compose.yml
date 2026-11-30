@@ -85,6 +85,7 @@ services:
     env_file: .env
     environment:
       COCKPIT_PROCESS_ROLE: image
+      COCKPIT_PAT_ENCRYPTION_KEY: ""
       IMAGE_STUDIO_REDIS_URL: ${IMAGE_STUDIO_REDIS_URL:-redis://image-studio-receipts:6379/0}
     command: [gunicorn, --bind, "0.0.0.0:8000", --worker-class, gthread, --workers, "2", --threads, "1", --timeout, "360", --access-logfile, "-", "new_api_cockpit.app:app"]
     ports:

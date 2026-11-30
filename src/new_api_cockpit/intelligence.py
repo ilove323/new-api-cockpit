@@ -18,7 +18,7 @@ import traceback
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import balance, quota, user_management as management
+from . import balance, quota, user_management as management, user_pat
 from .locks import INTELLIGENCE_NAMESPACE
 from .intelligence_stream import DrawingStream
 
@@ -391,7 +391,7 @@ def _usable_token(token):
         )
 
 
-def test_key(operator, choice, *, credential=None):
+def test_key(operator, choice, *, credential=None, pat_credential=None):
     """Keep the dedicated KEY; preserve existing quota/expiry/status/IP settings."""
     token_id = _find_token(operator["id"])
     changes = dict(
@@ -405,16 +405,28 @@ def test_key(operator, choice, *, credential=None):
     def write(object_id, body):
         if operator["role"] >= 10:
             return management.single_action(
-                operator["username"], "token", object_id, body
+                operator["username"],
+                "token",
+                object_id,
+                body,
+                **(
+                    {"pat_credential": pat_credential}
+                    if pat_credential is not None
+                    else {}
+                ),
             )
         return management.self_token_action(operator, object_id, body, credential)
 
-    def read(path, **kwargs):
+    def read(path, scope, **kwargs):
         if operator["role"] < 10:
             if not credential:
                 raise management.Forbidden("缺少当前用户登录会话。")
             kwargs["credential"] = credential
-        return management.call_api(operator, operator["id"], path, **kwargs)
+        elif pat_credential is not None:
+            kwargs["pat_credential"] = pat_credential
+        return management.call_api(
+            operator, operator["id"], path, required_scope=scope, **kwargs
+        )
 
     def owned(token):
         if (
@@ -444,7 +456,7 @@ def test_key(operator, choice, *, credential=None):
             raise management.Uncertain(
                 "测试 KEY 创建结果无法确认，请在 New API 令牌页面核对；未自动重试。"
             )
-    token = owned(read(f"/api/token/{token_id}"))
+    token = owned(read(f"/api/token/{token_id}", "api_key:read"))
     if token.get("name") != KEY_NAME:
         raise management.Conflict("测试 KEY 已被重命名，请重新核对；尚未发起模型请求。")
     if any(
@@ -453,7 +465,7 @@ def test_key(operator, choice, *, credential=None):
         if key != "auto_groups"
     ) or token.get("auto_groups"):
         write(token_id, {"action": "edit", "changes": changes})
-    token = owned(read(f"/api/token/{token_id}"))
+    token = owned(read(f"/api/token/{token_id}", "api_key:read"))
     if (
         token.get("name") != KEY_NAME
         or any(
@@ -464,7 +476,7 @@ def test_key(operator, choice, *, credential=None):
         or token.get("auto_groups")
     ):
         raise management.Conflict("测试 KEY 配置已变化，请重新核对；尚未发起模型请求。")
-    data = read(f"/api/token/{token_id}/key", method="POST", body={})
+    data = read(f"/api/token/{token_id}/key", "api_key:reveal", method="POST", body={})
     key = data.get("key") if isinstance(data, dict) else None
     # Official /key returns the stored key without sk-. Accept either form,
     # but never a masked key or a caller-supplied channel suffix.
@@ -656,9 +668,13 @@ def run_events(identity, credential, body):
         operator = _operator(identity)
         is_admin = operator["role"] >= 10
         yield {"type": "status", "stage": "key"}
-        key = test_key(
-            operator, choice, **({"credential": credential} if not is_admin else {})
-        )
+        selected = user_pat.for_request(identity, credential) if is_admin else None
+        if selected is not None:
+            key = test_key(operator, choice, pat_credential=selected)
+        elif is_admin:
+            key = test_key(operator, choice)
+        else:
+            key = test_key(operator, choice, credential=credential)
         available = upstream("/v1/models", key, operator["id"])
         if not isinstance(available.get("data"), list) or not any(
             isinstance(row, dict) and row.get("id") == model

@@ -5,7 +5,7 @@ from session_fixture import fixture_identity, session_auth
 import json
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from new_api_cockpit import quota
 from new_api_cockpit.app import app
@@ -194,11 +194,11 @@ class QuotaTest(unittest.TestCase):
             def read(self):
                 return b'{"success":true}'
 
-        with patch.object(
-            quota.urllib.request, "urlopen", return_value=Response()
-        ) as urlopen:
+        opener = Mock()
+        opener.open.return_value = Response()
+        with patch.object(quota.urllib.request, "build_opener", return_value=opener):
             quota._call_manage(self.operator, 2, "subtract", 500000)
-        request = urlopen.call_args.args[0]
+        request = opener.open.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(
             json.loads(request.data),

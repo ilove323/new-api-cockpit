@@ -130,8 +130,14 @@ class MigrationTest(unittest.TestCase):
                     )
                 self.verify(connect)
                 with connect() as conn:
-                    # The new migration is safe to repeat without resetting saved channels.
-                    for migration in MIGRATIONS[10:]:
+                    # Repeat only notification migrations. Later unrelated
+                    # versioned migrations are applied once by the ledger.
+                    for migration in MIGRATIONS:
+                        if migration.name not in {
+                            "011_notification_channels_email.sql",
+                            "012_wecom_webhook.sql",
+                        }:
+                            continue
                         conn.execute(migration.read_text())
                     rows = {
                         r["channel"]: r
@@ -199,7 +205,10 @@ class MigrationTest(unittest.TestCase):
                 conn.execute(
                     "UPDATE notification_settings SET enabled=true,version=3 WHERE channel='wecom_webhook'"
                 )
-                conn.execute(MIGRATIONS[-1].read_text())
+                wecom_migration = next(
+                    p for p in MIGRATIONS if p.name == "012_wecom_webhook.sql"
+                )
+                conn.execute(wecom_migration.read_text())
             self.verify(connect)
             with connect() as conn:
                 self.assertEqual(

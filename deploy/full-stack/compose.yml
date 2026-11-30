@@ -97,7 +97,8 @@ services:
         max-size: 10m
         max-file: '3'
   new-api:
-    image: "${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.40}"
+    # New installs use the verified scoped-PAT baseline; retain existing overrides.
+    image: "${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.47}"
     restart: unless-stopped
     env_file:
     - "./config/new-api.env"

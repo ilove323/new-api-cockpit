@@ -57,6 +57,7 @@ export TEST_SCHEDULE_DATABASE_URL="$MONITOR_DATABASE_URL"
 库名必须是 `cockpit_grants_fixture_` 加独立后缀，连接用户为 `fixture_admin`，
 服务端 `listen_addresses=''`，通过本机 Unix socket 连接。测试在创建表前核对这些条件及 public 下没有旧表，
 再用虚构源表执行真实 PAT 函数和部署授权；结束后删除自己的表与角色。
+CI 对 PostgreSQL 15、16 分别运行该套件，使用无网络容器与独立 Unix socket，不能仅依赖未配置专用变量时的跳过结果。
 通过 Docker 验证时，不发布端口、不加入业务网络，使用独立卷；测试客户端可挂载只读 socket 卷。
 未设置此专用变量时明确跳过，不把普通 `PG*` 或站点连接串当成默认值。
 
