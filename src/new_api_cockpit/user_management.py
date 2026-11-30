@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.request
@@ -18,7 +19,7 @@ import uuid
 import psycopg
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import balance, quota
+from new_api_cockpit import user_pat, balance, quota
 
 
 class ManagementError(ValueError):
@@ -205,13 +206,70 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def call_api(operator, user_id, path, *, method="GET", body=None, credential=None):
-    if credential is None:
+def _allowed_scope(method, path):
+    if re.fullmatch(r"/api/user/[1-9][0-9]*", path) and method == "GET":
+        return "user:read"
+    if (method, path) in {
+        ("POST", "/api/user/"),
+        ("PUT", "/api/user/"),
+        ("POST", "/api/user/manage"),
+    }:
+        return "user:write"
+    if re.fullmatch(r"/api/token/[1-9][0-9]*", path):
+        return {"GET": "api_key:read", "DELETE": "api_key:write"}.get(method)
+    if re.fullmatch(r"/api/token/[1-9][0-9]*/key", path) and method == "POST":
+        return "api_key:reveal"
+    if (method, path) in {
+        ("POST", "/api/token/"),
+        ("PUT", "/api/token/"),
+        ("PUT", "/api/token/?status_only=true"),
+    }:
+        return "api_key:write"
+    return None
+
+
+def call_api(
+    operator,
+    user_id,
+    path,
+    *,
+    method="GET",
+    body=None,
+    credential=None,
+    pat_credential=None,
+    required_scope=None,
+):
+    if credential is None and (pat_credential is not None or user_pat.configured()):
+        if (
+            required_scope is None
+            or _allowed_scope(method, path) != required_scope
+            or (path.startswith("/api/user/") and user_id != operator["id"])
+        ):
+            raise Forbidden("当前凭据不能用于指定的执行用户或管理接口。")
+        subject = (
+            operator
+            if user_id == operator["id"]
+            else target(operator, user_id, enabled=True)
+        )
+        try:
+            pat = user_pat.get_user_pat(
+                subject,
+                {required_scope},
+                actor_id=operator["id"],
+                supplied=pat_credential if user_id == operator["id"] else None,
+            )
+        except user_pat.CredentialError as exc:
+            raise ManagementError(str(exc)) from None
+    elif credential is None:
         pat = owner_pat(operator, user_id)
     else:
         # A dashboard session is only a transport for its owner's token API.
         # Never substitute an administrator PAT or provision a normal-user PAT.
-        if user_id != operator["id"] or not path.startswith("/api/token/"):
+        if (
+            pat_credential is not None
+            or user_id != operator["id"]
+            or not path.startswith("/api/token/")
+        ):
             raise Forbidden("登录会话只能操作本人的令牌。")
         target(operator, user_id, enabled=True)
         pat = credential
@@ -478,16 +536,28 @@ def list_grouped(username, body):
     }
 
 
-def detail(username, kind, target_id):
+def detail(username, kind, target_id, *, pat_credential=None):
     operator = actor(username)
     if kind == "user":
         user = target(operator, target_id)
-        data = call_api(operator, operator["id"], f"/api/user/{user['id']}")
+        data = call_api(
+            operator,
+            operator["id"],
+            f"/api/user/{user['id']}",
+            pat_credential=pat_credential,
+            required_scope="user:read",
+        )
         safe = {k: data.get(k, "") for k in USER_FIELDS}
         safe.update(id=user["id"], status=user["status"], role=user["role"])
     else:
         user, token_id = token_owner(operator, target_id)
-        data = call_api(operator, user["id"], f"/api/token/{token_id}")
+        data = call_api(
+            operator,
+            user["id"],
+            f"/api/token/{token_id}",
+            pat_credential=pat_credential,
+            required_scope="api_key:read",
+        )
         safe = {k: data.get(k) for k in TOKEN_FIELDS}
         safe["user_id"] = user["id"]
         safe["remain_quota_yuan"] = str(
@@ -613,12 +683,22 @@ def _validate_token_fields(changes):
 
 
 def _perform(
-    operator, kind, object_id, action, changes, before=None, *, credential=None
+    operator,
+    kind,
+    object_id,
+    action,
+    changes,
+    before=None,
+    *,
+    credential=None,
+    pat_credential=None,
 ):
-    def api(*args, **kwargs):
+    def api(scope, user_id, path, **kwargs):
         if credential is not None:
             kwargs["credential"] = credential
-        return call_api(*args, **kwargs)
+        if pat_credential is not None:
+            kwargs["pat_credential"] = pat_credential
+        return call_api(operator, user_id, path, required_scope=scope, **kwargs)
 
     if kind == "user":
         if action == "create":
@@ -626,13 +706,15 @@ def _perform(
                 raise Forbidden("新增用户仅允许超级管理员操作。")
             body = dict(changes)
             body["role"] = 1
-            return api(operator, operator["id"], "/api/user/", method="POST", body=body)
+            return api(
+                "user:write", operator["id"], "/api/user/", method="POST", body=body
+            )
         user = target(operator, object_id)
         if action in ("enable", "disable", "delete"):
             if user["role"] == 100 and action in ("disable", "delete"):
                 raise Forbidden("不能禁用或删除超级管理员。")
             return api(
-                operator,
+                "user:write",
                 operator["id"],
                 "/api/user/manage",
                 method="POST",
@@ -640,7 +722,7 @@ def _perform(
             )
         if action == "group":
             group = validate_user_group(changes)
-        data = api(operator, operator["id"], f"/api/user/{user['id']}")
+        data = api("user:read", operator["id"], f"/api/user/{user['id']}")
         payload = {k: data.get(k, "") for k in USER_FIELDS}
         payload.update(id=user["id"], role=user["role"])
         if action == "password":
@@ -682,7 +764,9 @@ def _perform(
             payload.update(group=group, role=role)
         else:
             raise ManagementError("用户操作无效。")
-        return api(operator, operator["id"], "/api/user/", method="PUT", body=payload)
+        return api(
+            "user:write", operator["id"], "/api/user/", method="PUT", body=payload
+        )
     user = (
         target(operator, object_id, enabled=True)
         if action == "create"
@@ -708,21 +792,29 @@ def _perform(
         payload = dict(changes)
         payload["remain_quota"] = amount_units(payload.pop("amount_yuan", "0"))
         payload.setdefault("expired_time", -1)
-        return api(operator, user["id"], "/api/token/", method="POST", body=payload)
+        return api(
+            "api_key:write", user["id"], "/api/token/", method="POST", body=payload
+        )
     token_id = positive_id(object_id)
     if action == "reveal":
         data = api(
-            operator, user["id"], f"/api/token/{token_id}/key", method="POST", body={}
+            "api_key:reveal",
+            user["id"],
+            f"/api/token/{token_id}/key",
+            method="POST",
+            body={},
         )
         if not isinstance(data, dict) or not isinstance(data.get("key"), str):
             raise ManagementError("KEY 查看响应无效。")
         return {"key": data["key"]}
     if action == "delete":
-        return api(operator, user["id"], f"/api/token/{token_id}", method="DELETE")
-    data = api(operator, user["id"], f"/api/token/{token_id}")
+        return api(
+            "api_key:write", user["id"], f"/api/token/{token_id}", method="DELETE"
+        )
+    data = api("api_key:read", user["id"], f"/api/token/{token_id}")
     if action in ("enable", "disable"):
         return api(
-            operator,
+            "api_key:write",
             user["id"],
             "/api/token/?status_only=true",
             method="PUT",
@@ -785,7 +877,7 @@ def _perform(
             raise ManagementError("到期时间无效。")
     else:
         raise ManagementError("KEY 操作无效。")
-    result = api(operator, user["id"], "/api/token/", method="PUT", body=payload)
+    result = api("api_key:write", user["id"], "/api/token/", method="PUT", body=payload)
     # Never return upstream key/password/credential-bearing responses.
     return {"updated": True} if result is not None else None
 
@@ -796,12 +888,12 @@ def _audit_ready():
     balance.require_schema()
 
 
-def _record_pat_creation(operator, user):
-    operation_id = uuid.uuid4()
+def _record_pat_creation(operator, user, *, operation_id=None):
+    operation_id = operation_id or uuid.uuid4()
     identity = {"id": user["id"], "username": user["username"]}
     with balance.connect() as conn:
         conn.execute(
-            "INSERT INTO user_management_operations(id,operator_id,operator_name,action,parameters,state,expires_at,confirmed_at,finished_at) VALUES(%s,%s,%s,'user.pat_create',%s,'completed',now(),now(),now())",
+            "INSERT INTO user_management_operations(id,operator_id,operator_name,action,parameters,state,expires_at,confirmed_at,finished_at) VALUES(%s,%s,%s,'user.pat_create',%s,'completed',now(),now(),now()) ON CONFLICT (id) DO NOTHING",
             (
                 operation_id,
                 operator["id"],
@@ -810,7 +902,7 @@ def _record_pat_creation(operator, user):
             ),
         )
         conn.execute(
-            "INSERT INTO user_management_operation_items(operation_id,target_type,target_id,user_id,after_data,state,started_at,finished_at) VALUES(%s,'user',%s,%s,%s,'success',now(),now())",
+            "INSERT INTO user_management_operation_items(operation_id,target_type,target_id,user_id,after_data,state,started_at,finished_at) VALUES(%s,'user',%s,%s,%s,'success',now(),now()) ON CONFLICT (operation_id,target_id) DO NOTHING",
             (
                 operation_id,
                 user["id"],
@@ -828,8 +920,14 @@ def _safe_changes(changes):
     }
 
 
-def single_action(username, kind, object_id, body):
-    return _single_action(actor(username), kind, object_id, body)
+def single_action(username, kind, object_id, body, *, pat_credential=None):
+    return _single_action(
+        actor(username),
+        kind,
+        object_id,
+        body,
+        **({"pat_credential": pat_credential} if pat_credential is not None else {}),
+    )
 
 
 def self_token_action(identity, object_id, body, credential):
@@ -851,7 +949,9 @@ def self_token_action(identity, object_id, body, credential):
     return _single_action(operator, "token", object_id, body, credential=credential)
 
 
-def _single_action(operator, kind, object_id, body, *, credential=None):
+def _single_action(
+    operator, kind, object_id, body, *, credential=None, pat_credential=None
+):
     action = body.get("action")
     changes = body.get("changes", {})
     if not isinstance(changes, dict):
@@ -939,6 +1039,9 @@ def _single_action(operator, kind, object_id, body, *, credential=None):
             action,
             changes,
             **({"credential": credential} if credential is not None else {}),
+            **(
+                {"pat_credential": pat_credential} if pat_credential is not None else {}
+            ),
         )
     except Exception as exc:
         state = (
@@ -1090,7 +1193,7 @@ def preview_group(username, body):
     }
 
 
-def apply_wave(username, operation_id):
+def apply_wave(username, operation_id, *, pat_credential=None):
     operator = actor(username)
     operation_id = uuid.UUID(str(operation_id))
     with balance.connect() as conn:
@@ -1159,6 +1262,11 @@ def apply_wave(username, operation_id):
                 "group",
                 op["parameters"],
                 item["before_data"],
+                **(
+                    {"pat_credential": pat_credential}
+                    if pat_credential is not None
+                    else {}
+                ),
             )
             state, message = "success", ""
         except Exception as exc:

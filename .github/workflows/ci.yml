@@ -68,6 +68,49 @@ jobs:
       - run: npx --yes --package typescript@6.0.3 tsc -p frontend/studio/tsconfig.json
       - run: python -m build
 
+  source-grants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        postgres: ["15", "16"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Start a fresh source-grants fixture without network access
+        run: |
+          mkdir -p "$RUNNER_TEMP/source-grants-socket"
+          chmod 777 "$RUNNER_TEMP/source-grants-socket"
+          docker run -d --name cockpit-source-grants --network none \
+            -e POSTGRES_USER=fixture_admin \
+            -e POSTGRES_DB=cockpit_grants_fixture_ci \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            --mount "type=bind,source=$RUNNER_TEMP/source-grants-socket,target=/fixture-socket" \
+            "postgres:${{ matrix.postgres }}" \
+            -c listen_addresses= \
+            -c unix_socket_directories=/var/run/postgresql,/fixture-socket
+          for attempt in $(seq 1 40); do
+            if docker logs cockpit-source-grants 2>&1 | grep -q 'PostgreSQL init process complete' && \
+              docker exec cockpit-source-grants pg_isready -h /fixture-socket -U fixture_admin -d cockpit_grants_fixture_ci; then
+              break
+            fi
+            sleep 1
+          done
+          docker logs cockpit-source-grants 2>&1 | grep -q 'PostgreSQL init process complete'
+          docker exec cockpit-source-grants pg_isready -h /fixture-socket -U fixture_admin -d cockpit_grants_fixture_ci
+      - name: Verify actual source function and reader privileges
+        run: |
+          TEST_SOURCE_GRANTS_DATABASE_URL="host=$RUNNER_TEMP/source-grants-socket user=fixture_admin dbname=cockpit_grants_fixture_ci" \
+            python -m unittest discover -s tests -p test_source_grants_database.py -v
+      - name: Remove only the disposable fixture
+        if: always()
+        run: |
+          docker logs cockpit-source-grants || true
+          docker rm -f -v cockpit-source-grants || true
+
   vsix:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -9,7 +9,7 @@
 - [已有 New API 接入](existing-installation.md)：复用现有数据库/网络，安装 Cockpit 的配置与反向代理。
 - [New API 兼容范围](compatibility.md)：数据库字段、JWT 登录接口及已核对的网关版本。
 - [升级、备份与回退](upgrading.md)：迁移、密钥与数据备份，以及聊天存储的版本兼容。
-- [版本发布与镜像](releasing.md)、[变更记录](../CHANGELOG.md)。
+- [版本发布与镜像](releasing.md)；版本差异见 [GitHub Releases](https://github.com/ilove323/new-api-cockpit/releases)。
 
 ## 功能说明
 
@@ -25,6 +25,6 @@
 
 - [贡献与验证](../CONTRIBUTING.md)：离线回归、隔离数据库、可选浏览器验证和打包。
 - [整体架构](architecture.md)、[界面规范](ui.md)、[性能机制](performance.md)、[工作站源码维护](image-studio-sources.md)。
-- [聊天开发说明](chat-internals.md)：当前 HTTP、存储、协议、文件/联网、个人上下文和前端约束；不再维护分期设计稿。
+- [聊天开发说明](chat-internals.md)：HTTP、存储、协议、文件/联网、个人上下文和前端约束。
 
 具体服务器地址、账号、凭据、部署操作和一次性数据处理不写入公共文档，应保存在部署方管理的受保护记录中。

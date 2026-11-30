@@ -59,10 +59,11 @@ chmod 600 .env docker-compose.yml release-tag.txt
 | `NEW_API_INTERNAL_URL` | New API 在共享 Docker 网络中的内部地址，默认 `http://new-api:3000`；用于官方会话验证、用户/KEY 管理以及手工和定时用户配额增减 |
 | `MONITOR_DATABASE_URL` | 独立监控库连接串；保存预算、月度归档、报警、通知配置、定时规则与用户/KEY/配额操作记录 |
 | `NOTIFICATION_ENCRYPTION_KEY` | 飞书 Secret、钉钉 Webhook/加签密钥、邮件密码的 Fernet 加密密钥；生成一次后必须持久保存 |
+| `COCKPIT_PAT_SOURCE_INSTANCE_ID` | 启用新版 PAT 保管/补建时的稳定源实例 UUID；与 PAT 密钥同时配置，不因升级重建 |
+| `COCKPIT_PAT_ENCRYPTION_KEY` | 网页池统一用户 PAT 存储的独立 Fernet 密钥；与监控库分开备份，不传给图片/聊天池，不填写 PAT 本身 |
 
-用户配额操作还要求当前登录管理员在 New API 中已有 PAT，并且统计容器能通过
-`NEW_API_INTERNAL_URL` 访问 New API 的管理接口。此地址应使用共享 Docker 网络中的
-内部服务名，不要填公网地址；后端调用 New API 所需 PAT 每次从源库读取，外部接入 PAT 由调用方自行保管，不放到项目配置。
+用户配额操作要求统计容器能通过 `NEW_API_INTERNAL_URL` 访问 New API 管理接口。此地址应使用共享 Docker 网络中的
+内部服务名，不要填公网地址；后端按执行用户从统一 PAT 服务取用并验证凭据，新版密文保存在独立监控库。用户管理/配额用实际执行管理员，KEY 管理用所属用户；缺失 PAT 统一经受限函数补建，管理员本人也无须手动绑定。权限按所属用户实时角色决定：个人完整十项，管理员另加 `user:read`、`user:write`，不借其他人的 PAT。外部接入 PAT 仍由调用方自行保管，不放到项目配置，见[配置与授权](users.md#使用所属用户-pat)。
 
 设置 `NEW_API_NETWORK` 为现有 New API 网络的实际名称，也可在本机专用的
 `docker-compose.override.yml` 中覆盖 `networks.new-api.name`，无需改动通用 Compose 文件。
@@ -192,7 +193,9 @@ New API 撤销会话或禁用账号后，Cockpit 也拒绝访问；降权后不�
 ## 用户与令牌管理授权
 
 用户、KEY 和配额写操作均需要监控库用于审计。New API 源库须能 SELECT `tokens`；
-缺失用户 PAT 的补建仅授权受限函数，不授予业务表 UPDATE，安装 SQL 见[用户管理](users.md#安装补建函数与最小权限)。
+托管 PAT 需要网页池稳定的实例 UUID/加密密钥、监控库 013/014 及同版本源库 v2 函数/回执结构。
+缺失执行用户凭据自动补建，管理员本人无须手动绑定；源库只存哈希和回执，监控库存密文，不开放 PAT/回执表直接写权限。
+用户管理/配额使用执行管理员，KEY 管理使用 owner。安装和最小授权步骤见[用户 PAT](users.md#使用所属用户-pat)。
 管理页面经过管理员会话认证；模型使用、智力测试和生图工作站页面允许普通用户登录后访问。`/cockpit/api/` 下的业务接口也接受管理员 PAT，权限与审计不变，这三个模块始终限定认证账号本人。普通用户智力测试使用自身会话操作 KEY；生图工作站使用本人既有 KEY，无须扩大源库 PAT 补建函数的权限或升级数据库。
 登录页和无敏感信息的静态资源公开。接口地址、确认头及示例见 [API 参考](api.md)。
 Nginx 统一转发 `/cockpit/`。数据库仅在内部网络开放。
@@ -299,13 +302,12 @@ Redis 不可用、AOF 写入失败、策略不符时，付费请求在派发前�
 | SQL | 位置 | 执行方式 |
 |---|---|---|
 | 监控建库 | [余额监控](monitoring.md#独立数据库) | PostgreSQL 管理员首次创建独立库和账号 |
-| 应用表结构 | [migrations](../src/new_api_cockpit/migrations/) 的 `001`～`012`（当前开发代码） | 容器启动自动按编号执行尚未登记的文件 |
+| 应用表结构 | [migrations](../src/new_api_cockpit/migrations/) 的 `001`～`014` | 容器启动自动按编号执行尚未登记的文件 |
 | 缺失 PAT 补建函数 | [source_pat_function.sql](../sql/source_pat_function.sql) | New API 原库表所有者单独安装，再向查询角色授权 EXECUTE |
 
-`source_pat_function.sql` 安装源库 PAT 补建函数：目标用户没有 PAT 时补建，已有 PAT 原样返回。
-函数仅允许这一项写入，用户余额、密码和 KEY 由官方 API 修改。
-发布附件下载后脚本位于部署目录的 `source_pat_function.sql`，Docker 镜像中为 `/app/sql/source_pat_function.sql`；使用与镜像同版本的文件。
-函数授权与安全边界见[用户管理](users.md#安装补建函数与最小权限)。
+`source_pat_function.sql` 单独安装到源库，包含旧兼容函数和托管 PAT 的 v2 函数/回执结构；已安装 v2 的实例也要更新同版本 SQL。
+监控迁移不替源库安装或授权。脚本在发布散文件中为 `source_pat_function.sql`、全量包中为 `install/source_pat_function.sql`，运行镜像中为 `/app/sql/source_pat_function.sql`。
+函数只接收签发元数据，不接收 PAT 明文；授权与故障处理见[用户 PAT](users.md#使用所属用户-pat)。
 
 监控迁移保存在 Python 应用包中，随镜像和安装包分发。
 `schema_migrations.version` 记录文件名：新库执行完整链，已有库只执行缺失项。

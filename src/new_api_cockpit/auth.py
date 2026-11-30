@@ -121,7 +121,7 @@ def verify_session(token, *, allow_user=False):
     }
 
 
-def verify_pat(value):
+def verify_pat(value, *, allow_user=False):
     """New API decides validity, including legacy retirement; no SQL fallback."""
     if (
         not isinstance(value, str)
@@ -133,7 +133,8 @@ def verify_pat(value):
         raise LoginRequired("请提供有效的 New API 管理员 PAT。")
     user = _upstream_user(value)
     if (
-        type(user.get("id")) is not int
+        not isinstance(user, dict)
+        or type(user.get("id")) is not int
         or user["id"] <= 0
         or not isinstance(user.get("username"), str)
         or not user["username"].strip()
@@ -141,7 +142,9 @@ def verify_pat(value):
         or type(user.get("status")) is not int
     ):
         raise AuthUnavailable("New API 身份响应无效。")
-    if user["status"] != 1 or user["role"] < 10:
+    if user["status"] != 1 or user["role"] < (1 if allow_user else 10):
+        if allow_user:
+            raise LoginForbidden("当前 New API 账号不可用。")
         raise LoginForbidden("仅启用的 New API 管理员可以访问。")
     if not value.startswith("nap_"):
         return VerifiedPat(user)

@@ -7,17 +7,8 @@
 上述两池流程用于[接入已有 New API](existing-installation.md)的默认 Compose。
 如果是 `/root/new-api` 的七服务全量实例，先按下一节处理；不要把源码目录的 Compose 或发布模板覆盖到实例根目录。
 
-## v0.4.4 智力测试修复
-
-从 v0.4.3 或本次智力测试的临时修复镜像升级到 v0.4.4，只替换已启用的 `statistics`、`image-studio`、`chat` 池，统一使用该 Release 的预构建镜像及 digest。保留私有 Compose、override、端口、配置、数据及密钥；override 中固定的临时镜像也要一并更新，不能只修改 `.env`。
-
-本版没有新增监控库迁移、源库权限或运行依赖，不需要改动 New API、PostgreSQL、Redis 或 Nginx。默认题目、模型思考等级和 300 秒生成总时限保持不变。完整 SVG 图片预览支持浏览器支持的 SVG/CSS 动画，但不会执行 SVG 脚本；HTML 仍在独立沙箱中预览。
-
-回退时恢复升级前的镜像与配置，只重建 Cockpit 池；不恢复或清空数据库、聊天数据及回执，不重放模型请求。
-
-## 企业微信通知升级
-
-从 v0.4.2 升级到 v0.4.3 会追加执行监控库迁移 `012_wecom_webhook.sql`；已部署相同迁移的开发版本不会重复执行。新渠道默认关闭，已有通知开关、凭据和余额数据保留。备份监控库和通知加密密钥后正常更新 Cockpit，随后在“报警渠道 · 全局”配置企业微信群机器人；不需要修改 New API、数据库/Redis 版本、源库权限、Nginx 或现有环境变量。已有监控库迁移不能手工删除或重编号。
+托管 PAT 需要监控迁移 013/014 和同版本源库函数/回执结构，见[用户 PAT 与源库授权](#用户-pat-与源库授权)。
+版本差异查阅目标 [GitHub Release](https://github.com/ilove323/new-api-cockpit/releases)，本文只说明升级操作。
 
 ## 全量安装实例的更新
 
@@ -51,7 +42,7 @@ docker compose exec -T postgres pg_restore -l < "backups/$STAMP/cockpit.dump" > 
 ## 升级前检查
 
 - 记录当前版本或 Git 提交、所有已启用 Cockpit 池的镜像 ID/tag/digest、Compose 和私有 override；给旧镜像保留独立的回退标签，避免源码构建覆盖同名 tag。
-- 备份独立监控库、`.env` 及 `NOTIFICATION_ENCRYPTION_KEY`，保存在仓库外的受限目录。
+- 备份独立监控库、源库签发回执、`.env`、通知与 PAT 加密密钥，保存在仓库外的受限目录。
 - 核对 New API 查询账号能读取[兼容范围](compatibility.md)中的字段；配额操作需可访问管理 API。
 - 确认 New API 支持当前登录协议，浏览器入口同源，后台内部地址可用，见[登录与会话](authentication.md)。
 - 更新应用镜像时同时使用配套 Compose，不把当前源码模板与不包含该实现的发布镜像混用。
@@ -78,11 +69,8 @@ docker exec -i <PostgreSQL容器名> pg_restore -l \
 
 ## 准备与切换
 
-Cockpit v0.4.3 随附 VS Code 插件仍为 0.4.2，插件功能不变。只更新 Cockpit 镜像，不需要修改 New API、PostgreSQL、Redis 或 Nginx。与 v0.4.2 相比新增的唯一监控库迁移为 `012_wecom_webhook.sql`，无新增源库权限。
-
-v0.4.2 已将鹈鹕测试改为流式 SVG，生成最多 300 秒。只有尚未配好该功能的旧实例才需另行核对 [Nginx 示例](../nginx.conf.example)中 `/cockpit/api/intelligence/test` 的精确 location：读取超时 360 秒，关闭缓冲、缓存及 gzip。v0.4.3 升级本身不要求改动 Nginx，不应覆盖现有路由、端口或证书。渠道分流继续使用现有源库只读权限，不新建表、角色或定时任务。
-
-插件从 v0.4.1 起可独立连接 New API，余额不再依赖 Cockpit MCP；已有连接和刷新等待时间保留。KEY 改组继续使用官方 PUT。
+核对目标镜像内的 VS Code 插件版本；插件独立连接 New API，按需从镜像内下载 VSIX 覆盖安装，既有连接和刷新等待时间保留。
+智力测试的流式端点需要读取超时 360 秒并关闭缓冲、缓存及 gzip，参见 [Nginx 示例](../nginx.conf.example)。已正确配置的实例保留原有路由、端口和证书，不覆盖整个 Nginx 配置。
 
 先准备新镜像，再停止应用，避免停机期间等待构建或下载。保留 `.env`、端口、网络、协议文件和私有 override，
 不要直接覆盖环境参数。下面两种方式选一种，所有命令都在同一个实际 Compose 项目中执行。
@@ -123,28 +111,30 @@ docker compose -f compose.release.yml logs --tail=100 statistics image-studio
 
 全量实例的缓存 `redis` 属于 New API 基础组件；若它也需要修正权限，须单独安排 New API 维护，不能顺带用回执服务的重启步骤处理。
 
-## 管理员 PAT 的源库授权
+## 用户 PAT 与源库授权
 
-此处不是监控库迁移。采用新式 `nap_` 管理员 PAT 时，在 **New API 源库**以表所有者授予
-`user_access_tokens(token_hash,user_id,scopes,expires_at)` 的列级 SELECT，参见[源库最小读权限](existing-installation.md#源库最小读权限)。
-全量安装配套 `source-grants.sql` 会在表存在时授权；若上次授权发生在 New API 创建该表之前，升级后还需再执行授权。
-不授予整张令牌表的 SELECT 或写权限，不把用户 PAT 明文写进配置，也不因缺少权限回退到旧 PAT 数据库匹配。
-源库权限不会由 Cockpit 的监控库迁移自动补齐。
+1. 备份监控库、源库及签发回执，单独保管 PAT 加密密钥。保留网页池已有 `COCKPIT_PAT_SOURCE_INSTANCE_ID` 和 `COCKPIT_PAT_ENCRYPTION_KEY`；仅首次缺失时补齐，不生成替代值。
+2. 核对 New API 已提供 `user_access_tokens` 和 scoped `nap_` PAT。新装模板使用已验证的 rc.47 基线；已有实例保留固定的 `NEW_API_IMAGE`，需升级 New API 时单独评估，不随 Cockpit 更新而替换。
+3. 在停写并备份后，由源库表所有者安装目标镜像配套的 [source_pat_function.sql](../sql/source_pat_function.sql)。即使已有 v2，也须更新同版本函数及 `issued_scopes` 回执列；只换镜像或运行监控迁移不够。
+4. 核对查询角色具有 PAT 四列 SELECT 和 v2 函数 EXECUTE，不授予 PAT/回执表直接写权限。按[最小授权](users.md#安装补建函数与最小权限)处理实际角色名。
+5. 启动网页池，确认监控迁移 013、014 已完成。既有密文无需重新登记；管理员缺失 PAT 与其他 owner 一样自动补建，不要求手动绑定。
+
+托管 PAT 的完整个人权限档可在原回执和令牌完整一致时，按当前管理员角色原位补齐 `user:read/write`，明文、哈希和代次不变。
+已撤销、缩权或 blocked 凭据不修复；入站和显式登记 PAT 不自动扩权。完整策略与状态处理见[用户 PAT](users.md#使用所属用户-pat)。
+
+回退前确认旧镜像能读取当前权限档和密文格式。应用回退不自动恢复数据库或删除签发回执，不能通过重置密钥、删除记录或恢复旧库来强制重签。
 
 ## 数据库迁移
 
 `MONITOR_DATABASE_URL` 必须指向独立监控库。
 网页池入口在启动前应用 `migrations/` 中尚未执行的脚本，按编号顺序处理；图片池不执行迁移。
-`schema_migrations` 保存文件名，已登记的脚本不会重复执行；当前开发代码的结构由 `001`～`012` 构建；正式版本以配套安装包的 `install/migrations.txt` 为准。
+`schema_migrations` 保存文件名，已登记的脚本不会重复执行；当前迁移范围为 `001`～`014`，实际以目标安装包的 `install/migrations.txt` 为准。
 迁移在事务和数据库锁内运行，失败回滚且不登记版本，也不启动网页进程。
 
 正常页面/API 请求不执行 DDL，仅在必要时检查迁移版本。
 不要为了应用迁移清空预算、归档、通知配置、规则或执行记录；不要把 SQL 执行到 New API 原库。
 迁移文件不得删除、改号或修改已发布脚本；新增结构使用下一编号。
-通知公共状态以 `channel` 为主键，每个渠道有独立开关、版本和发送状态；邮件配置单独存表。
-相关结构由 `011_notification_channels_email.sql` 创建。已有通知配置和凭据保留，新增的渠道默认关闭。
-迁移不改 New API 原库、费用归档或用户额度。通知表涉及主键变更，回退前必须核对目标镜像与表结构的兼容性；
-如需恢复监控库，先停机并评估备份之后新增记录的损失，步骤见[回退](#回退)。
+迁移只更新监控库，不改 New API 原库、费用归档或用户额度。已有预算、通知配置和规则应保留；回退前核对目标镜像与现有结构的兼容性，见[回退](#回退)。
 当前表及用途见[数据库职责](architecture.md#数据库职责)。
 
 非 Docker 部署使用统一入口，自动应用迁移和 Gunicorn 生命周期配置：
@@ -190,12 +180,12 @@ python -m new_api_cockpit.runtime gunicorn --bind 127.0.0.1:8000 new_api_cockpit
 
 ## 可选聊天功能的升级与回退
 
-本地新增代码不会自动升级已发布镜像。采用包含此功能的版本前，按[AI助手配置](chat.md)准备data目录；接入已有 New API 的可选聊天池需显式 chat profile，七服务全量实例不需要 profile；不需要新的SQL迁移。
+启用聊天前按[AI 助手配置](chat.md)准备数据目录；接入已有 New API 的聊天池需显式 `chat` profile，七服务全量实例不需要 profile。聊天数据独立于监控库迁移。
 保留`data/chat`和稳定instance ID，不随容器清理。升级前停止chat写入并一致备份；重建后分别验证每用户完整聊天列表、失败/中断历史、附件及个人设置仍在。
 chat回退时先停止新提交、取消并收尾在途轮次，停chat服务并隐藏CHAT_ENABLED入口，保留data；旧版本不理解新schema时禁止继续写，不自动降级/清空。
 模型请求断开或超时可能已计费，恢复备份或回退镜像不会撤销费用，也不得自动续跑。旧web/image池与既有监控迁移按原流程处理。
 
-AI 助手多协议/Memory/压缩扩展保留旧日志读取，但新增事件和字段不能由原 v1 二进制直接读取。升级前一致备份整个 chat 数据（含原生连续状态、工作窗口、个人 manifest 与审计）；回退必须停写并使用兼容版本；如确需恢复升级前备份，应另行评估新增记录与删除状态，不能把更换镜像当作无损 schema 回滚。
+聊天日志按版本读取；不兼容的旧二进制不能直接读写扩展事件和字段。升级前一致备份整个 chat 数据（含原生连续状态、工作窗口、个人 manifest 与审计）；回退必须停写并使用兼容版本；如确需恢复升级前备份，应另行评估新增记录与删除状态，不能把更换镜像当作无损 schema 回滚。
 
 ### 附件删除与数据恢复
 
@@ -205,4 +195,4 @@ AI 助手多协议/Memory/压缩扩展保留旧日志读取，但新增事件和
 
 ## 文档与 VS Code 插件
 
-包含此功能的镜像把插件安装包一并发布，在“文档 → 辅助工具”下载，并从 VSIX 覆盖安装。页面显示的是当前镜像内的版本和校验值，不会自动安装到用户 VS Code。模型使用、辅助工具、API 文档为三个平级入口，旧 MCP 书签会转到辅助工具；API 文档仍限管理员。无新数据库迁移或 Nginx 规则。
+镜像包含插件安装包，在“文档 → 辅助工具”下载，并从 VSIX 覆盖安装。页面显示的是当前镜像内的版本和校验值，不会自动安装到用户 VS Code。模型使用、辅助工具、API 文档为三个平级入口，旧 MCP 书签会转到辅助工具；API 文档仍限管理员。无新数据库迁移或 Nginx 规则。

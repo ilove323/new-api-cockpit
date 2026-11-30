@@ -1,6 +1,7 @@
 """Offline checks for the documented full-installation examples; no Docker/DB I/O."""
 
 import ast
+import base64
 import importlib.util
 from io import BytesIO
 import json
@@ -9,6 +10,7 @@ import stat
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "deploy/full-stack"
@@ -57,6 +59,19 @@ class FullInstallationConfigTest(unittest.TestCase):
         )
         self.assertIn("NOTIFICATION_ENCRYPTION_KEY", web)
         self.assertNotIn("NOTIFICATION_ENCRYPTION_KEY", image)
+        self.assertEqual(
+            str(UUID(web["COCKPIT_PAT_SOURCE_INSTANCE_ID"])),
+            web["COCKPIT_PAT_SOURCE_INSTANCE_ID"],
+        )
+        self.assertEqual(
+            len(base64.urlsafe_b64decode(web["COCKPIT_PAT_ENCRYPTION_KEY"])), 32
+        )
+        self.assertNotEqual(
+            web["COCKPIT_PAT_ENCRYPTION_KEY"], web["NOTIFICATION_ENCRYPTION_KEY"]
+        )
+        for config_values in (image, chat):
+            self.assertNotIn("COCKPIT_PAT_SOURCE_INSTANCE_ID", config_values)
+            self.assertNotIn("COCKPIT_PAT_ENCRYPTION_KEY", config_values)
         for key in chat:
             self.assertFalse(key.startswith("PG"))
             self.assertNotIn(
@@ -92,8 +107,27 @@ class FullInstallationConfigTest(unittest.TestCase):
         self.assertEqual(read_env(config / "web.env")["COCKPIT_COOKIE_SECURE"], "true")
         self.assertNotIn("SESSION_COOKIE_TRUSTED_URL", read_env(config / "new-api.env"))
 
+    def test_default_gateway_matches_automatic_scoped_pat_configuration(self):
+        self.initialize()
+        web = read_env(self.root / "config/web.env")
+        self.assertTrue(web["COCKPIT_PAT_SOURCE_INSTANCE_ID"])
+        self.assertTrue(web["COCKPIT_PAT_ENCRYPTION_KEY"])
+        # The selected default must support the nap_ / user_access_tokens
+        # contract enabled above, not rc.40's users.access_token-only API.
+        self.assertIn(
+            'image: "${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.47}"',
+            (EXAMPLES / "compose.yml").read_text(),
+        )
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.statistics_ensure_user_pat_v2(",
+            (ROOT / "sql/source_pat_function.sql").read_text(),
+        )
+        self.assertNotIn("NEW_API_IMAGE", read_env(self.root / ".env"))
+
     def test_rerun_does_not_replace_secrets_or_existing_data(self):
         self.initialize()
+        with (self.root / ".env").open("a") as stream:
+            stream.write("NEW_API_IMAGE=example/new-api:existing-pin\n")
         before = {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         with self.assertRaises(ValueError):
             self.initialize()

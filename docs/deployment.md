@@ -103,7 +103,8 @@ nginx -t
 - Bash、tar、gzip、curl、sha256sum 和 Python 3.6+：使用系统仓库补齐。RHEL 8 可使用已有 `/usr/libexec/platform-python`，无需替换系统 Python。Cockpit 容器内部使用 Python 3.12。
 - Docker 服务未运行时，在确认不影响现有业务后启动。
 
-本模板固定 New API 为 [`v1.0.0-rc.40`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.40)，PostgreSQL 为 16，Redis 为 7。不要将 New API 改为 `latest`；其他版本先核对[兼容范围](compatibility.md)。
+新装模板使用已验证的 New API [`v1.0.0-rc.47`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.47) 基线，PostgreSQL 为 16，Redis 为 7；rc.47 支持托管所需的 scoped `nap_` PAT 和 `user_access_tokens` 表。这是固定兼容基线，不代表上游最新版。
+不要改用 `latest`。已有实例升级 Cockpit 时保留原 `NEW_API_IMAGE` 固定值；需要升级 New API 时单独评估[兼容范围](compatibility.md)，不能直接套用新装默认值。
 
 ## 4. 下载安装包并生成首次配置
 
@@ -263,7 +264,7 @@ docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U cockpit_monitor -d
 )
 ```
 
-**检查点：** 七个服务均运行且健康；迁移查询返回的文件名与同一安装包的 `install/migrations.txt` 逐项一致，当前开发代码为 `001`～`012`，正式版本以该安装包清单为准。
+**检查点：** 七个服务均运行且健康；迁移查询返回的文件名与同一安装包的 `install/migrations.txt` 逐项一致，当前迁移范围为 `001`～`014`，以目标版本安装包清单为准。
 
 网页池启动入口自动执行缺失的监控库迁移，失败则不会启动网页进程。图片池在网页池健康后启动；图片和聊天角色不执行迁移或调度。
 源库与监控库分开，不能把监控迁移运行到 `new_api` 源库，也不能删除或重新编号已有迁移。

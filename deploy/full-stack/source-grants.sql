@@ -4,7 +4,8 @@
 GRANT USAGE ON SCHEMA public TO cockpit_reader;
 GRANT SELECT ON TABLE public.users, public.tokens, public.logs, public.options, public.channels TO cockpit_reader;
 -- Scoped PATs exist in newer New API releases. Grant only the verification
--- columns; credentials are hashed and no caller can mint or update them.
+-- columns; credentials are hashed. Issuance is restricted to the v2 function,
+-- never direct table writes or caller-selected scopes.
 DO $$ BEGIN
  IF to_regclass('public.user_access_tokens') IS NOT NULL THEN
   GRANT SELECT (token_hash,user_id,scopes,expires_at) ON public.user_access_tokens TO cockpit_reader;
@@ -12,3 +13,5 @@ DO $$ BEGIN
 END $$;
 GRANT SELECT ("group", model, enabled, channel_id, priority, weight) ON TABLE public.abilities TO cockpit_reader;
 GRANT EXECUTE ON FUNCTION public.statistics_ensure_user_pat(bigint,bigint,text) TO cockpit_reader;
+
+GRANT EXECUTE ON FUNCTION public.statistics_ensure_user_pat_v2(bigint,bigint,uuid,uuid,text,text) TO cockpit_reader;

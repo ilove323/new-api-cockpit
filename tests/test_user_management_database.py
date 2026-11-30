@@ -47,7 +47,11 @@ class UserManagementDatabaseTest(unittest.TestCase):
                 remain_quota bigint DEFAULT 0,used_quota bigint DEFAULT 0,unlimited_quota boolean DEFAULT false,
                 model_limits_enabled boolean DEFAULT false,model_limits text DEFAULT '',allow_ips text DEFAULT '',
                 "group" text,cross_group_retry boolean DEFAULT false,auto_groups text DEFAULT '',deleted_at timestamptz);
-                CREATE TABLE public.options(key text PRIMARY KEY,value text);""")
+                CREATE TABLE public.options(key text PRIMARY KEY,value text);
+                CREATE TABLE public.user_access_tokens(
+                    id bigserial PRIMARY KEY,user_id bigint NOT NULL,name varchar(64),
+                    token_hash varchar(64) UNIQUE,token_hint varchar(8),scopes varchar(2048),
+                    expires_at bigint,last_used_at bigint,last_used_ip varchar(64),created_at bigint);""")
             conn.execute(cls.sql_function)
             conn.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(cls.role)))
             conn.execute(
@@ -72,7 +76,13 @@ class UserManagementDatabaseTest(unittest.TestCase):
             conn.execute(
                 "DROP FUNCTION public.statistics_ensure_user_pat(bigint,bigint,text)"
             )
-            conn.execute("DROP TABLE public.tokens,public.users,public.options")
+            conn.execute(
+                "DROP FUNCTION public.statistics_ensure_user_pat_v2(bigint,bigint,uuid,uuid,text,text)"
+            )
+            conn.execute(
+                "DROP TABLE public.cockpit_pat_issuances,public.user_access_tokens,"
+                "public.tokens,public.users,public.options"
+            )
             conn.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(cls.schema))
             )
@@ -108,7 +118,10 @@ class UserManagementDatabaseTest(unittest.TestCase):
                 "TRUNCATE user_management_operation_items,user_management_operations CASCADE"
             )
         with psycopg.connect(DSN) as c:
-            c.execute("TRUNCATE public.users,public.tokens,public.options")
+            c.execute(
+                "TRUNCATE public.cockpit_pat_issuances,public.user_access_tokens,"
+                "public.users,public.tokens,public.options"
+            )
             c.execute("""INSERT INTO users(id,username,display_name,"group",role,status,access_token)
                 VALUES(1,'admin','Admin','admins',100,1,'fixture-root-pat'),(2,'alice','Alice','a',1,1,NULL),
                 (3,'manager','','admins',10,1,'fixture-manager-pat'),(4,'disabled','','a',1,2,NULL);

@@ -93,6 +93,10 @@ docker compose ps
 
 迁移按 `install/migrations.txt` 核对。交付时记录 `source-commit.txt` 和本地镜像标识，而不是把开发提交当作正式 Release。模型、图片、搜索和通知仍按需配置。
 
+托管 PAT 需要网页池稳定的 `COCKPIT_PAT_SOURCE_INSTANCE_ID`、`COCKPIT_PAT_ENCRYPTION_KEY` 和监控库 013、014 迁移。
+由 New API 表所有者安装同版本 `install/source_pat_function.sql`，再授予查询角色最小权限；配置不能代替源库授权。
+缺失执行用户凭据统一自动补建，管理员本人无须登记。完整步骤见[用户 PAT](users.md#使用所属用户-pat)。
+
 ## 接入已有 New API 的源码构建
 
 此方式只安装 Cockpit，不接管已有 New API 或数据库。选择独立部署目录，例如 `/root/new-api/cockpit-source`，不要覆盖现有项目：
@@ -118,6 +122,7 @@ docker compose ps
 
 - 先记录旧提交、Compose 与三个池的镜像，并保留独立回退标签；备份数据库、配置与完整聊天数据。
 - 全量实例在 `source/` 检出经过核对的新提交，比较并合并安装文件及 `compose.source.yml`，不覆盖私有配置或重新生成密钥。
+- PAT 更新需同时匹配监控迁移和源库 `source_pat_function.sql`/函数授权；保留现有 PAT 实例 ID、密钥、有效密文和永久签发回执，不通过清空记录强制重签。源库 SQL 的安装与监控迁移分别执行。
 - 在 `.env` 选择包含新提交 ID 的独立 `COCKPIT_IMAGE`，用 `docker compose -f docker-compose.yml -f compose.source.yml build statistics` 预先构建；构建成功后才进入维护窗口。
 - 按[全量实例更新](upgrading.md#全量安装实例的更新)排空、备份并切换三个请求池，使用 `--no-build --pull never`，不从仓库拉取本地源码镜像。
 - 仅接入已有 New API 的源码项目使用其根目录 Compose，先构建 `statistics image-studio`（启用聊天时也构建 `chat`），再按各自停止窗口切换应用服务。

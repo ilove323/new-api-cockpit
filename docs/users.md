@@ -34,43 +34,89 @@
 
 ## 使用所属用户 PAT
 
-令牌接口以当前认证用户限定归属。应用先验证实际管理员对目标用户的权限，
-再用 KEY 所属用户 ID 读取 `users.access_token`，作为该次官方接口调用的 Bearer。
-用户资料管理则使用实际管理员 PAT。
+后台调用先确定执行用户，再通过同一 PAT 服务取用该用户的凭据：
 
-没有改用管理员跨用户 KEY 接口：所核对的官方版本没有这项接口。
-KEY 操作沿用官方接口及原有 owner PAT 获取流程。
+| 功能 | 使用谁的 PAT |
+|---|---|
+| 用户资料管理、手动配额 | 当前管理员 |
+| 定时配额 | 规则绑定的原执行管理员 |
+| KEY 管理 | KEY 所属用户；新建时为目标用户 |
+| 管理员操作自己的 KEY | 当前管理员，与其用户管理共用同一 PAT |
 
-每次接口调用前重新读取 PAT，不缓存、不放到 `.env`、浏览器或监控库。
-没有 PAT 时才补建：与 New API 的 `GenerateRandomKey(29 + GetRandomInt(4))` 一致，
-使用密码学安全随机字节，标准 Base64 编码；事务锁及唯一约束防止并发覆盖与冲突。
-数据库保存 PAT 明文是 New API 原生格式，并按存在的字段补写创建时间。
-已存在的 PAT 不更新；用户撤销后，下一次需要凭证的管理调用会重新补建。
-列表查询不补建 PAT；打开需要官方接口读取的对象详情可能触发补建。
-禁用或已删除用户不会被临时启用，不能用其 PAT 修改 KEY。
+管理员授权范围、用户启用状态和 KEY 归属校验通过后，缺失的凭据由源库受限函数自动补建，无须管理员手动绑定或目标用户登记，也不需要 PAT 创建二次验证。密码重置、用户删除等业务仍受 New API 自身的敏感操作验证策略约束。
+New API 的 `user_access_tokens` 保存哈希，Cockpit 监控库保存可还原密文；不会用管理员 PAT 冒充其他 KEY owner。
+纯 SQL 列表、筛选和预览不补建 PAT，只有需要官方接口的详情及执行操作才取用或补建。
 
-**New API 源库的唯一直接写入例外是补建缺失 PAT；余额、密码、KEY、分组等均不通过 SQL 更新。**
+### 权限与有效期
+
+托管 PAT 永久有效（`expires_at=0`）。权限由源库中所属用户的实时角色决定，不接受调用者任意指定 scope：
+
+- 所有用户：`profile:read`、`profile:write`、`api_key:read`、`api_key:write`、`api_key:reveal`、`usage:read`、`wallet:read`、`wallet:write`、`account_security:read`、`account_security:write`，共个人模块十项权限。
+- 管理员（`role >= 10`）：另加用户管理和配额所需的 `user:read`、`user:write`，不授予其他行政权限。
+
+入站 PAT 和显式登记凭据仍受各自 scope 限制，不自动扩权，也不换用存储中的宽权限 PAT 补权。
+账号被禁用、删除或超出操作者管理范围时停止。PAT 明文不回传前端，不进配置、审计、任务快照或日志。
+模型 KEY 的 `expired_time` 与 PAT 的 `expires_at` 是不同字段，补建 PAT 不改动 KEY 到期时间。
+
+### 配置与保管
+
+网页池需要配置两个稳定值，所有网页副本一致；图片池和聊天池不接收 PAT 密钥：
+
+| 参数 | 用途 |
+|---|---|
+| `COCKPIT_PAT_SOURCE_INSTANCE_ID` | 标识此 New API 源实例的 UUID，迁移同一实例时保留 |
+| `COCKPIT_PAT_ENCRYPTION_KEY` | PAT 专用 Fernet 加密密钥，与通知密钥分开 |
+
+全量安装由首次配置脚本写入 `config/web.env`；接入已有系统时写入受保护的 `.env`。已有值不得因升级重新生成。
+首次缺失时可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成一次加密密钥，不填写 PAT 本身。
+监控库须完成 013、014 迁移。`cockpit_admin_pats` 虽保留历史表名，实际按源实例和用户 ID 统一存储所有托管 PAT，没有管理员专用库。
+
+密钥与监控库分开备份，源库签发回执随源库备份保留。密钥丢失不能从哈希恢复 PAT；不要删除密文或回执来强制重签。
+更换密钥前暂停相关操作和调度，完成受控重加密或恢复既有密文并验证后再恢复服务。
+源实例 UUID 不能复用到另一个 New API 实例。
 
 ### 安装补建函数与最小权限
 
-监控库迁移不会修改 New API 数据库。在 New API PostgreSQL 数据库，
-由 `users` 表所有者安装 [source_pat_function.sql](../sql/source_pat_function.sql)，
-再仅授予现有源库查询角色函数执行权限：
+在 New API PostgreSQL 数据库，由表所有者执行同版本 [source_pat_function.sql](../sql/source_pat_function.sql)，安装 v2 函数及 `cockpit_pat_issuances` 回执结构。
+已经安装 v2 的实例也须更新配套 SQL，不能只更新镜像；监控库迁移不会安装或授权源库函数。
+
+查询角色只需原有业务读取权限、PAT 四个验证字段的 SELECT，以及函数 EXECUTE：
 
 ```sql
 GRANT SELECT ON TABLE public.users, public.tokens, public.logs, public.options, public.channels TO cockpit_reader;
-GRANT EXECUTE ON FUNCTION public.statistics_ensure_user_pat(bigint,bigint,text) TO cockpit_reader;
+GRANT SELECT (token_hash, user_id, scopes, expires_at)
+ON TABLE public.user_access_tokens TO cockpit_reader;
+GRANT EXECUTE ON FUNCTION public.statistics_ensure_user_pat_v2(bigint,bigint,uuid,uuid,text,text)
+TO cockpit_reader;
 ```
 
-角色名仅为通用示例；不要给查询角色授予 `UPDATE users` 或 `UPDATE tokens`。
-函数为受限 `SECURITY DEFINER`：固定 `search_path`，显式访问 `public.users`，
-校验管理员/目标用户角色与状态，只在 PAT 为空时更新相关字段；已撤销 PUBLIC 执行权限。
-该函数调用能力只交给受信任的应用服务，不开放给普通用户数据库连接。
-普通查询仍使用只读事务。补建函数的专用连接显式设置
-`default_transaction_read_only=off`，覆盖查询角色可能配置的只读默认值；
-这不会修改角色配置，也不授予业务表直接写权限。函数调用单独使用可写事务。
-没有安装或授权函数时，已有 PAT 的操作可使用；缺失 PAT 时明确报错，不尝试扩大数据库权限。
-不同版本或 fork 应先核对 PAT 字段和生成规则，不支持只保存哈希且无法回读的 PAT 存储格式。
+角色名仅为示例。全量安装使用 [source-grants.sql](../deploy/full-stack/source-grants.sql)。
+不要给查询角色 PAT/回执表直接写权限或 `UPDATE users`、`UPDATE tokens`。
+函数固定安全 search_path，以 `SECURITY DEFINER` 核对操作者和 owner、锁定用户行，并遵守每用户 20 把 PAT 的限制（包含过期待清理记录）。
+参数只有哈希、末四位、源实例和签发代次等元数据，不向 SQL 传入或返回 PAT 明文。
+普通查询保持只读；补建连接只为调用受限函数设置 `default_transaction_read_only=off`，不扩大角色表写权限。
+
+**源库直接写入仅限受限 PAT 补建、完整托管权限档升级及签发回执；余额、密码、KEY、分组等仍通过官方业务 API 修改。**
+
+### 状态与故障处理
+
+同一用户通过数据库锁串行协调。监控库先保存 pending 密文，源库同事务保存 PAT 哈希和回执，确认后标记 active；中断只恢复同一签发代次。
+回执记录已签发权限档，不随 PAT 删除。完整个人档的托管管理员 PAT 可原位补齐两项行政 scope，保留同一明文、哈希和代次；源令牌必须仍与原回执完整一致。
+
+| 状态或错误 | 处理要求 |
+|---|---|
+| pending / 源库提交结果待确认 | 保留密文和回执，核对同代次，不随机重签或重试业务写 |
+| blocked、撤销、缩权或元数据不匹配 | 停止，不自动补回权限、重建令牌或换用户 |
+| 无法解密 / PAT 配置不完整 | 检查原 UUID、密钥和备份，不回退另一种凭据 |
+| 函数缺失、未授权或达到 20 把上限 | 按部署授权或清理上游无用凭据后再核对，不绕过限制 |
+
+两个 PAT 配置项均为空，且请求未提供新版 PAT 时才保留旧 `users.access_token` 兼容路径；其有效性仍由 New API 的退役策略决定。
+
+### 登记新版管理员 PAT
+
+这是显式选用已有合法 PAT 的可选兼容入口，不是自动补建的前置步骤。
+在网页池交互终端执行 `python -m new_api_cockpit.admin_pat bind <管理员ID>`，Compose 可加 `docker compose exec statistics` 前缀；仅在隐藏输入提示符输入 PAT，不放命令参数或管道。
+登记凭据仍按其原权限使用，不自动补齐 scope。`python -m new_api_cockpit.admin_pat unbind <管理员ID>` 只移除本地登记，不撤销上游令牌；不要用它删除托管记录来强制重签。
 
 ## 批量改 KEY 分组
 

@@ -21,7 +21,7 @@
 普通用户允许访问辅助工具、登录后的插件下载、模型使用、智力测试、生图工作站及其 `/cockpit/api/manual/`、`/cockpit/api/intelligence/`、`/cockpit/api/image-studio/` 接口，以及会话接口和自动选择落地页的 `/cockpit`。模型使用仅查询本人令牌，智力测试仅创建或配置本人专用测试 KEY，生图工作站使用本人有生图权限的 KEY，不限定分组名称。其余路由默认要求 `role >= 10`，不是只隐藏菜单。所有访问都要求启用账号；新增管理接口不会自动继承普通用户权限。
 
 New API 的 `user_sessions` 属于上游自身结构。Cockpit 登录不新增会话表、不读写 New API Redis、不共享 SESSION_SECRET，不读取密码哈希。生图工作站的独立 Redis 只保存短期派发回执，与登录无关。
-访问 JWT 只短暂出现在内存和 HttpOnly Cookie；密码、验证码、JWT、PAT 不进入 URL、localStorage、sessionStorage、日志或监控库。
+访问 JWT 只短暂出现在内存和 HttpOnly Cookie；密码、验证码、JWT、PAT 明文不进入 URL、localStorage、sessionStorage、日志或监控库。统一用户 PAT 保管仅在监控库保存绑定所属用户的密文，见[用户 PAT](users.md#使用所属用户-pat)。
 官方同步事件只包含会话 ID 和事件元信息，不包含令牌。
 
 ## 续期、并发与安全边界
@@ -42,7 +42,7 @@ PAT 每次先调用官方 `/api/user/self`，要求管理员账号启用。旧 P
 权限、执行身份及审计来自对应管理员，不接受客户端指定操作者。参数、确认头与错误处理见 [API 参考](api.md)。
 
 显式 Bearer 优先于 Cookie，无效时不回退到 Cookie，也不清除浏览器的另一份有效会话。
-会话和 PAT 的有效性均由官方接口确认；源库读取只能进一步收窄新式 PAT 权限，不能替代上游验证。认证服务故障不会尝试其他凭据。
+会话和 PAT 的有效性均由官方接口确认；源库读取只能进一步收窄新式 PAT 权限，不能替代上游验证。认证服务故障不会尝试其他凭据。后台需要调用官方业务 API 时统一按执行用户取用 PAT，浏览器管理员自己的凭据缺失也经同一受限数据库函数补建，不要求预先手动绑定；托管权限按所属用户角色确定。已提供的 Bearer 和显式登记 PAT 不自动扩权或换用托管凭据，见[统一用户 PAT](users.md#使用所属用户-pat)。
 PAT 不用于打开 HTML 管理页面，不能通过 `/cockpit/api/auth/session` 换取浏览器 Cookie；
 这不改变 New API 网页登录、二次验证和会话退出流程。
 PAT 调用不携带 `X-Cockpit-Session`，JSON/确认头要求不变；服务器调用不需要 `Origin`。

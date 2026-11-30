@@ -164,6 +164,10 @@ def initialize(root, scheme, instance_id, subnet):
             values.update(database)
         if role == "web":
             values["COCKPIT_MCP_ENABLED"] = "true"
+            values["COCKPIT_PAT_SOURCE_INSTANCE_ID"] = str(uuid4())
+            values["COCKPIT_PAT_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(
+                os.urandom(32)
+            ).decode()
             values["NOTIFICATION_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(
                 os.urandom(32)
             ).decode()

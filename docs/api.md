@@ -26,7 +26,25 @@ Authorization: Bearer <New API 管理员 PAT>
 Accept: application/json
 ```
 
-PAT 由 New API `/api/user/self` 验证，要求账号 `role >= 10`、`status = 1`；上游拒绝旧 PAT 后不再通过源库放行。新式 `nap_` PAT 需要 `profile:read` 和相应功能权限：报表/质量为 `log:read`；用户读取/修改为 `user:read` / `user:write`；跨用户 KEY 管理还需 `api_key:read` / `api_key:write`，查看完整 KEY 另需 `api_key:reveal`；账本读取需 `channel:read` 与 `log:read`，修改配置另需 `option:write`。未知接口默认拒绝新式 PAT；完整逐接口映射在 `pat_permissions.py`。可能补建目标 PAT 的管理详情接口需要 `user:write`，不能用只读凭据触发。
+PAT 由 New API `/api/user/self` 验证，要求账号 `role >= 10`、`status = 1`；上游拒绝旧 PAT 后不通过源库放行。
+新式 `nap_` PAT 需要 `profile:read`，并按接口校验以下权限：
+
+| 能力 | 需要的 scope |
+|---|---|
+| 报表、渠道质量 | `log:read`；渠道分流另需 `channel:read` |
+| 用户列表、操作记录、分组选项 | `user:read` |
+| 用户创建、启禁、删除、配额 | `user:write` |
+| 用户详情、编辑、密码、改组 | `user:read` ＋ `user:write`；修改前读取最新资料 |
+| KEY 列表、分组选项 | `user:read` ＋ `api_key:read` |
+| KEY 详情 | `user:write` ＋ `api_key:read` |
+| KEY 创建、删除、批量操作 | `user:write` ＋ `api_key:write` |
+| 本人 KEY 编辑、改组、启禁、额度 | 上述写权限另加 `api_key:read`，先读配置再写入 |
+| KEY 明文读取 | 管理操作权限另加 `api_key:reveal` |
+| 账本读取 / 修改配置 | `channel:read` ＋ `log:read`；修改另需 `option:write` |
+
+可能补建目标 PAT 的用户/KEY 详情不能由只读凭据触发。KEY 详情还需 `api_key:read`。
+跨用户 KEY 操作的入站 PAT 按管理接口校验，后端使用 owner 的托管 PAT；管理员操作自身 KEY 时，入站 PAT 还必须满足该次上游调用的读写权限。
+权限不足时明确拒绝，不换用宽权限托管凭据。未知接口默认拒绝，逐接口映射以 `pat_permissions.py` 为准。
 **不是模型调用 KEY（`tokens.key`）**，不添加或剥离 `sk-` 前缀；原值里的 `+`、`/`、`=` 都保留。
 PAT 每次从数据库核对，不缓存认证结果；撤销、换 PAT、停用或降权在后续请求生效。
 PAT 不放在 URL、请求体或 Cookie，也不需要写入 Cockpit 的 `.env`。
@@ -507,7 +525,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/23/action" \
 ```
 
 用户组改变不会覆盖固定分组的 KEY；跟随用户组的 KEY 按 New API 规则使用新用户组。
-密码不写审计；不要在终端日志或请求录制中泄漏密码。
+密码不写审计；不要在终端日志或请求录制中泄漏密码。密码重置、删除等敏感操作仍受 New API 自身的二次验证策略约束，PAT 补建不绕过这些业务校验。
 
 ### 用户额度预览和执行
 
@@ -582,7 +600,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/quota/apply" \
 ## 令牌（KEY）管理
 
 所有令牌操作先验证实际管理员对所属用户的权限，再以所属用户 PAT 调用官方接口。
-缺 PAT 时才经受限函数补建；不覆盖已有 PAT、不临时启用禁用用户。
+缺 PAT 时统一经受限函数补建，执行用户为管理员本人也不要求预先绑定；个人完整十项权限为基础，管理员仅另加 `user:read`、`user:write`。不替换既有令牌、不临时启用禁用用户；仅完整的旧版托管管理员个人权限可按回执原位补齐两项行政 scope，已缩权/撤销或显式登记、入站凭据均不自动扩权。
 查询列表/组菜单不补建；详情和实际操作可能补建，补建也记录目标用户。
 安装及权限要求见[用户与令牌](users.md#安装补建函数与最小权限)。
 

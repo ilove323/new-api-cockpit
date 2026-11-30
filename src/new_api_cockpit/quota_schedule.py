@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import balance, quota
+from new_api_cockpit import user_pat, balance, quota
 from new_api_cockpit.locks import QUOTA_SCHEDULER_LOCK
 from new_api_cockpit.report import TZ
 
@@ -56,17 +56,26 @@ def next_boundary(period, now):
 
 
 def actor(*, username=None, user_id=None, require_pat=True):
+    scoped = user_pat.configured()
     with quota.connect() as conn:
         row = conn.execute(
-            "SELECT id,username,role,status,access_token FROM users "
-            "WHERE "
+            (
+                "SELECT id,username,role,status FROM users "
+                if scoped
+                else "SELECT id,username,role,status,access_token FROM users "
+            )
+            + "WHERE "
             + ("id=%s" if user_id is not None else "username=%s")
             + " AND deleted_at IS NULL",
             (user_id if user_id is not None else username,),
         ).fetchone()
     if not row or row["role"] < 10 or row["status"] != 1:
         raise quota.QuotaError("执行管理员不存在、已停用或权限不足。")
-    if require_pat and not row["access_token"]:
+    if not require_pat:
+        return row
+    if scoped:
+        return quota.with_user_pat(row)
+    if not row["access_token"]:
         raise quota.QuotaError("当前管理员尚未生成 New API PAT，请先生成再启用规则。")
     return row
 

@@ -26,7 +26,7 @@
 
 ## 功能
 
-> AI 助手为当前开发分支功能，默认关闭；已发布镜像的功能以对应 Release 为准。源码变化见[变更记录](CHANGELOG.md)。
+> AI 助手默认关闭，需配置聊天请求池后启用；具体功能与制品以所选 [Release](https://github.com/ilove323/new-api-cockpit/releases) 为准。
 
 页面通过侧边栏切换；“文档”下的模型使用、辅助工具、API 文档为三个平级入口：
 
@@ -55,7 +55,7 @@ Token 按消费日志统计，倍率显示请求当时的值。
 
 用户和 KEY 的修改通过 New API 官方接口执行，每组最多 5 个并发请求。
 用户、KEY 和额度的修改需要监控库保存操作记录，只记录已发起的操作。
-管理员管理 KEY 时使用所属用户的 PAT，缺失才通过受限函数补建；普通用户的智力测试使用本人登录会话，不创建 PAT。
+后台统一按执行用户获取 PAT：用户管理/配额用执行管理员，KEY 管理用所属用户。启用托管后，缺失凭据自动补建为永久 PAT 并加密保存，管理员本人也无须手动绑定。权限、配置及安全边界见[用户与令牌](docs/users.md#使用所属用户-pat)。普通用户智力测试使用本人登录会话，不创建 PAT。
 
 页面使用的业务接口（聊天模块除外）也可以供脚本调用，统一在 `/cockpit/api/` 下，使用已有 New API 管理员 PAT。
 各模块的地址、参数及调用示例见 [API 参考](docs/api.md)。
@@ -78,7 +78,7 @@ Anthropic 渠道用 Claude Messages，其他渠道用 OpenAI Chat Completions。
 Codex 使用 `config.toml + auth.json` 双文件配置，不再依赖模型 KEY 环境变量。
 账户 MCP 的配置步骤和插件说明统一在[辅助工具](docs/tools.md)页面，另见[账户 MCP 协议](docs/mcp.md)：以用户 API 访问令牌（PAT，非模型 KEY）查询本人余额和用量、管理本人 KEY，普通用户和管理员均不能借此操作他人账户。用量查询仅在 MCP 提供，Claude/Codex 配置草稿仅在插件提供。
 
-生图工作站向所有启用用户开放，只用本人已有且分组精确为 `GPT` 的 KEY，管理员也不例外，原始 KEY 不进入浏览器。
+生图工作站向所有启用用户开放，使用本人有相应模型权限的 KEY，不限定分组名称，管理员也不例外；原始 KEY 不进入浏览器。
 每次生成一张，同步等待、不排队，不保存图库或提示词；选区和标注分开，候选需明确采用，局部合成保留选区外原图。
 改图有指导标注时，提示词可留空；有选区就做局部修改，只有标注时直接按标注编辑整图。
 文字可在画布里直接编辑，标注支持移动、缩放和擦除；候选大图支持缩放、拖动和原图对比。
@@ -93,7 +93,7 @@ Codex 使用 `config.toml + auth.json` 双文件配置，不再依赖模型 KEY 
 - **开发提交或自行构建**：[源码构建部署](docs/deployment-source.md)，与发布镜像流程分开。
 - **维护与回退**：[升级、备份与回退](docs/upgrading.md)。
 
-从 `v0.4.0` 起，Release 提供全量安装包、聊天组件和镜像内 VSIX 下载；`v0.3.0` 不包含这些制品，不能与新版模板混用。可用功能以所选 Release 为准。
+安装文件、镜像、迁移和插件必须来自同一 Release；不要将当前模板与不包含对应能力的旧镜像混用。
 New API 与 Cockpit 的浏览器入口须同协议、同主机、同端口，账号共用；应用端口只绑定回环地址，由 Nginx 统一反向代理。
 
 ## 界面预览
@@ -118,7 +118,7 @@ New API 与 Cockpit 的浏览器入口须同协议、同主机、同端口，账
 - 开发：[架构](docs/architecture.md) · [性能机制](docs/performance.md) · [界面规范](docs/ui.md) · [工作站源码维护](docs/image-studio-sources.md) · [贡献指南](CONTRIBUTING.md)
 - AI 助手：[使用、隔离与配置](docs/chat.md) · [开发说明](docs/chat-internals.md)（默认关闭，需单独配置聊天请求池）
 
-完整分类见[文档导航](docs/README.md)；最新源码变化见[变更记录](CHANGELOG.md)。公共文档不记录具体服务器的部署状态。
+完整分类见[文档导航](docs/README.md)，版本差异见 [GitHub Releases](https://github.com/ilove323/new-api-cockpit/releases)。公共文档不记录具体服务器的部署状态。
 
 问题和建议请提交到 [Issues](https://github.com/ilove323/new-api-cockpit/issues)，附上版本、复现步骤和脱敏日志。
 安全问题见 [SECURITY.md](SECURITY.md)，请勿公开密码、令牌或客户数据。

@@ -17,10 +17,15 @@ KEY 读取接口需按当前身份核对归属；本页不使用公开 `/api/pri
 | channels | id, name, status, tag；智力测试还读取 type, models, group, priority |
 | abilities | 生图工作站读取 group, model, enabled, channel_id, priority, weight |
 
-用户管理还读取 `users.remark`；PAT 补建按版本存在的 `access_token_created_at` 写入创建时间。
-跨用户 KEY 管理继续使用所属用户的 `users.access_token` PAT；目前核对的官方版本没有管理员直接管理目标用户 KEY 的接口，不能用管理员 PAT 替代此流程。
-rc.47 的源码把这种存储称为 Legacy，并由 `LegacyAccessTokenRetireAt` 管理其有效窗口；这不表示当前站点的 PAT 已失效。本次 Cockpit 更新不改变该设置或凭证获取方式，上游拒绝后也不绕过认证。
-新式管理员 PAT 认证支持 `user_access_tokens(token_hash,user_id,scopes,expires_at)` 的只读验证字段，不要求读取新式令牌明文；修改这些字段/哈希算法的 fork 需单独适配。网页登录与账户 MCP 不依赖此附加表查询。
+用户管理还读取 `users.remark`。旧 PAT 兼容补建按字段存在性填写 `access_token_created_at`；新版不向 `users.access_token` 写入 PAT。
+管理 KEY 使用所属用户的 PAT，不能用管理员 PAT 冒充 owner。全量新装模板以已验证的 New API rc.47 为固定基线；托管模式需要上游支持 scoped `nap_` PAT，旧版缺少该结构时须先单独评估 New API 升级。托管模式需要：
+
+- `user_access_tokens(token_hash,user_id,scopes,expires_at)` 四列读取权限，以及本文字段约定和 `nap_` 哈希格式。
+- 监控库 013、014 迁移，稳定的源实例 UUID/PAT 加密密钥。
+- 同版本源库 v2 函数、`cockpit_pat_issuances.issued_scopes` 回执结构及最小 EXECUTE 授权。
+
+缺失凭据统一按所属用户补建，管理员本人也无须手动绑定；权限、加密保管、撤销和权限档兼容见[用户 PAT](users.md#使用所属用户-pat)。自定义 fork 改动上述字段或哈希算法时须单独适配。
+仅两个 PAT 配置项均空且请求没有新版凭据时兼容 `users.access_token`；有效窗口由上游 `LegacyAccessTokenRetireAt` 决定，Cockpit 不更改退役时间或绕过上游拒绝。网页登录和账户 MCP 不依赖管理员 PAT 的附加表查询。
 KEY 改组和配置编辑沿用官方 `PUT /api/token/`，不需要修改 New API 镜像。自动分组选项依赖其 `auto_groups` 支持。
 
 消费日志为 `type=2`，`quota / 500000` 为消费金额；明细表勾选“失败请求”时读取

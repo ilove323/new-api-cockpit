@@ -25,7 +25,7 @@ from flask import (
 from flask.json.provider import DefaultJSONProvider
 import psycopg
 from werkzeug.exceptions import HTTPException
-from new_api_cockpit import balance
+from new_api_cockpit import user_pat, balance
 from new_api_cockpit import pat_permissions
 from new_api_cockpit import scopes as scope_backend
 from new_api_cockpit import notifications
@@ -620,7 +620,9 @@ def operations_detail(source, record_id):
 @app.get("/cockpit/api/users/<int:target_id>")
 def user_profile_detail(target_id):
     return jsonify(
-        user_management.detail(g.current_user["username"], "user", target_id)
+        user_management.detail(
+            g.current_user["username"], "user", target_id, **request_user_pat()
+        )
     )
 
 
@@ -635,7 +637,11 @@ def user_profile_groups(target_id):
 def user_profile_action(target_id):
     return jsonify(
         user_management.single_action(
-            g.current_user["username"], "user", target_id, management_body()
+            g.current_user["username"],
+            "user",
+            target_id,
+            management_body(),
+            **request_user_pat(),
         )
     )
 
@@ -687,6 +693,14 @@ def new_api_credential():
     authorization = request.headers.get("Authorization", "")
     scheme, _, value = authorization.partition(" ")
     return value if scheme.lower() == "bearer" else request.cookies.get(COOKIE_NAME)
+
+
+def request_user_pat():
+    if getattr(g, "auth_kind", None) == "pat":
+        cred = user_pat.for_request(g.current_user, new_api_credential())
+        if cred is not None:
+            return {"pat_credential": cred}
+    return {}
 
 
 @app.get("/cockpit/intelligence")
@@ -810,7 +824,11 @@ def quota_preview():
     if request.headers.get("X-Quota-Action") != "preview":
         return jsonify(error="请求来源无效。"), 403
     return jsonify(
-        quota_backend.preview(g.current_user["username"], request.get_json(silent=True))
+        quota_backend.preview(
+            g.current_user["username"],
+            request.get_json(silent=True),
+            **request_user_pat(),
+        )
     )
 
 
@@ -819,7 +837,11 @@ def quota_apply():
     if request.headers.get("X-Quota-Action") != "confirm":
         return jsonify(error="请先确认额度调整。"), 403
     return jsonify(
-        quota_backend.apply(g.current_user["username"], request.get_json(silent=True))
+        quota_backend.apply(
+            g.current_user["username"],
+            request.get_json(silent=True),
+            **request_user_pat(),
+        )
     )
 
 
@@ -919,7 +941,9 @@ def management_query():
 @app.get("/cockpit/api/keys/<int:target_id>")
 def management_detail(target_id):
     return jsonify(
-        user_management.detail(g.current_user["username"], "token", target_id)
+        user_management.detail(
+            g.current_user["username"], "token", target_id, **request_user_pat()
+        )
     )
 
 
@@ -940,7 +964,7 @@ def management_action(target_id):
             return auth_failure(str(exc), 403, "AUTH_FORBIDDEN", clear_cookie=False)
     return jsonify(
         user_management.single_action(
-            g.current_user["username"], "token", target_id, body
+            g.current_user["username"], "token", target_id, body, **request_user_pat()
         )
     )
 
@@ -955,7 +979,11 @@ def management_group_preview():
 @app.post("/cockpit/api/keys/operations/<uuid:operation_id>/apply")
 def management_group_apply(operation_id):
     management_body()
-    return jsonify(user_management.apply_wave(g.current_user["username"], operation_id))
+    return jsonify(
+        user_management.apply_wave(
+            g.current_user["username"], operation_id, **request_user_pat()
+        )
+    )
 
 
 @app.errorhandler(user_management.Forbidden)
