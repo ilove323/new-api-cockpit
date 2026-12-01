@@ -114,5 +114,6 @@ Playwright 必须能通过标准 Node 模块查找找到；单独安装开发工
 Python 单元与 PostgreSQL 集成测试统一由 `unittest discover` 执行，不需要额外的手工检查脚本。
 迁移脚本追加到 `src/new_api_cockpit/migrations/`，编号递增，不修改已发布迁移。
 发版流程见 [releasing.md](docs/releasing.md)。
+Release Note 按[写作规范](docs/releasing.md#release-note-写作规范)说明用户能做什么、怎么使用和升级，不直接发布自动生成的 PR 摘要。
 
 贡献按项目 Apache-2.0 许可证提交；第三方代码必须保留原许可证与归属。
