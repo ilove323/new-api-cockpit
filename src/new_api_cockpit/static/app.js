@@ -67,8 +67,18 @@ function moneyCell(tr,key,value,cls=''){
   if(value!=null)detailAmounts.set(td,value);
   return td;
 }
-const userCell = (tr,row) => {
-  const td=cell(tr,row.username,'username','username');
+const userKey=row=>row.user_id??JSON.stringify([row.username]);
+function userLabels(rows){
+  const names=new Map(), counts=new Map();
+  for(const row of rows)names.set(userKey(row),row.username);
+  for(const name of names.values())counts.set(name,(counts.get(name)||0)+1);
+  for(const [id,name] of names){
+    if(!name||counts.get(name)>1)names.set(id,(name||'未知用户')+'（'+(typeof id==='number'?'ID '+id:'无 ID')+'）');
+  }
+  return names;
+}
+const userCell = (tr,row,labels) => {
+  const td=cell(tr,labels.get(userKey(row)),'username','username');
   if(row.display_name){const name=document.createElement('span');name.className='display-name';name.textContent=row.display_name;td.append(name);}
   return td;
 };
@@ -234,22 +244,22 @@ function renderSummary(data) {
   const seconds=Number(snapshot.totals.duration_seconds);
   $('tpm').textContent=number(total.total_tokens===null?null:total.total_tokens*60/seconds,2);
   $('rpm').textContent=number(total.request_count*60/seconds,4);
-  $('counts').textContent=`${new Set(data.map(r=>r.user_id)).size} / ${new Set(data.map(r=>r.model_name)).size}`;
+  $('counts').textContent=`${new Set(data.map(userKey)).size} / ${new Set(data.map(r=>r.model_name)).size}`;
 }
 function renderDetails(data=selectedRows()) {
   hideMoneyTooltip();
   detailAmounts.clear();
   const total=sumRows(data);
-  const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds();
+  const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds(),labels=userLabels(data);
   rows.replaceChildren();totals.replaceChildren();
   for(let i=0;i<data.length;i++) {
     const r=data[i],tr=document.createElement('tr');
     if(i===0 || data[i-1].user_id!==r.user_id || data[i-1].username!==r.username) {
       let end=i+1;while(end<data.length && data[end].user_id===r.user_id && data[end].username===r.username)end++;
-      userCell(tr,r).rowSpan=end-i;
+      userCell(tr,r,labels).rowSpan=end-i;
     }
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
-    cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name,'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
+    cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name||(modelMode==='summary'?'':'未知模型'),'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
     const unsplit=r.pricing_mode==='expression'&&!(r.pricing_buckets||r.has_pricing_buckets||r.price_tiers?.length||r.price_tier_count);
     for(const key of numericDetailColumns){
       if(priceFields.includes(key)){
@@ -392,7 +402,7 @@ document.querySelectorAll('[data-model-mode]').forEach(button=>button.addEventLi
 function render() {
   updateCurrencies(snapshot.currency_display);
   // Failure-only dimensions belong to the optional detail column, not usage metrics/rankings.
-  const data=snapshot.rows.filter(row=>!failureOnly(row));
+  const data=snapshot.rows.filter(row=>Number(row.request_count)>0);
   renderSummary(data);
   renderDetailView();
   return renderRanking(data);
@@ -405,7 +415,7 @@ function renderRanking(data) {
   $('chart').setAttribute('aria-busy','false');
   const models=new Map();data.forEach(r=>models.set(r.model_name,(models.get(r.model_name)||0)+Number(r.amount)));
   const tokens=ranking==='user_tokens';
-  const entries=ranking==='model_amount'?[...models].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])):
+  const entries=ranking==='model_amount'?[...models].map(([name,value])=>[name||'未知模型',value]).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])):
     rankingsForSelection(data,ranking).map(r=>[r.username,r[tokens?'total_tokens':'amount']===null?null:Number(r[tokens?'total_tokens':'amount'])]);
   const max=Math.max(...entries.map(e=>e[1]),1);
   $('chart').replaceChildren();
@@ -423,8 +433,12 @@ function renderRanking(data) {
 }
 function rankingsForSelection(data,type){
   const field=type==='user_tokens'?'total_tokens':'amount',users=new Map();
-  data.forEach(row=>users.set(row.username,users.get(row.username)===null||row[field]===null?null:(users.get(row.username)||0)+Number(row[field])));
-  return [...users].map(([username,value])=>({username,[field]:value})).sort((a,b)=>(a[field]===null)-(b[field]===null)||(b[field]||0)-(a[field]||0)||a.username.localeCompare(b.username));
+  const labels=userLabels(data);
+  for(const row of data){
+    const id=userKey(row),value=users.get(id);
+    users.set(id,value===null||row[field]===null?null:(value||0)+Number(row[field]));
+  }
+  return [...users].map(([id,value])=>({username:labels.get(id),[field]:value})).sort((a,b)=>(a[field]===null)-(b[field]===null)||(b[field]||0)-(a[field]||0)||a.username.localeCompare(b.username));
 }
 const tabs=[...document.querySelectorAll('[data-ranking]')];
 tabs.forEach((tab,i)=>{
@@ -435,7 +449,7 @@ tabs.forEach((tab,i)=>{
     if(ranking!=='channel_flow')window.CockpitChannelFlow?.hide();
     if(snapshot){
       if(ranking==='channel_flow'&&$('submit').disabled){$('chart').textContent='正在查询…';return;}
-      return renderRanking(snapshot.rows.filter(row=>!failureOnly(row)));
+      return renderRanking(snapshot.rows.filter(row=>Number(row.request_count)>0));
     }
   });
   tab.addEventListener('keydown',event=>{

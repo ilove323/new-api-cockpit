@@ -51,7 +51,7 @@ WITH source AS MATERIALIZED (
         SUM(noncache_input) AS pricing_input_tokens,
         SUM(CASE WHEN separate_cache
                  THEN p + c + cr + cw ELSE p + c END) AS total_tokens,
-        SUM(quota) / %(quota_per_unit)s::numeric AS amount,
+        COALESCE(SUM(quota),0) / %(quota_per_unit)s::numeric AS amount,
         MAX(ARRAY[created_at,id]) AS latest
     FROM normalized
     GROUP BY user_id, username, token_id, token_name, model_name,
@@ -59,6 +59,9 @@ WITH source AS MATERIALIZED (
              model_price, model_ratio, completion_ratio, cache_ratio, creation_5m, creation
 ), totals AS (
     SELECT user_id, username, token_id, token_name, model_name,
+        -- Resolve the latest ratio inside the group. Re-joining on nullable
+        -- user, model or KEY columns used to drop already counted consumption.
+        (array_agg(group_ratio ORDER BY latest DESC))[1] AS group_ratio,
         BOOL_OR(metadata_invalid) AS metadata_invalid,
         SUM(request_count) AS request_count,
         SUM(raw_input_tokens) AS raw_input_tokens,
@@ -85,17 +88,9 @@ WITH source AS MATERIALIZED (
             'amount', amount::text,
             'latest_at', latest[1],
             'latest_id', latest[2]
-        ) ORDER BY matched_tier, group_name, group_ratio) AS tier_usage
+        ) ORDER BY matched_tier, group_name, group_ratio, latest) AS tier_usage
     FROM tier_buckets
     GROUP BY user_id, username, token_id, token_name, model_name
-), latest AS (
-    -- Lexicographic maximum preserves the id tie-break at equal timestamps.
-    SELECT DISTINCT ON (user_id, username, token_id, token_name, model_name)
-        user_id,username,token_id,token_name,model_name,group_ratio
-    FROM tier_buckets
-    ORDER BY user_id,username,token_id,token_name,model_name,latest DESC
 )
-SELECT t.*, m.group_ratio
-FROM totals t JOIN latest m
-    USING (user_id, username, token_id, token_name, model_name)
-ORDER BY t.username, t.user_id, t.token_name, t.token_id, t.total_tokens DESC, t.model_name
+SELECT * FROM totals
+ORDER BY username, user_id, token_name, token_id, total_tokens DESC, model_name

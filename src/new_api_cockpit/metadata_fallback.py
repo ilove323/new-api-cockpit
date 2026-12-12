@@ -9,6 +9,7 @@ import json
 from decimal import Decimal, DecimalException
 
 from .money import QUOTA_PER_USD
+from .historical_prices import number as price_number
 
 TOKENS = (
     "raw_input_tokens",
@@ -114,8 +115,8 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                 )
             continue
         p, c = r["prompt_tokens"] or 0, r["completion_tokens"] or 0
-        separate = r["model_name"].lower().startswith("claude")
-        quota = Decimal(r["quota"])
+        separate = (r["model_name"] or "").lower().startswith("claude")
+        quota = Decimal(r["quota"] or 0)
         try:
             o = metadata(r["other"])
             cr = numeric(o.get("cache_tokens"), 0, True)
@@ -126,7 +127,11 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                 0,
                 True,
             )
-            ratio = numeric(o.get("group_ratio"), Decimal(1))
+            ratio = (
+                price_number(o.get("group_ratio"))
+                if o.get("group_ratio") not in (None, "")
+                else Decimal(1)
+            )
             matched = text(o.get("matched_tier")) or ""
             snapshot = {key: text(o.get(key)) for key in SNAPSHOT_KEYS}
         except (ValueError, TypeError, DecimalException, RecursionError):
@@ -154,6 +159,8 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                     pricing_input_tokens=0 if separate else None,
                 )
             row["quota"] += quota
+            if latest > (row.get("latest_at", -1), row.get("latest_id", -1)):
+                row.update(latest_at=latest[0], latest_id=latest[1])
             row["request_count"] += 1
             row["metadata_error_count"] += 1
             row["raw_input_tokens"] += p
@@ -173,7 +180,7 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
             dict(
                 matched_tier=matched,
                 group_name=r["group_name"],
-                group_ratio=str(ratio),
+                group_ratio=str(ratio) if ratio is not None else None,
                 price_snapshot=snapshot,
                 request_count=0,
                 quota=Decimal(0),
@@ -201,7 +208,10 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
             key=lambda b: (
                 b["matched_tier"],
                 b["group_name"],
-                Decimal(b["group_ratio"]),
+                b["group_ratio"] is None,
+                Decimal(b["group_ratio"] or 0),
+                b["latest_at"],
+                b["latest_id"],
             ),
         )
         # Match the source SQL: aggregate integer quota before dividing.
@@ -228,13 +238,13 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
     return sorted(
         rows,
         key=lambda r: (
-            r["username"],
-            r["user_id"],
+            r["username"] or "",
+            r["user_id"] or 0,
             r["token_name"],
             r["token_id"] or 0,
             r["total_tokens"] is None,
             -(r["total_tokens"] or 0),
-            r["model_name"],
+            r["model_name"] or "",
         ),
     )
 

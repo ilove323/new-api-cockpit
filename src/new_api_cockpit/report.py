@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 from . import metadata_fallback
 from . import currency_display as display_currency
 from .money import QUOTA_PER_USD
-from .expression_prices import extract_prices, low_tier, PRICE_VARS
+from .expression_prices import extract_prices, PRICE_VARS
 from .historical_prices import (
     PRICE_FIELDS,
     matching_current_price,
@@ -41,6 +41,7 @@ FAILURE_SQL = """WITH errors AS MATERIALIZED (
     SELECT user_id,username,
            CASE WHEN %(by_token)s THEN token_id ELSE 0 END AS token_id,
            model_name,status_code,COUNT(*) AS failure_count,MAX(created_at) AS latest_at,
+           (max(ARRAY[created_at,id]))[2] AS latest_id,
            (array_agg(COALESCE(NULLIF(btrim(token_name), ''), '未知令牌')
              ORDER BY created_at DESC,id DESC))[1] AS token_name
     FROM errors
@@ -128,7 +129,7 @@ def current_prices(model, options):
 
     def value(key):
         raw = options.get(key, {}).get(model)
-        return Decimal(str(raw)) if raw is not None else None
+        return number(raw)
 
     ratio = value("ModelRatio")
     base = ratio * 2 if ratio is not None else None
@@ -184,7 +185,7 @@ def expand_price_rows(rows, options):
     """Group observed prices and ratios; matching prices retain current tier names."""
     expanded = []
     for source in rows:
-        if source.get("metadata_error_count"):
+        if source.get("metadata_error_count") or not source.get("tier_usage"):
             expanded.append(
                 dict(
                     source,
@@ -196,65 +197,7 @@ def expand_price_rows(rows, options):
             )
             continue
         details = price_details(source["model_name"], options)
-        tiers = details["price_tiers"]
-        usage = source.get("tier_usage") or []
-        if usage and all("price_snapshot" in bucket for bucket in usage):
-            expanded.extend(expand_historical_rows(source, details))
-            continue
-        if details["pricing_mode"] != "expression" or not tiers or not usage:
-            grouped = {}
-            for bucket in usage:
-                grouped.setdefault(number(bucket.get("group_ratio")), []).append(bucket)
-            ratios = sorted(
-                grouped, key=lambda ratio: (ratio is None, ratio or Decimal(0))
-            )
-            for index, ratio in enumerate(ratios or [source.get("group_ratio")]):
-                row = (
-                    bucket_row(source, grouped[ratio], ratio) if usage else dict(source)
-                )
-                row.update(details, tier_name="-")
-                if tiers:
-                    row.update(
-                        {field: low_tier(tiers)[field] for field in PRICE_VARS.values()}
-                    )
-                if index:
-                    row["failure_codes"] = {}
-                    row["failure_count"] = 0
-                expanded.append(row)
-            continue
-        by_name = {tier["name"]: tier for tier in tiers}
-        low_name = low_tier(tiers)["name"]
-        grouped = {}
-        for bucket in usage:
-            recorded = bucket.get("matched_tier") or ""
-            name = low_name if recorded and recorded not in by_name else recorded
-            ratio = number(bucket.get("group_ratio"))
-            grouped.setdefault((name, ratio), []).append(bucket)
-        order = {tier["name"]: index for index, tier in enumerate(tiers)}
-        keys = sorted(
-            grouped,
-            key=lambda key: (
-                order.get(key[0], len(tiers)),
-                key[0] == "",
-                key[0],
-                key[1] is None,
-                key[1] or Decimal(0),
-            ),
-        )
-        failure_target = next((key for key in keys if key[0] == ""), keys[0])
-        for key in keys:
-            name, ratio = key
-            buckets = grouped[key]
-            row = bucket_row(source, buckets, ratio)
-            row.update(details)
-            row["tier_name"] = name or "-"
-            tier = by_name.get(name) or low_tier(tiers)
-            if tier:
-                row.update({field: tier[field] for field in PRICE_VARS.values()})
-            if key != failure_target:
-                row["failure_codes"] = {}
-                row["failure_count"] = 0
-            expanded.append(row)
+        expanded.extend(expand_historical_rows(source, details))
     return expanded
 
 
@@ -297,10 +240,11 @@ def expand_historical_rows(source, details):
             }
         grouped[key]["buckets"].append(bucket)
 
+    order = {tier["name"]: i for i, tier in enumerate(candidates)}
     ordered = sorted(
         grouped.values(),
         key=lambda group: (
-            group["tier_name"] == "-",
+            order.get(group["tier_name"], len(order)),
             group["tier_name"],
             tuple("" if x is None else str(x) for x in price_key(group["prices"])),
             group["ratio"] is None,
@@ -315,170 +259,19 @@ def expand_historical_rows(source, details):
         row.update(item["prices"])
         row["tier_name"] = item["tier_name"]
         row["pricing_buckets"] = buckets
+        if item["ratio"] is None:
+            row.update(
+                metadata_error_count=row["request_count"],
+                pricing_mode="unknown",
+                tier_name="-",
+                price_tiers=[],
+                **dict.fromkeys(PRICE_FIELDS),
+            )
         if index:
             row["failure_codes"] = {}
             row["failure_count"] = 0
         result.append(row)
     return result
-
-
-def cost_formula(row):
-    """Explain displayed-token pricing without treating it as historical billing."""
-    if row.get("pricing_mode") == "expression":
-        tiers = row.get("price_tiers", [])
-        source_buckets = row.get("tier_usage") or [
-            {
-                **{field: row[field] for field in TOKEN_FIELDS},
-                "total_tokens": row.get(
-                    "total_tokens", sum(row[field] for field in TOKEN_FIELDS)
-                ),
-                "request_count": row.get("request_count", 0),
-                "matched_tier": "",
-                "group_ratio": row.get("group_ratio"),
-                "amount": row["amount"],
-            }
-        ]
-        by_name = {tier["name"]: tier for tier in tiers}
-        fallback = low_tier(tiers) if tiers else None
-        buckets = []
-        for source in source_buckets:
-            matched = source.get("matched_tier") or ""
-            tier = by_name.get(matched) or fallback
-            inferred = tier is not None and matched not in by_name and len(tiers) > 1
-            ratio = source.get("group_ratio")
-            ratio = Decimal(str(ratio)) if ratio is not None else None
-            actual = Decimal(str(source["amount"]))
-            terms = []
-            calculated = None
-            if tier:
-                # Omitted cache variables remain in p. Per the reporting rule,
-                # all separately priced cache writes use the first (5m) rate.
-                input_count = int(source["input_tokens"])
-                read_count = int(source["cache_read_tokens"])
-                write_count = int(source["cache_write_tokens"])
-                if tier["cache_price"] is None:
-                    input_count += read_count
-                if tier["write_price"] is None:
-                    input_count += write_count
-                for label, count, price in [
-                    ("计价输入", input_count, tier["input_price"]),
-                    ("输出", int(source["output_tokens"]), tier["output_price"]),
-                    (
-                        "缓存读",
-                        read_count if tier["cache_price"] is not None else 0,
-                        tier["cache_price"],
-                    ),
-                    (
-                        "缓存写",
-                        write_count if tier["write_price"] is not None else 0,
-                        tier["write_price"],
-                    ),
-                ]:
-                    weighted = (
-                        Decimal(count) * price
-                        if price is not None
-                        else (Decimal(0) if count == 0 else None)
-                    )
-                    terms.append(
-                        dict(label=label, tokens=count, price=price, weighted=weighted)
-                    )
-                if ratio is not None and all(
-                    term["weighted"] is not None for term in terms
-                ):
-                    calculated = (
-                        sum((term["weighted"] for term in terms), Decimal(0))
-                        * ratio
-                        / 1000000
-                    )
-            buckets.append(
-                {
-                    "tier": tier["name"] if tier else matched or None,
-                    "recorded_tier": matched or None,
-                    "inferred_low_tier": inferred,
-                    "request_count": int(source.get("request_count", 0)),
-                    "total_tokens": int(source["total_tokens"]),
-                    "input_tokens": int(source["input_tokens"]),
-                    "output_tokens": int(source["output_tokens"]),
-                    "cache_read_tokens": int(source["cache_read_tokens"]),
-                    "cache_write_tokens": int(source["cache_write_tokens"]),
-                    "ratio": ratio,
-                    "terms": terms,
-                    "calculated": calculated,
-                    "actual": actual,
-                }
-            )
-        # Logs can use several historical names for the same current tier.
-        # Coalesce those buckets when the effective price and ratio are equal;
-        # different ratios still require separate terms to remain auditable.
-        merged = {}
-        for bucket in buckets:
-            key = (bucket["tier"], bucket["ratio"])
-            if key not in merged:
-                merged[key] = bucket
-                continue
-            target = merged[key]
-            for field in (
-                "request_count",
-                "total_tokens",
-                "input_tokens",
-                "output_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-                "actual",
-            ):
-                target[field] += bucket[field]
-            target["inferred_low_tier"] |= bucket["inferred_low_tier"]
-            if target["recorded_tier"] != bucket["recorded_tier"]:
-                target["recorded_tier"] = None
-            for term, extra in zip(target["terms"], bucket["terms"]):
-                term["tokens"] += extra["tokens"]
-                if term["weighted"] is None or extra["weighted"] is None:
-                    term["weighted"] = None
-                else:
-                    term["weighted"] += extra["weighted"]
-            if target["calculated"] is None or bucket["calculated"] is None:
-                target["calculated"] = None
-            else:
-                target["calculated"] += bucket["calculated"]
-        buckets = list(merged.values())
-        calculated = (
-            sum((bucket["calculated"] for bucket in buckets), Decimal(0))
-            if buckets and all(bucket["calculated"] is not None for bucket in buckets)
-            else None
-        )
-        return dict(
-            mode="expression",
-            tiers=tiers,
-            buckets=buckets,
-            terms=buckets[0]["terms"] if len(buckets) == 1 else [],
-            ratio=row.get("group_ratio"),
-            calculated=calculated,
-            difference=row["amount"] - calculated if calculated is not None else None,
-        )
-    terms = []
-    ratio = row["group_ratio"]
-    for label, token, price in [
-        ("输入", "input_tokens", "input_price"),
-        ("输出", "output_tokens", "output_price"),
-        ("缓存读", "cache_read_tokens", "cache_price"),
-        ("缓存写", "cache_write_tokens", "write_price"),
-    ]:
-        count, unit = row[token], row[price]
-        weighted = (
-            Decimal(count) * unit
-            if unit is not None
-            else (Decimal(0) if count == 0 else None)
-        )
-        terms.append(dict(label=label, tokens=count, price=unit, weighted=weighted))
-    calculated = None
-    if ratio is not None and all(t["weighted"] is not None for t in terms):
-        calculated = sum((t["weighted"] for t in terms), Decimal(0)) * ratio / 1000000
-    return dict(
-        terms=terms,
-        ratio=ratio,
-        calculated=calculated,
-        difference=row["amount"] - calculated if calculated is not None else None,
-    )
 
 
 def historical_cost_formula(row):
@@ -490,24 +283,19 @@ def historical_cost_formula(row):
         read = int(source["cache_read_tokens"])
         write = int(source["cache_write_tokens"])
         input_count = int(source["pricing_input_tokens"])
-        if prices["cache_price"] is None:
-            input_count += read
-        if prices["write_price"] is None:
-            input_count += write
+        # An expression without a cache term counts those tokens in p.
+        # A missing ratio for an actually used category is not such a rule.
+        if (source.get("price_snapshot") or {}).get("expr_b64"):
+            if prices["cache_price"] is None:
+                input_count, read = input_count + read, 0
+            if prices["write_price"] is None:
+                input_count, write = input_count + write, 0
         terms = []
         for label, count, price in (
             ("计价输入", input_count, prices["input_price"]),
             ("输出", int(source["output_tokens"]), prices["output_price"]),
-            (
-                "缓存读",
-                read if prices["cache_price"] is not None else 0,
-                prices["cache_price"],
-            ),
-            (
-                "缓存写",
-                write if prices["write_price"] is not None else 0,
-                prices["write_price"],
-            ),
+            ("缓存读", read, prices["cache_price"]),
+            ("缓存写", write, prices["write_price"]),
         ):
             weighted = (
                 Decimal(count) * price
@@ -521,7 +309,9 @@ def historical_cost_formula(row):
             )
         calculated = (
             sum((term["weighted"] for term in terms), Decimal(0)) * ratio / 1000000
-            if ratio is not None and all(term["weighted"] is not None for term in terms)
+            if ratio is not None
+            and any(price is not None for price in prices.values())
+            and all(term["weighted"] is not None for term in terms)
             else None
         )
         key = ratio
@@ -569,14 +359,14 @@ def decorate(rows, options):
     rows = expand_price_rows(rows, options)
     for row in rows:
         row["display_name"] = (row.get("display_name") or "").strip()
-        if row.get("metadata_error_count"):
+        if row.get("metadata_error_count") or not row.get("pricing_buckets"):
             row.update(
                 cost_formula=dict(
                     mode="unknown",
                     calculated=None,
                     difference=None,
                     actual=row["amount"],
-                    metadata_error_count=row["metadata_error_count"],
+                    metadata_error_count=row.get("metadata_error_count", 0),
                 ),
             )
             continue
@@ -584,11 +374,7 @@ def decorate(rows, options):
             row[field] = int(row[field])
         if row.get("pricing_input_tokens") is not None:
             row["pricing_input_tokens"] = int(row["pricing_input_tokens"])
-        row["cost_formula"] = (
-            historical_cost_formula(row)
-            if "pricing_buckets" in row
-            else cost_formula(row)
-        )
+        row["cost_formula"] = historical_cost_formula(row)
     return rows
 
 
@@ -604,17 +390,79 @@ def load_site_name():
     return (row[0] or "").strip() if row and (row[0] or "").strip() else "New API"
 
 
-def failure_key(row, by_token):
-    key = (row["user_id"], row["username"], row["model_name"])
-    return key + ((row.get("token_id"),) if by_token else ())
+def _user_key(row):
+    """A name is a display label, not a stable identity."""
+    uid = row["user_id"]
+    return (uid, None if uid is not None else row.get("username"))
+
+
+def _latest(row):
+    return max(
+        (
+            (bucket["latest_at"], bucket["latest_id"])
+            for bucket in row.get("tier_usage") or []
+            if "latest_at" in bucket and "latest_id" in bucket
+        ),
+        default=(row.get("latest_at", -1), row.get("latest_id", -1)),
+    )
+
+
+def _key(row, by_token):
+    return (
+        _user_key(row),
+        row["model_name"],
+        row.get("token_id") if by_token else None,
+    )
+
+
+def _combine_aliases(rows, failures, by_token):
+    """Fold renamed principals before splitting tariffs. Unknown metadata
+    remains separate from valid price buckets, even for the same KEY.
+    """
+    users, tokens, grouped = {}, {}, {}
+    for collection in (rows, failures):
+        for row in collection:
+            user = _user_key(row)
+            stamp = _latest(row)
+            if row.get("username") and (user not in users or users[user][0] < stamp):
+                users[user] = (stamp, row["username"])
+            token = (user, row.get("token_id"))
+            if (
+                by_token
+                and row.get("token_name")
+                and (token not in tokens or tokens[token][0] < stamp)
+            ):
+                tokens[token] = (stamp, row["token_name"])
+            if collection is rows and row.get("tier_usage"):
+                key = _key(row, by_token)
+                if key in grouped:
+                    grouped[key]["tier_usage"].extend(row["tier_usage"])
+                else:
+                    grouped[key] = row
+    if grouped:
+        rows[:] = [
+            r
+            for r in rows
+            if not r.get("tier_usage") or grouped[_key(r, by_token)] is r
+        ]
+    for collection in (rows, failures):
+        for row in collection:
+            user = _user_key(row)
+            if user in users:
+                row["username"] = users[user][1]
+            token = (user, row.get("token_id"))
+            if by_token and token in tokens:
+                row["token_name"] = tokens[token][1]
 
 
 def merge_failures(rows, failures, by_token):
-    """Attach status counts and retain dimensions that have only failed requests."""
-    by_key = {failure_key(row, by_token): row for row in rows}
-    latest = {}
+    """Attach failure counts exactly once per identity, never once per tariff."""
+    _combine_aliases(rows, failures, by_token)
+    by_key = {}
+    for row in rows:
+        by_key.setdefault(_key(row, by_token), row)
     for failure in failures:
-        key = failure_key(failure, by_token)
+        key = _key(failure, by_token)
         row = by_key.get(key)
         if row is None:
             row = dict(
@@ -636,34 +484,30 @@ def merge_failures(rows, failures, by_token):
             )
             rows.append(row)
             by_key[key] = row
-        row.setdefault("failure_codes", {})[failure["status_code"]] = int(
-            failure["failure_count"]
-        )
-        previous_latest = latest.get(key)
-        if by_token and (
-            previous_latest is None or failure["latest_at"] > previous_latest
-        ):
-            row["token_name"] = failure["token_name"]
-            latest[key] = failure["latest_at"]
-    for row in rows:
         codes = row.setdefault("failure_codes", {})
-        row["failure_codes"] = dict(
-            sorted(
-                codes.items(),
-                key=lambda item: (
-                    not item[0].isdigit(),
-                    int(item[0]) if item[0].isdigit() else item[0],
-                ),
-            )
+        code = failure["status_code"]
+        codes[code] = codes.get(code, 0) + int(failure["failure_count"])
+
+    def code_order(item):
+        code = item[0]
+        return (
+            (0, int(code))
+            if code.isascii() and code.isdigit() and len(code) <= 10
+            else (1, code)
         )
+
+    for row in rows:
+        codes = row.get("failure_codes", {})
+        row["failure_codes"] = dict(sorted(codes.items(), key=code_order))
         row["failure_count"] = sum(codes.values())
     rows.sort(
         key=lambda row: (
-            row["username"],
-            row["user_id"],
-            row.get("token_name", ""),
+            row["username"] or "",
+            row["user_id"] or 0,
+            row.get("token_name") or "",
+            row.get("token_id") or 0,
             -(row["total_tokens"] or 0),
-            row["model_name"],
+            row["model_name"] or "",
         )
     )
     return rows
@@ -755,6 +599,7 @@ def load_report(
             invalid = True
         if invalid:
             rows = metadata_fallback.load(conn, params, scoped_sql)
+        failures = []
         if include_failures:
             try:
                 with conn.transaction():
@@ -770,7 +615,7 @@ def load_report(
                 failures = metadata_fallback.load(
                     conn, params, scoped_sql, failures=True
                 )
-            merge_failures(rows, failures, by_token)
+        merge_failures(rows, failures, by_token)
         user_ids = list({row["user_id"] for row in rows})
         names = {}
         if user_ids:
@@ -862,13 +707,14 @@ def known_sum(rows, field):
 
 
 def totals(rows, start=None, end=None):
+    rows = [row for row in rows if row["request_count"] > 0]
     tokens = known_sum(rows, "total_tokens")
     amount = sum((r["amount"] for r in rows), Decimal(0))
     result = {
         "total_tokens": tokens,
         "amount": amount,
         "request_count": sum(r["request_count"] for r in rows),
-        "users": len({r["user_id"] for r in rows}),
+        "users": len({_user_key(r) for r in rows}),
         "models": len({r["model_name"] for r in rows}),
         **{field: known_sum(rows, field) for field in TOKEN_FIELDS},
     }
@@ -888,12 +734,14 @@ def rankings(rows):
     """Aggregate before ranking; normalized totals avoid counting caches twice."""
     users, models = {}, {}
     for row in rows:
-        key = (row["user_id"], row["username"])
+        if row["request_count"] <= 0:
+            continue
+        key = _user_key(row)
         user = users.setdefault(
             key,
             dict(
                 user_id=key[0],
-                username=key[1],
+                username=row["username"],
                 display_name=row.get("display_name", ""),
                 amount=Decimal(0),
                 total_tokens=0,
@@ -912,19 +760,20 @@ def rankings(rows):
     return {
         "model_amount": sorted(
             (dict(model_name=k, amount=v) for k, v in models.items()),
-            key=lambda r: (-r["amount"], r["model_name"]),
+            key=lambda r: (-r["amount"], r["model_name"] or ""),
         ),
         "user_tokens": sorted(
             users.values(),
             key=lambda r: (
                 r["total_tokens"] is None,
                 -(r["total_tokens"] or 0),
-                r["username"],
-                r["user_id"],
+                r["username"] or "",
+                r["user_id"] or 0,
             ),
         ),
         "user_amount": sorted(
-            users.values(), key=lambda r: (-r["amount"], r["username"], r["user_id"])
+            users.values(),
+            key=lambda r: (-r["amount"], r["username"] or "", r["user_id"] or 0),
         ),
     }
 
@@ -940,6 +789,25 @@ def append_literal(sheet, values):
 def export_excel(rows, start, end, *, usd_cny_rate):
     """Merge user cells, retain numeric prices and calculate totals with SUM."""
     rows = display_currency.rmb_rows(rows, usd_cny_rate)
+    # Display labels only. Keep raw dimensions until after aggregation, so a
+    # real user named “未知用户” cannot absorb an unowned log entry.
+    owners = {}
+    for row in rows:
+        owners.setdefault(row["username"], set()).add(_user_key(row))
+
+    def excel_value(row, field):
+        value = row.get(field)
+        if field == "username":
+            label = value or "未知用户"
+            if not value or len(owners[value]) > 1:
+                uid = row["user_id"]
+                return (
+                    f"{label}（ID {uid}）" if uid is not None else f"{label}（无 ID）"
+                )
+        if field == "model_name" and not value:
+            return "未知模型"
+        return value
+
     wb = Workbook()
     ws = wb.active
     ws.title = "用户模型用量"
@@ -954,7 +822,7 @@ def export_excel(rows, start, end, *, usd_cny_rate):
     ws.merge_cells("C1:P1")
     ws.append(HEADERS)
     for r in rows:
-        values = [r.get(f) for f in FIELDS]
+        values = [excel_value(r, f) for f in FIELDS]
         append_literal(ws, values)
         # Treat database names literally, including strings starting with '='.
         for col in (1, 2, 4, 5):
@@ -1032,7 +900,9 @@ def export_excel(rows, start, end, *, usd_cny_rate):
             sheet.merge_cells("C1:H1")
         sheet.append(["序号", *[label for label, _ in columns]])
         for rank, row in enumerate(ranked[key], 1):
-            append_literal(sheet, [rank, *[row[field] for _, field in columns]])
+            append_literal(
+                sheet, [rank, *[excel_value(row, field) for _, field in columns]]
+            )
             for col, (_, field) in enumerate(columns, 2):
                 if field in ("username", "display_name"):
                     sheet.cell(sheet.max_row, col).data_type = "s"

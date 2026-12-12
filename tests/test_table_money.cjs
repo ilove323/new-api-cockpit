@@ -465,3 +465,15 @@ test('unknown expression prices stay unknown when changing the detail currency',
   assert.equal(cells.find(c=>c.dataset.column==='input_price').textContent,'无法拆分');
   assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
 });
+test('same name does not pool different owners; anonymous and free consumption still render',async()=>{
+  const h=harness({usageRows:[
+    {...row,amount:2},{...row,model_name:'z',amount:3},
+    {...row,user_id:2,amount:1},{...row,user_id:3,username:null,model_name:null,amount:0},
+  ]});
+  await h.run('query()');
+  const lines=()=>h.elements.get('chart').children.map(el=>[el.children[0].textContent,el.children[2].dataset.usd]);
+  assert.ok(lines().some(([label])=>label.endsWith('未知模型')));
+  await h.context.document.querySelectorAll('[data-ranking]').find(b=>b.dataset.ranking==='user_amount').fire('click');
+  assert.deepEqual(lines(),[['1. tester（ID 1）','5'],['2. tester（ID 2）','1'],['3. 未知用户（ID 3）','0']]);
+  assert.equal(h.elements.get('counts').textContent,'3 / 3');
+});
