@@ -156,9 +156,16 @@ class ScopeDatabaseTest(unittest.TestCase):
         self.catalog.append(dict(channel_id=2, channel_name="two", tag_value="B"))
         scopes.refresh_scopes()
         self.assertIn(self.ids["B"], [r["id"] for r in scopes.list_scopes(False)])
-        self.assertEqual(scopes.channel_filter(self.ids["B"], False), [2])
-        self.assertEqual(set(scopes.channel_filter(2, False)), {0, None, 99})
-        self.assertIsNone(scopes.channel_filter(1, False))
+        tag = scopes.get_scope(self.ids["B"])
+        ungrouped = scopes.get_scope(2)
+        self.assertEqual(scopes.report_filter(tag), {"channel_ids": [2]})
+        self.assertEqual(
+            set(scopes.report_filter(ungrouped)["excluded_channel_ids"]), {1, 2}
+        )
+        self.assertEqual(scopes.report_filter(scopes.get_scope(1)), {})
+        # The tag still exists after its channels move; it must not become all.
+        next(row for row in self.catalog if row["channel_id"] == 2)["tag_value"] = "C"
+        self.assertEqual(scopes.report_filter(tag), {"channel_ids": []})
 
     def test_independent_alerts_recovery_and_disabled_live_balance(self):
         now = datetime.now(balance.TZ)

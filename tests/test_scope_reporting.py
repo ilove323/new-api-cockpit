@@ -33,8 +33,8 @@ class ScopeReportingTest(unittest.TestCase):
         )
         self.channels = self.stack.enter_context(
             patch(
-                "new_api_cockpit.app.scope_backend.channel_filter",
-                return_value=[11, 12],
+                "new_api_cockpit.app.scope_backend.report_filter",
+                return_value={"channel_ids": [11, 12]},
             )
         )
         self.load = self.stack.enter_context(
@@ -95,7 +95,7 @@ class ScopeReportingTest(unittest.TestCase):
         self.resolve.assert_not_called()
         self.channels.assert_not_called()
         self.assertNotIn("channel_ids", self.load.call_args.kwargs)
-        self.channels.return_value = []
+        self.channels.return_value = {"channel_ids": []}
         self.get("usage")
         self.assertEqual(self.load.call_args.kwargs["channel_ids"], [])
 
@@ -129,14 +129,12 @@ class ScopeReportingTest(unittest.TestCase):
 
     def test_ungrouped_excludes_tagged_not_unknown_historical_channels(self):
         self.resolve.return_value = {"id": 2, "kind": "ungrouped", "tag_value": ""}
-        with patch("new_api_cockpit.app.balance.connect") as connect:
-            connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [
-                {"channel_id": 11}
-            ]
-            response = self.get("usage", self.query.replace("scope_id=3", "scope_id=2"))
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(self.load.call_args.kwargs["excluded_channel_ids"], [11])
-            self.assertNotIn("channel_ids", self.load.call_args.kwargs)
+        self.channels.return_value = {"excluded_channel_ids": [11]}
+        response = self.get("usage", self.query.replace("scope_id=3", "scope_id=2"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.load.call_args.kwargs["excluded_channel_ids"], [11])
+        self.assertNotIn("channel_ids", self.load.call_args.kwargs)
+        self.channels.assert_called_once_with(self.resolve.return_value)
 
     def test_export_uses_scope_and_filename_without_diagnostics(self):
         response = self.get("export", self.query + "&include_failures=1")
@@ -260,23 +258,15 @@ class ScopeReportingTest(unittest.TestCase):
             load.assert_called_once_with(None)
             self.resolve.assert_not_called()
 
-    def test_readonly_option_queries_pass_empty_channel_array(self):
+    def test_empty_ledger_needs_no_log_connection_for_picker_options(self):
         with patch.object(report.psycopg, "connect") as connect:
-            conn = connect.return_value.__enter__.return_value
-            conn.execute.return_value.fetchall.return_value = []
-            for function in [report.load_token_options, report.load_group_options]:
-                function("2026-07-01", "2026-07-31", channel_ids=[])
-                sql, args = conn.execute.call_args.args
-                self.assertIn("channel_id = ANY", sql)
-                self.assertEqual(args["channel_ids"], [])
-                self.assertEqual(args["types"], [2])
+            for function in (report.load_token_options, report.load_group_options):
                 self.assertEqual(
-                    (args["start"], args["end"]),
-                    report.period("2026-07-01", "2026-07-31"),
+                    function("2026-07-01", "2026-07-31", channel_ids=[]), []
                 )
-            self.assertIn(
-                "default_transaction_read_only=on", connect.call_args.kwargs["options"]
-            )
+                with self.assertRaises(ValueError):
+                    function("invalid", "2026-07-31", channel_ids=[])
+            connect.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("PGHOST"), "PostgreSQL requires PGHOST")
@@ -359,18 +349,19 @@ class ScopeSQLTest(unittest.TestCase):
                             patch.object(report.psycopg, "connect") as connect,
                         ):
                             mocked = connect.return_value.__enter__.return_value
-                            load(
+                            mocked.execute.side_effect = lambda query, params: (
+                                conn.execute(
+                                    prefix + query,
+                                    dict(params, fixtures=json.dumps(fixtures)),
+                                )
+                            )
+                            rows = load(
                                 "1970-01-01T08:00:00",
                                 "1970-01-01T08:00:19",
                                 include_failures=include_failures,
                                 channel_ids=channel_ids,
                                 excluded_channel_ids=excluded_ids,
                             )
-                            query, params = mocked.execute.call_args.args
-                            rows = conn.execute(
-                                prefix + query,
-                                dict(params, fixtures=json.dumps(fixtures)),
-                            ).fetchall()
                             expected = (
                                 count * (2 if include_failures else 1)
                                 if load is report.load_token_options

@@ -569,6 +569,10 @@ def scoped_sql(query, channel_ids, excluded_channel_ids=None, *, predicates=""):
     None means all channels; an empty array deliberately returns no records.
     The caller resolves channel IDs from the balance channel-tag inventory.
     """
+    # Empty ledgers are not unfiltered ledgers. A parameterized ANY + NULL
+    # arm can still force a sequential scan under a generic PostgreSQL plan.
+    if channel_ids is not None and not channel_ids:
+        return query.replace("/* scope_channels */", "AND FALSE")
     clause = (
         "AND (channel_id = ANY(%(channel_ids)s::bigint[]) OR "
         "(channel_id IS NULL AND array_position(%(channel_ids)s::bigint[], NULL) IS NOT NULL))"
@@ -633,6 +637,10 @@ def load_report(
         scope = partial(
             scoped_sql, predicates=dimensions.bind(params) if dimensions else ""
         )
+        if channel_ids is not None and not channel_ids:
+            if currency_display is not None:
+                currency_display.update(settings)
+            return []
         # Savepoints retain the SAME read-only repeatable-read snapshot on a
         # cast failure. Fallback is exceptional, streamed and never skips fees.
         try:
@@ -702,6 +710,8 @@ def _load_usage_options(
 ):
     """Use the report's time, log types and channel rules for filter options."""
     first, last = period(start, end)
+    if channel_ids is not None and not channel_ids:
+        return []
     params = dict(
         types=[2, 5] if include_failures else [2],
         start=first,

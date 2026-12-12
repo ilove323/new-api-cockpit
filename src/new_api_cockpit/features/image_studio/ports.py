@@ -16,13 +16,12 @@ class TokenProvider(Protocol):
     """
 
     def list_tokens(self, access: RequestAccess, *, group=None) -> list[dict]: ...
-    def routing_groups(self, access: RequestAccess, token_id: int) -> list[str]: ...
-    def list_models(
-        self, access: RequestAccess, token_id: int, *, group=None
-    ) -> list[dict]: ...
-    def lease_key(
-        self, access: RequestAccess, token_id: int, *, group=None
-    ) -> AbstractContextManager[str]: ...
+    def routed_models(
+        self, access: RequestAccess, token_id: int
+    ) -> tuple[list[dict], list[str], bytes]: ...
+    def lease_routed_key(
+        self, access: RequestAccess, token_id: int, model: str, version: bytes
+    ) -> AbstractContextManager[tuple[str, list[str]]]: ...
 
 
 class SourceDb(Protocol):

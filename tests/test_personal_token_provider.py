@@ -83,6 +83,43 @@ class TokenProviderTest(unittest.TestCase):
             with self.provider.lease_key(self.access, 7):
                 self.fail("must not yield a key after owner changed")
 
+    def test_sensitive_read_does_not_publish_a_secret_after_policy_change(self):
+        upstream = self.provider.upstream
+
+        def changed(path, *args, **kw):
+            response = upstream(path, *args, **kw)
+            if path.endswith("/key"):
+                self.row["model_limits"] = "denied"
+            return response
+
+        self.provider.upstream = changed
+        with self.assertRaises(TokenError):
+            self.provider.routed_models(self.access, 7)
+        self.assertNotIn("/v1/models", self.calls)
+        self.assertFalse(self.provider._keys)
+
+    def test_transient_catalogue_is_not_authorization_and_rejects_rebinding(self):
+        _, _, version = self.provider.routed_models(self.access, 7)
+        for other in (
+            RequestAccess(Principal(12), "new-credential"),
+            RequestAccess(Principal(12, session_id="new"), self.access.credential),
+            RequestAccess(Principal(42), self.access.credential),
+        ):
+            with self.subTest(principal=other.principal), self.assertRaises(TokenError):
+                with self.provider.lease_routed_key(other, 7, "allowed", version):
+                    self.fail("catalogue crossed identity or session")
+        self.assertEqual(self.calls.count("/api/token/7/key"), 1)
+        self.row["remain_quota"] -= 1
+        with self.provider.lease_routed_key(self.access, 7, "allowed", version) as (
+            _,
+            groups,
+        ):
+            self.assertEqual(groups, ["GPT"])
+        self.row["status"] = 2
+        with self.assertRaises(TokenError):
+            with self.provider.lease_routed_key(self.access, 7, "allowed", version):
+                self.fail("disabled token was reused")
+
     def test_routing_groups_use_current_token_policy_not_a_named_group(self):
         upstream = self.provider.upstream
 
@@ -118,7 +155,15 @@ class TokenProviderTest(unittest.TestCase):
                 pass
         self.assertEqual(self.calls.count("/api/token/7/key"), 1)
         self.assertEqual(self.calls.count("/v1/models"), 30)
-        self.assertEqual(self.calls.count("/api/token/7"), 61)
+        # Thirty independent catalogues plus thirty independent leases.
+        # The only extra read allowed is after revealing the cold secret.
+        self.assertLessEqual(self.calls.count("/api/token/7"), 61)
+        self.row["status"] = 2
+        with self.assertRaises(TokenError):
+            with self.provider.lease_key(self.access, 7):
+                self.fail("independent lease must check revocation")
+        with self.assertRaises(TokenError):
+            self.provider.list_models(self.access, 7)
         self.assertNotIn("x" * 48, repr(self.provider._keys))
 
     def test_warm_cache_still_checks_owner_status_group_and_current_model_limits(self):

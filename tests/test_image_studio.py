@@ -291,6 +291,94 @@ class ImageStudioTest(unittest.TestCase):
         self.claim.assert_not_called()
         self.send.assert_not_called()
 
+    def test_generation_read_budget_and_fresh_route_for_cold_and_warm_tokens(self):
+        for group in ("海外模型", "auto"):
+            with self.subTest(group=group):
+                self.upstream.side_effect = lambda path, *a, **kw: (
+                    {"data": owned(group=group)}
+                    if path == "/api/token/7"
+                    else api(path, *a, **kw)
+                )
+                for cold in (True, False):
+                    self.upstream.reset_mock()
+                    self.send.reset_mock()
+                    self.routes.reset_mock()
+                    # Distinct logins ensure each group's first operation is cold.
+                    studio.run(OWNER, "fixture-session-" + group, self.body())
+                    calls = [c.args[0] for c in self.upstream.call_args_list]
+                    self.assertEqual(calls.count("/v1/models"), 1)
+                    self.assertEqual(calls.count("/api/token/7/key"), int(cold))
+                    self.assertEqual(
+                        calls.count("/api/token/auto-groups"),
+                        2 if group == "auto" else 0,
+                    )
+                    self.assertIn(
+                        "/api/token/7", calls[calls.index("/v1/models") + 1 :]
+                    )
+                    if cold:
+                        self.assertIn(
+                            "/api/token/7",
+                            calls[
+                                calls.index("/api/token/7/key") + 1 : calls.index(
+                                    "/v1/models"
+                                )
+                            ],
+                        )
+                    self.assertLessEqual(
+                        len(calls), (5 if cold else 3) + (2 if group == "auto" else 0)
+                    )
+                    self.assertEqual(self.routes.call_count, 2)
+                    self.send.assert_called_once()
+
+    def test_changed_authorization_during_validation_never_claims_a_paid_request(self):
+        for changes in (
+            {"status": 2},
+            {"expired_time": 1},
+            {"remain_quota": 0},
+            {"user_id": 99},
+            {"key": "rotated-mask"},
+            {"group": "foreign"},
+            {"allow_ips": "127.0.0.1"},
+            {"model_limits_enabled": True, "model_limits": "other"},
+        ):
+            with self.subTest(affected=list(changes)):
+                changed = False
+
+                def reply(path, *a, **kw):
+                    nonlocal changed
+                    if path == "/api/token/7" and changed:
+                        return {"data": owned(**changes)}
+                    return api(path, *a, **kw)
+
+                def validate(*a, **kw):
+                    nonlocal changed
+                    changed = True
+
+                self.upstream.side_effect = reply
+                with (
+                    patch.object(studio, "_validate_inputs", side_effect=validate),
+                    self.assertRaises((ManualError, studio.StudioError)),
+                ):
+                    studio.run(OWNER, "fixture", self.body())
+                self.claim.assert_not_called()
+                self.send.assert_not_called()
+
+    def test_inherited_auto_change_without_any_token_edit_is_still_detected(self):
+        policies = iter([["海外模型"], ["备用"]])
+
+        def upstream(path, *a, **kw):
+            if path == "/api/token/7":
+                return {"data": owned(group="auto")}
+            if path == "/api/token/auto-groups":
+                return {"data": {"groups": next(policies), "max_count": 8}}
+            return api(path, *a, **kw)
+
+        self.upstream.side_effect = upstream
+        with self.assertRaises((ManualError, studio.StudioError)):
+            studio.run(OWNER, "fixture", self.body())
+        self.claim.assert_not_called()
+        self.send.assert_not_called()
+
     def test_owner_change_after_models_is_rechecked_before_receipt_or_paid_post(self):
         changed = False
 

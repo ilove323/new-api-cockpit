@@ -436,15 +436,36 @@ async function fetchOptions(path,params,signal){
     return result.rows;
   }catch{return null;}
 }
-function attachOptions(id,promise,populate,report){
-  const options=$(id+'-options');
-  options.replaceChildren();options.textContent='正在加载…';options.setAttribute('aria-busy','true');
-  promise.then(rows=>{
-    if(snapshot!==report)return;
-    options.setAttribute('aria-busy','false');
-    if(rows===null){options.textContent='加载失败，请重新查询。';return;}
-    populate(rows);
-  });
+// Unselected options can be expensive log scans. Load each picker only on
+// first use, pinned to the visible query rather than unsent date inputs.
+const pickers={
+  token:{path:'tokens',populate:populateTokenFilter},
+  group:{path:'groups',populate:populateGroupFilter}
+};
+function resetPicker(id,rows){
+  const picker=pickers[id],options=$(id+'-options');
+  picker.pending?.cancel();picker.pending=null;
+  picker.loaded=Array.isArray(rows);
+  options.setAttribute('aria-busy','false');
+  if(picker.loaded)picker.populate(rows);
+  else{
+    options.replaceChildren();
+    $(id+'-summary').textContent=filterTitle[id];$(id+'-summary').title='';
+  }
+}
+async function openPicker(id){
+  const picker=pickers[id],options=$(id+'-options');
+  if(!snapshot||activeQuery||!$(id+'-filter').open||picker.pending||picker.loaded)return;
+  const task=picker.pending=job(),report=snapshot;
+  options.textContent='正在加载…';options.setAttribute('aria-busy','true');
+  const rows=await fetchOptions(picker.path,reportParams(report,snapshotIncludesFailures),task.signal);
+  if(picker.pending!==task||snapshot!==report||task.epoch!==Scope.epoch)return;
+  picker.pending=null;options.setAttribute('aria-busy','false');
+  if(rows===null){options.textContent='加载失败，重新展开可重试。';return;}
+  picker.loaded=true;picker.populate(rows);
+}
+for(const id of Object.keys(pickers)){
+  $(id+'-filter').addEventListener('toggle',()=>openPicker(id));
 }
 async function refreshSelection(mode=activeDetail?.mode||detailMode){
   if(!snapshot||activeQuery)return;
@@ -556,7 +577,9 @@ async function query(event,range){
   updateExports();$('status').className='';$('status').textContent='正在查询…';
   try{
     const report=readReport('',new URLSearchParams(key+'&details=lazy'),{signal:current.signal},'查询失败，请重试');
-    const tokens=fetchOptions('tokens',params,current.signal),groups=fetchOptions('groups',params,current.signal);
+    // Only active filters need revalidation before the new view can commit.
+    const options=id=>choice[id].length?fetchOptions(pickers[id].path,params,current.signal):null;
+    const tokens=options('token'),groups=options('group');
     const result=await report;
     if(!valid())return;
     if(!result.totals||!result.updated_at)throw new Error('报表不完整，请重新查询。');
@@ -564,14 +587,13 @@ async function query(event,range){
     // succeeded. Optional pickers can finish later without blocking totals.
     const [part,tokenRows,groupRows]=await Promise.all([
       detailPart(result,includeFailures,mode,choice,current.signal),
-      choice.token.length?tokens:null,choice.group.length?groups:null
+      tokens,groups
     ]);
     if(!valid())return;
     if((choice.token.length&&!tokenRows)||(choice.group.length&&!groupRows))throw new Error('筛选项加载失败，请重新查询。');
     snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;
     commitDetail(mode,choice,part);
-    if(tokenRows)populateTokenFilter(tokenRows);else attachOptions('token',tokens,populateTokenFilter,result);
-    if(groupRows)populateGroupFilter(groupRows);else attachOptions('group',groups,populateGroupFilter,result);
+    resetPicker('token',tokenRows);resetPicker('group',groupRows);
     populateLocalFilters(result.rows);
     $('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';
     window.CockpitChannelFlow?.reset();render();
@@ -586,6 +608,7 @@ async function query(event,range){
   }finally{
     if(valid()){
       activeQuery=null;$('detail-panel').inert=false;
+      for(const id of Object.keys(pickers))openPicker(id);
       $('query').setAttribute('aria-busy','false');$('column-failure-requests').disabled=false;updateExports();
     }
   }
@@ -640,7 +663,8 @@ window.addEventListener('scopechange',()=>{
   detailAmounts.clear();delete $('amount').dataset.usd;
   detailPage=null;$('usage-pagination').hidden=true;$('usage-page').textContent='';
   snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;
-  for(const key of Object.keys(filterTitle)){
+  for(const id of Object.keys(pickers)){resetPicker(id,null);$(id+'-filter').open=false;}
+  for(const key of ['user','model']){
     $(key+'-options').replaceChildren();populateFilter(key,filterTitle[key],[],x=>x);
   }
   $('usage-exchange-rate').textContent='';

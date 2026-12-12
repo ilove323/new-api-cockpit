@@ -4,6 +4,8 @@ No PAT provisioning, token mutations or key persistence. Callers choose the
 existing bounded New API client; only explicit key lookup reads a raw key.
 """
 
+import hashlib
+import json
 import re
 import time
 
@@ -84,13 +86,40 @@ def owned_row(user, credential, body, *, upstream, group=None):
     return row
 
 
+def policy_version(row):
+    """Request-scoped fingerprint, never a credential or proof of authorization.
+
+    A positive remaining quota can decrease while a request is prepared.
+    Each fresh owned_row checks usability, not exact counter equality.
+    """
+    fields = (
+        "id",
+        "user_id",
+        "key",
+        "status",
+        "expired_time",
+        "unlimited_quota",
+        "group",
+        "auto_groups",
+        "cross_group_retry",
+        "model_limits_enabled",
+        "model_limits",
+        "allow_ips",
+    )
+    return hashlib.sha256(
+        json.dumps([row.get(k) for k in fields], sort_keys=True).encode()
+    ).digest()
+
+
 def key_for(user, credential, body, *, upstream, group=None):
-    target = owned_row(user, credential, body, upstream=upstream, group=group)["id"]
-    return _reveal_owned_key(user, credential, target, upstream=upstream, group=group)
+    row = owned_row(user, credential, body, upstream=upstream, group=group)
+    return _reveal_owned_key(user, credential, row, upstream=upstream, group=group)
 
 
-def _reveal_owned_key(user, credential, target, *, upstream, group=None):
+def _reveal_owned_key(user, credential, row, *, upstream, group=None):
     """Internal continuation after owned_row; revalidate after the secret read."""
+    target = row["id"]
+    before = policy_version(row)
     result = upstream(f"/api/token/{target}/key", credential, user["id"], body={})
     data = result.get("data")
     raw = data.get("key") if isinstance(data, dict) else None
@@ -99,5 +128,9 @@ def _reveal_owned_key(user, credential, target, *, upstream, group=None):
     raw = raw.removeprefix("sk-")
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", raw) or raw.startswith("sk-"):
         raise TokenError("New API 模型调用 KEY 格式无效。", 502)
-    owned_row(user, credential, {"token_id": target}, upstream=upstream, group=group)
+    after = owned_row(
+        user, credential, {"token_id": target}, upstream=upstream, group=group
+    )
+    if policy_version(after) != before:
+        raise TokenError("令牌设置已变化，请重新加载。", 409)
     return "sk-" + raw

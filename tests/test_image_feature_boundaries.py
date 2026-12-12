@@ -182,14 +182,18 @@ print(json.dumps(modules))
         ):
             order, active = [], []
             tokens, receipt = MagicMock(), MagicMock()
-            tokens.list_models.return_value = [{"id": "gpt-image-2", "protocols": []}]
+            tokens.routed_models.return_value = (
+                [{"id": "gpt-image-2", "protocols": []}],
+                ["default"],
+                b"revision",
+            )
 
             @contextmanager
             def lease(*args, **kwargs):
                 order.append("lease")
                 active.append(True)
                 try:
-                    yield "sk-fixture-only"
+                    yield "sk-fixture-only", ["default"]
                 finally:
                     active.clear()
                     order.append("release")
@@ -214,7 +218,7 @@ print(json.dumps(modules))
                 self.assertEqual(state, terminal)
                 order.append("finish")
 
-            tokens.lease_key.side_effect = lease
+            tokens.lease_routed_key.side_effect = lease
             receipt.finish.side_effect = finish
             with (
                 self.subTest(error=type(error).__name__),
@@ -231,8 +235,10 @@ print(json.dumps(modules))
                 else:
                     self.assertEqual(service.run(ACCESS, None, body)["images"], [])
                 paid.assert_called_once()
-            tokens.list_models.assert_called_once_with(ACCESS, 7)
-            tokens.lease_key.assert_called_once_with(ACCESS, 7)
+            tokens.routed_models.assert_called_once_with(ACCESS, 7)
+            tokens.lease_routed_key.assert_called_once_with(
+                ACCESS, 7, body["model"], b"revision"
+            )
             self.assertEqual(order, ["lease", "claim", "send", "finish", "release"])
             self.assertFalse(active)
 
@@ -377,7 +383,7 @@ class ImageFeatureHttpTest(unittest.TestCase):
             error = ValueError("adapter internal wording must not leak")
             error.reason = reason
             tokens = MagicMock()
-            tokens.list_models.side_effect = error
+            tokens.routed_models.side_effect = error
             with (
                 self.subTest(reason=reason),
                 patch.object(service, "_dependencies", (tokens, MagicMock())),

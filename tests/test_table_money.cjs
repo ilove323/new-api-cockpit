@@ -70,7 +70,9 @@ function harness({search='',preferences,site='CNY',rate='1',usageRows=[row]}={})
   context.window.CockpitReportCurrency.configure({default_currency:site,usd_cny_rate:rate,rate_source:'USDExchangeRate'});
   vm.runInContext(fs.readFileSync(path.join(root,'presets.js'),'utf8'),context);
   vm.runInContext(fs.readFileSync(path.join(root,'app.js'),'utf8'),context);
-  return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),select:(id,value)=>{
+  return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),open:id=>{
+    const picker=get(id+'-filter');picker.open=true;return picker.fire('toggle');
+  },select:(id,value)=>{
     const input=get(id+'-options').querySelectorAll('label').flatMap(el=>el.children).find(el=>el.tag==='input'&&el.value===value);
     assert.ok(input,`${id}: ${value}`);input.checked=true;
   }};
@@ -154,6 +156,21 @@ test('display minimum does not inflate totals or turn a real ranking into a tie'
   assert.deepEqual(bars.map(bar=>bar.children[0].textContent),['1. z','2. a']);
   assert.deepEqual(bars.map(bar=>bar.children.at(-1).textContent),['$ 0.0001','$ 0.0001']);
 });
+test('unused pickers never query; opening twice uses the same range, not unsent dates',async()=>{
+  const h=harness();
+  await h.run('query()');
+  assert.equal(h.requests.length,1);
+  h.elements.get('start').value='2026-08-01T00:00:00';
+  await h.open('token');await h.open('token');
+  assert.equal(h.requests.length,2);
+  const fetched=new URL(h.requests.at(-1),'https://fixture.invalid');
+  assert.ok(fetched.pathname.endsWith('/tokens'));
+  assert.equal(fetched.searchParams.get('start'),h.run('snapshot.start'));
+  h.elements.get('token-filter').open=false;
+  await h.run('query()');assert.equal(h.requests.length,3);
+  await h.open('token');assert.equal(h.requests.length,4);
+  assert.equal(new URL(h.requests.at(-1),'https://fixture.invalid').searchParams.get('start'),'2026-08-01T00:00:00');
+});
 test('a slow filter cannot block the total or replace a newer report for the same ledger',async()=>{
   const h=harness();
   let release;
@@ -166,12 +183,16 @@ test('a slow filter cannot block the total or replace a newer report for the sam
   await h.run('query()');
   assert.equal(h.elements.get('export').disabled,false);
   assert.equal(h.elements.get('rows').children.length,1);
+  assert.equal(h.requests.length,1);
+  const pending=h.open('token');
+  await h.open('token');
+  assert.equal(h.requests.filter(u=>u.includes('/tokens?')).length,1);
   assert.equal(h.elements.get('token-options').attrs['aria-busy'],'true');
   assert.equal(h.elements.get('group-options').attrs['aria-busy'],'false');
   h.respond(h.defaultResponse);
   h.elements.get('end').value='2026-10-03T23:59:59';
   await h.run('query()');
-  release();
+  release();await pending;
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(h.run('snapshot.end'),'2026-10-03T23:59:59');
   h.select('token','1');
@@ -182,7 +203,12 @@ test('filter errors are local on first paint and never expand an existing select
   h.respond(url=>url.includes('/groups?')?{ok:false}:h.defaultResponse(url));
   await h.run('query()');
   assert.equal(h.elements.get('rows').children.length,1);
+  await h.open('group');
   assert.match(h.elements.get('group-options').textContent,/失败/);
+  h.respond(h.defaultResponse);
+  await h.open('group');
+  assert.equal(h.elements.get('group-options').querySelectorAll('label').length,1);
+  await h.open('token');
   h.select('token','1');
   await h.run('refreshSelection()');
   const before=h.run('snapshot');
@@ -240,6 +266,7 @@ test('failure column uses explicit flags on all queries and displayed dates, pre
   for(const [id,value] of Object.entries(metrics))assert.equal(h.elements.get(id).textContent,value,id);
   assert.equal(h.elements.get('chart').children.length,charts);
   await h.run("refreshSelection('token')");
+  await h.open('token');await h.open('group');
   for(const [id,value] of [['user','1'],['model','model:gpt'],['token','1'],['group','default']])h.select(id,value);
   await h.run("refreshSelection()");h.run("setModelMode('summary');renderDetails()");
   const requests=h.requests.slice(before);
@@ -516,7 +543,7 @@ test('last successful report owns cards, rows, logs and both RMB download ranges
 test('a failed dependent query cannot publish a new month; clearing the last filter loads split data once',async()=>{
   const h=harness(),el=id=>h.elements.get(id);
   await h.run('query()');
-  h.select('group','default');await h.run('refreshSelection()');
+  await h.open('group');h.select('group','default');await h.run('refreshSelection()');
   const split=h.context.document.querySelectorAll('[data-detail-mode]').find(b=>b.dataset.detailMode==='token');
   await split.fire('click');assert.equal(h.requests.filter(url=>url.includes('/by-token?')).length,0);
   h.respond(url=>url.includes('/by-selection?')?{ok:false,json:async()=>({error:'超时'})}:h.defaultResponse(url));
@@ -526,7 +553,7 @@ test('a failed dependent query cannot publish a new month; clearing the last fil
   await el('export-filtered').fire('click');
   const p=new URL(h.context.exportURL,'https://fixture.invalid').searchParams;
   assert.equal(p.get('by_token'),'1');assert.equal(p.get('group'),'default');assert.match(p.get('start'),/^2026-09/);
-  h.select('token','1');await h.run('refreshSelection()');
+  await h.open('token');h.select('token','1');await h.run('refreshSelection()');
   assert.equal(el('token-options').querySelectorAll('input:checked').length,0,'failed new filter is rolled back');
   const all=el('group-options').children.find(n=>n.tag==='button');
   await all.fire('click');await new Promise(resolve=>setImmediate(resolve));

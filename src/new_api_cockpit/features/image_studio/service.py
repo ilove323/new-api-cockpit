@@ -22,7 +22,7 @@ def configure(tokens: TokenProvider, source_db: SourceDb):
     global _dependencies
     if not all(
         callable(getattr(tokens, name, None))
-        for name in ("list_tokens", "list_models", "lease_key", "routing_groups")
+        for name in ("list_tokens", "routed_models", "lease_routed_key")
     ) or not callable(getattr(source_db, "read_connection", None)):
         raise TypeError("Image Studio requires TokenProvider and SourceDb")
     _dependencies = (tokens, source_db)
@@ -91,11 +91,11 @@ def _contract(model, routes, config):
 
 def _discover(user, credential, body):
     target = token_id(body)
-    # Adapter-owned list_models already validates ownership/status and computes
+    # The adapter validates ownership/status once per discovery and computes
     # /v1/models intersected with strict token model_limits. No raw KEY escapes it.
     try:
         access = _access(user, credential)
-        entries = _providers()[0].list_models(access, target)
+        entries, groups, version = _providers()[0].routed_models(access, target)
     except ValueError as exc:
         # Stable, non-secret adapter diagnostics retain the old image-specific
         # errors without importing an integration implementation/exception.
@@ -119,23 +119,18 @@ def _discover(user, credential, body):
     config = _configuration()
     authorized = {v["id"] for v in entries}
     configured = sorted(authorized & config["models"].keys())
-    groups = _providers()[0].routing_groups(access, target)
     routes = _routes(groups, configured)
     names = {
         route["model"]
         for route in routes
         if isinstance(route["model"], str) and route["model"] in configured
     }
-    return {"models": [_contract(name, routes, config) for name in sorted(names)]}
+    return [_contract(name, routes, config) for name in sorted(names)], version
 
 
 def models(user, credential, body):
-    catalogue = _discover(user, credential, body)
-    return {
-        "models": [
-            image_contracts.public_contract(model) for model in catalogue["models"]
-        ]
-    }
+    models, _ = _discover(user, credential, body)
+    return {"models": [image_contracts.public_contract(model) for model in models]}
 
 
 def _refresh():
@@ -349,69 +344,63 @@ def run(user, credential, body, *, images=None, mask=None):
     body = parse_request(body)
     access = _access(user, credential)
     user = access.principal.as_user()
-    catalogue = _discover(access, None, {"token_id": body["token_id"]})
-    with _providers()[0].lease_key(access, body["token_id"]) as key:
-        selected = next(
-            (m for m in catalogue["models"] if m["id"] == body["model"]), None
+    models, version = _discover(access, None, {"token_id": body["token_id"]})
+    selected = next((m for m in models if m["id"] == body["model"]), None)
+    if selected is None:
+        raise StudioError("该令牌当前无权使用所选图片模型。", 403)
+    if body["contract_revision"] != selected["revision"]:
+        raise _refresh()
+    edit = body["intent"]["operation"] != "generate"
+    op = selected["edit" if edit else "generation"]
+    if op is None:
+        raise StudioError(
+            selected.get("unavailable_reason", "当前模型未配置此图片操作。"),
+            409,
+            "IMAGE_OPERATION_UNAVAILABLE",
         )
-        if selected is None:
-            raise StudioError("该令牌当前无权使用所选图片模型。", 403)
-        if body["contract_revision"] != selected["revision"]:
-            raise _refresh()
-        edit = body["intent"]["operation"] != "generate"
-        op = selected["edit" if edit else "generation"]
-        if op is None:
-            raise StudioError(
-                selected.get("unavailable_reason", "当前模型未配置此图片操作。"),
-                409,
-                "IMAGE_OPERATION_UNAVAILABLE",
-            )
-        params = parameters(body["parameters"], op["parameters"], edit=edit)
-        try:
-            _validate_inputs(body, op, images, mask)
-        except image_transport.ImageError as exc:
-            raise StudioError(
-                str(exc),
-                exc.status,
-                exc.code,
-                exc.uncertain,
-                getattr(exc, "details", None),
-            ) from None
-        payload = {
-            "model": body["model"],
-            "prompt": _compiled_prompt(body, op),
-            "n": 1,
-            **params,
-        }
-        if "request_response_format" in op:
-            payload["response_format"] = op["request_response_format"]
-        kwargs = {"response_contract": op["response"]}
-        path = "/v1/images/edits" if edit else "/v1/images/generations"
-        if edit:
-            kwargs.update(
-                fields=payload,
-                images=images,
-                mask=mask,
-                image_field=op["_wire_fields"][
-                    "single" if len(images) == 1 else "multiple"
-                ],
-            )
-        else:
-            kwargs["payload"] = payload
-        # A fresh source/config read closes drift during KEY discovery/file validation.
-        # New API cannot atomically lock routing with our POST; deployment must keep
-        # its in-memory channel cache synchronized with these source settings.
+    params = parameters(body["parameters"], op["parameters"], edit=edit)
+    try:
+        _validate_inputs(body, op, images, mask)
+    except image_transport.ImageError as exc:
+        raise StudioError(
+            str(exc),
+            exc.status,
+            exc.code,
+            exc.uncertain,
+            getattr(exc, "details", None),
+        ) from None
+    payload = {
+        "model": body["model"],
+        "prompt": _compiled_prompt(body, op),
+        "n": 1,
+        **params,
+    }
+    if "request_response_format" in op:
+        payload["response_format"] = op["request_response_format"]
+    kwargs = {"response_contract": op["response"]}
+    path = "/v1/images/edits" if edit else "/v1/images/generations"
+    if edit:
+        kwargs.update(
+            fields=payload,
+            images=images,
+            mask=mask,
+            image_field=op["_wire_fields"][
+                "single" if len(images) == 1 else "multiple"
+            ],
+        )
+    else:
+        kwargs["payload"] = payload
+    digest = image_receipts.digest_request(body, images=images, mask=mask)
+    # File validation and hashing can take time. Do the last owner/model/
+    # group check afterwards, then reload routes & protocol before claiming.
+    with _providers()[0].lease_routed_key(
+        access, body["token_id"], body["model"], version
+    ) as (key, groups):
         latest = _contract(
-            body["model"],
-            _routes(
-                _providers()[0].routing_groups(access, body["token_id"]),
-                [body["model"]],
-            ),
-            _configuration(),
+            body["model"], _routes(groups, [body["model"]]), _configuration()
         )
         if latest["revision"] != body["contract_revision"]:
             raise _refresh()
-        digest = image_receipts.digest_request(body, images=images, mask=mask)
         receipt = image_receipts.claim(user["id"], body["request_id"], digest)
         try:
             result = image_transport.request_image(path, key, **kwargs)

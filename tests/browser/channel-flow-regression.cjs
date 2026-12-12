@@ -65,9 +65,15 @@ async function verify(browser,viewport){
     await page.goto('http://channel-flow.test/cockpit/statistics/');
     await page.waitForFunction(()=>document.getElementById('export').disabled===false);
     assert.equal(await page.locator('#amount').innerText(),'¥ 14.4','Do not wait for filter responses');
-    assert.equal(await page.locator('#token-options').getAttribute('aria-busy'),'true');
+    assert.deepEqual(usageCalls,['/cockpit/api/statistics/usage']);
+    await page.locator('#token-summary').click();
+    await page.waitForFunction(()=>document.getElementById('token-options').getAttribute('aria-busy')==='true');
+    await page.locator('#token-summary').click();
     release();
     await page.waitForFunction(()=>['token','group'].every(k=>document.getElementById(k+'-options').getAttribute('aria-busy')==='false'));
+    await page.locator('#token-summary').click();
+    await page.locator('#token-summary').click();
+    assert.deepEqual(usageCalls,['/cockpit/api/statistics/usage','/cockpit/api/statistics/usage/tokens']);
     assert.equal(calls.length,0,'No channel query on ordinary statistics load');
     await page.locator('.column-picker > summary').click();
     await page.locator('[data-column-toggle="amount_per_million"]').check();

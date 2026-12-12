@@ -1,5 +1,6 @@
 """Channel-tag ledgers. Only the monitoring database is ever modified."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from new_api_cockpit import balance
 from new_api_cockpit.locks import BALANCE_LOCK
@@ -39,9 +40,15 @@ def ensure_settings(conn):
     )
 
 
-def refresh_scopes(*, full_discovery=False, try_lock=False):
-    balance.require_schema()
+@contextmanager
+def _inventory(*, refresh=True, full_discovery=False, try_lock=False):
+    """Use one inventory transaction for the refresh and the requested view."""
+    if refresh:
+        balance.require_schema()
     with balance.connect() as conn:
+        if not refresh:
+            yield conn, None
+            return
         if try_lock:
             if not conn.execute(
                 "SELECT pg_try_advisory_xact_lock(%s) AS locked", (BALANCE_LOCK,)
@@ -80,35 +87,35 @@ def refresh_scopes(*, full_discovery=False, try_lock=False):
             conn.execute(
                 "UPDATE channel_catalog_sync_state SET history_discovered=true WHERE id=1 AND NOT history_discovered"
             )
-    return live
+        yield conn, live
+
+
+def refresh_scopes(*, full_discovery=False, try_lock=False):
+    with _inventory(full_discovery=full_discovery, try_lock=try_lock) as (_, live):
+        return live
 
 
 def list_scopes(refresh=True, *, try_lock=False):
-    if refresh:
-        refresh_scopes(try_lock=try_lock)
-    with balance.connect() as conn:
+    with _inventory(refresh=refresh, try_lock=try_lock) as (conn, _):
         return conn.execute("""SELECT s.*,b.enabled FROM balance_scopes s
             JOIN balance_settings b ON b.scope_id=s.id
             WHERE s.is_visible
             ORDER BY CASE s.kind WHEN 'all' THEN 0 WHEN 'tag' THEN 1 ELSE 2 END,s.tag_value""").fetchall()
 
 
-def channel_filter(scope_id=ALL, refresh=True):
-    if refresh:
-        refresh_scopes()
-    with balance.connect() as conn:
-        scope = get_scope(scope_id, conn)
-        if scope["kind"] == "all":
-            return None
-        ids = [
-            r["channel_id"]
-            for r in conn.execute(
-                "SELECT channel_id FROM balance_channel_inventory WHERE scope_id=%s",
-                (scope["id"],),
-            ).fetchall()
-        ]
-        if scope["kind"] == "ungrouped":
-            if 0 not in ids:
-                ids.append(0)
-            ids.append(None)
-        return ids
+def report_filter(scope):
+    """Translate an already resolved ledger into one include or exclude set."""
+    if scope["kind"] == "all":
+        return {}
+    if scope["kind"] == "ungrouped":
+        # Exclusion also covers unlisted historical IDs, 0 and NULL; a list
+        # of known ungrouped inventory entries alone would lose these logs.
+        key = "excluded_channel_ids"
+        query = "SELECT channel_id FROM balance_channel_inventory WHERE scope_id<>%s"
+    elif scope["kind"] == "tag":
+        key = "channel_ids"
+        query = "SELECT channel_id FROM balance_channel_inventory WHERE scope_id=%s"
+    else:
+        raise ValueError("统计分组的渠道范围不可用。")
+    with _inventory() as (conn, _):
+        return {key: [r["channel_id"] for r in conn.execute(query, (scope["id"],))]}

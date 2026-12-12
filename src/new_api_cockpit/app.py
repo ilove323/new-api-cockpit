@@ -1036,7 +1036,7 @@ def management_error(exc):
 def scope_context():
     """Resolve a ledger once per request; absent scope preserves all-site behavior.
 
-    Backend contract: scopes.get_scope(id), list_scopes(), channel_filter(id).
+    Backend contract: scopes.get_scope(id), list_scopes(), report_filter(scope).
     A scoped request must fail closed if its scope does not exist.
     """
     if "usage_scope" not in g:
@@ -1067,24 +1067,9 @@ def report_scope_kwargs():
     scope = scope_context()
     if scope["kind"] == "all":
         return {}
-    if "scope_channels" not in g:
-        g.scope_channels = scope_backend.channel_filter(scope["id"])
-        if g.scope_channels is None:
-            raise ValueError("统计分组的渠道范围不可用。")
-    if scope["kind"] == "ungrouped":
-        # Unknown historical/deleted IDs must not disappear on a fresh install.
-        # channel_filter above refreshes live tags while retaining deleted inventory.
-        if "excluded_scope_channels" not in g:
-            with balance.connect() as conn:
-                g.excluded_scope_channels = [
-                    row["channel_id"]
-                    for row in conn.execute(
-                        "SELECT channel_id FROM balance_channel_inventory WHERE scope_id <> %s",
-                        (scope["id"],),
-                    ).fetchall()
-                ]
-        return {"excluded_channel_ids": g.excluded_scope_channels}
-    return {"channel_ids": g.scope_channels}
+    if "usage_filter" not in g:
+        g.usage_filter = scope_backend.report_filter(scope)
+    return g.usage_filter
 
 
 @app.get("/cockpit/api/statistics/scopes")

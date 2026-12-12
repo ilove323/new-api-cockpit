@@ -114,7 +114,7 @@ async function run(browser){
   const metrics={runs,rows:data.length,heap_kiB:[initialKiB,await retained()],filter_ms:stats(filter),render_ms:stats(timings.render),toggle_ms:stats(timings.toggle),cells:timings.cells};
   await cdp.detach();
   console.log(JSON.stringify(metrics));
-  assert.equal(requests.length-before,(runs+2)*3,'only the scheduled query and its two option lists');
+  assert.equal(requests.length-before,runs+2,'report only; idle pickers and switch actions must not fetch');
   assert.ok(timings.cells<2200,'only the visible page should have cells');
   assert.equal(await page.locator('#rows tr').count(),100);
   assert.match(await page.locator('#usage-page').innerText(),/2,400/);
