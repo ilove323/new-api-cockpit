@@ -288,7 +288,9 @@ class Runner:
                             "assistant.delta",
                             data_for(position, text="".join(result["pending"])),
                         )
-                    for (kind, field), chunks in result["reasoning_pending"].items():
+                    for (kind, field_name), chunks in result[
+                        "reasoning_pending"
+                    ].items():
                         if chunks:
                             self._emit(
                                 run,
@@ -297,7 +299,7 @@ class Runner:
                                     position,
                                     text="".join(chunks),
                                     kind=kind,
-                                    field=field,
+                                    field=field_name,
                                 ),
                             )
             for result in results:
