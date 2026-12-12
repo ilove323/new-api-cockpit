@@ -127,4 +127,5 @@ exports.run = async () => {
     console.log('Native VS Code live HTTPS query/write/query path: six expected unauthenticated 401 responses, no TLS resets or authorized writes.');
   }
   console.log('VS Code account/KEY sections, native divider, activation and commands verified with an isolated empty profile.');
+  await fs.writeFile(process.env.COCKPIT_TEST_HOST_COMPLETE, 'ok', {flag:'wx'});
 };

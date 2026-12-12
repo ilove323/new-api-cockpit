@@ -135,9 +135,11 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/statistics/usage/by-token` | 按令牌拆分用量 |
 | `GET` | `/cockpit/api/statistics/usage/tokens` | 区间令牌选项 |
 | `GET` | `/cockpit/api/statistics/usage/groups` | 区间日志分组选项 |
-| `GET` / `POST` | `/cockpit/api/statistics/usage/by-selection` | 按令牌/日志分组筛选用量 |
+| `GET` | `/cockpit/api/statistics/usage/by-selection` | 按用户、模型、令牌和日志分组筛选用量 |
+| `POST` | `/cockpit/api/statistics/usage/by-selection` | 按用户、模型、令牌和日志分组筛选用量，多选名单放在 JSON 请求体 |
 | `POST` | `/cockpit/api/statistics/usage/details` | 读取不可变公式详情 |
-| `GET` / `POST` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB） |
+| `GET` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB） |
+| `POST` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB），多选名单放在 JSON 请求体 |
 | `GET` | `/cockpit/api/statistics/balance/status` | 设置、状态、报警及月度归档 |
 | `PUT` | `/cockpit/api/statistics/balance/settings` | 保存当前账本设置 |
 | `GET` | `/cockpit/api/statistics/balance/usage-channels` | 当前账本的渠道库存 |

@@ -9,7 +9,14 @@ let playwright;
 try { playwright = require('playwright'); } catch { /* Optional harness; resolve through normal Node paths. */ }
 const executable = [process.env.COCKPIT_BROWSER_EXECUTABLE, playwright?.chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'].find(p => p && fs.existsSync(p));
 let browser;
-before(async () => { if (playwright && executable) browser = await playwright.chromium.launch({executablePath: executable, headless: true}); });
+before(async () => {
+  if (process.env.COCKPIT_REQUIRE_BROWSER === '1') {
+    if (!playwright) throw new Error('Playwright is required; install the test dependencies.');
+    browser = await playwright.chromium.launch({executablePath: process.env.COCKPIT_BROWSER_EXECUTABLE || undefined, headless: true});
+  } else if (playwright && executable) {
+    browser = await playwright.chromium.launch({executablePath: executable, headless: true});
+  }
+});
 after(async () => { await browser?.close(); });
 const id = n => `${n.toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const CID = id(1), RID = id(2), MID = id(3), RID2 = id(4), MID2 = id(5);

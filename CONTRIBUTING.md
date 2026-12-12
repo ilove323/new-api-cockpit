@@ -16,12 +16,25 @@ python3 -m venv .venv
 node --test tests/*.cjs
 npm ci --prefix frontend/studio --ignore-scripts
 npm --prefix frontend/studio run check
-npx --yes --package typescript@6.0.3 tsc -p tests/tsconfig.studio.json
-npx --yes --package typescript@6.0.3 tsc -p frontend/studio/tsconfig.json
+npm ci --prefix tests --ignore-scripts
+tests/node_modules/.bin/tsc -p tests/tsconfig.studio.json
+tests/node_modules/.bin/tsc -p frontend/studio/tsconfig.json
 .venv/bin/python -m build
 ```
 
-开发启动：`python -m new_api_cockpit.app`。
+## 完整回归
+
+普通 `unittest` 或 `node --test` 允许无本机依赖的开发者只跑一部分。CI 在 `develop`、`main` 和 PR 上分开运行下列任务，**空套件、未满足依赖、必跑用例被跳过都不是通过**。使用 Python 3.12～3.14、PostgreSQL 15/16 和 Node 22。
+
+- 在隔离 PostgreSQL 环境执行 `.venv/bin/python tests/required.py`。单独运行的项目用 `tests/required.py 测试模块或类`，例如 `test_image_receipts.ReceiptRedisIntegration`。SDK、Redis、源库授权、实际镜像分开执行；真实站点源表检查是另行选择的只读操作，不属于 CI。
+- `npm ci --prefix tests --ignore-scripts` 安装锁定的测试工具。执行 `tests/node_modules/.bin/playwright install --only-shell chromium` 和 `bash tests/check-node.sh web`，在 Linux 上需要系统库时给安装命令增加 `--with-deps`。也可设置 `COCKPIT_BROWSER_EXECUTABLE` 指向已有 Chromium。独立脚本使用项目的 `.venv/bin/python` 或 `COCKPIT_PYTHON`。除了 Node 用例，还会启动 `tests/browser/*.cjs`；不读取付费生图中继。
+- Excel 下载另跑 `.venv/bin/python tests/browser/workbooks.py`，必须显式设置 `COCKPIT_BROWSER_TEST_DSN`，只接收本机 Unix socket 或 `127.0.0.1` 上专用的 `cockpit_browser_fixture` 库。用空库和临时账号，脚本会创建并删除自己的随机 schema。Chromium 操作实际页面，通过本地 Flask 和 PostgreSQL 下载并回读工作簿，包括分两个页面的同名用户、未提交的时间、分令牌和长名单 POST。验证账本与筛选两种范围，USD 界面仍只导出 RMB。
+- 插件：先 `npm ci --prefix vsix --ignore-scripts`，再 `bash tests/check-node.sh vsix`；原生宿主用 `npm --prefix vsix run test:host`，不设置 `COCKPIT_DIAGNOSTIC_ORIGIN`。本地需安装 VS Code，Linux 无桌面时前置 `xvfb-run -a`。每次用新配置目录，真正运行激活及编辑器保存检查才算通过。
+- [性能复测](docs/performance.md#隔离复测)先核对金额、Token、调用预算、扫描次数和工作簿内容。共享机器的毫秒数只作记录，固定机器才用耗时阈值。
+
+## 开发环境
+
+开发启动：`.venv/bin/python -m new_api_cockpit.app`。
 Python 依赖版本范围继续在 `requirements.txt` 维护。工作站构建工具单独使用 `frontend/studio/package-lock.json` 锁定。
 VS Code 插件源码独立放在 `vsix/`；Docker 的 Node 构建阶段打包 VSIX，Python 包和运行镜像只携带安装包及清单，不带 Node 或 node_modules。开发检查与打包：`npm ci --prefix vsix --ignore-scripts`、`npm run --prefix vsix check`、`npm test --prefix vsix`、`npm run --prefix vsix package`。源码开发需要系统下载时执行 `npm run --prefix vsix bundle` 后重启应用。VS Code 宿主检查及独立 New API 接口验证见[插件说明](vsix/README.md#开发与打包)。
 CI 的镜像任务还在实际构建结果内执行 `test_runtime_image.py`：核对已安装应用与 VSIX 版本、二进制摘要、下载鉴权及无 Node/私有构建文件。测试容器禁用网络，账户身份仅在测试进程内模拟；不属于真实站点登录验收。普通源码回归不会把本机安装误当作镜像验证。
@@ -99,7 +112,7 @@ node tests/browser/studio-size-regression.cjs
 node tests/browser/chat-integration.cjs
 ```
 
-默认使用本机 Chrome，可通过 `COCKPIT_BROWSER_EXECUTABLE` 指定 Chromium 路径，或用 `COCKPIT_PYTHON` 指定项目 Python。
+默认使用 Playwright 的 Chromium，可通过 `COCKPIT_BROWSER_EXECUTABLE` 指定 Chromium 路径，或用 `COCKPIT_PYTHON` 指定项目 Python。
 Playwright 必须能通过标准 Node 模块查找找到；单独安装开发工具时，可用 `NODE_PATH` 指向其 `node_modules`，测试不依赖维护者机器的目录。
 脚本自行启动本地网页/聊天池和临时文件目录，不登录真实站点、不使用个人 Chrome 配置、不调用付费模型；结束时清理自身进程和测试数据。
 同一脚本覆盖 53 条聊天翻页、无附件首发、断流后只读恢复、50 MiB 上传和下载一致性、引用与删除、生成文件、候选分支、记忆审计和撤销。三协议、压缩及跨用户权限在独立服务端测试中验证。

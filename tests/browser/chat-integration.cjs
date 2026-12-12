@@ -28,7 +28,7 @@ const FACT = '我长期偏好中文回复。';
 const SOUL = '合成 SOUL：保持测试简洁，不修改手工 MEMORY。';
 const OPAQUE = 'OPAQUE_REPLAY_V2_CANDIDATE_';
 const children = [],requests=[],errors=[],checks=[],modelCalls=[];
-let gateway,browser,desktop,origin,truncateNextStream=false;
+let gateway,browser,desktop,origin,truncateNextStream=false,activeStage;
 
 function fixture(role) {
   const dataDir = path.join(temp, role); fs.mkdirSync(dataDir, {mode: 0o700});
@@ -62,7 +62,7 @@ function fixture(role) {
 async function proxy(web, chat) {
   gateway = http.createServer((req, res) => {
     if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-    const entry = {method: req.method, path: req.url, role: req.url.startsWith('/cockpit/api/chat/') ? 'chat' : 'web', session_stamped: !!req.headers['x-cockpit-session'], write_marker: req.headers['x-cockpit-chat'] === '1'};
+    const entry = {stage:activeStage,method: req.method, path: req.url, role: req.url.startsWith('/cockpit/api/chat/') ? 'chat' : 'web', session_stamped: !!req.headers['x-cockpit-session'], write_marker: req.headers['x-cockpit-chat'] === '1'};
     requests.push(entry);
     const chunks = [];
     if (entry.role === 'chat' && (req.headers['content-type']||'').startsWith('application/json')) {
@@ -81,7 +81,14 @@ async function proxy(web, chat) {
       } else upstream.pipe(res);
     });
     target.on('error', error => { entry.error = error.message; if (!res.headersSent) res.writeHead(502); res.end(); });
-    req.on('aborted', () => target.destroy()); res.on('close', () => { if (!res.writableFinished) target.destroy(); }); req.pipe(target);
+    function disconnected(){
+      if (res.writableFinished) return;
+      entry.cancelled=true;
+      target.destroy();
+    }
+    req.on('aborted', disconnected);
+    res.on('close', disconnected);
+    req.pipe(target);
   });
   gateway.listen(0, '127.0.0.1'); await once(gateway, 'listening');
   return `http://127.0.0.1:${gateway.address().port}`;
@@ -108,6 +115,7 @@ async function snap(page,name){
   await page.screenshot({path:path.join(artifacts,name+'.png'),fullPage:true,animations:'disabled'});
 }
 async function stage(name,action){
+  activeStage=name;
   try{await action();checks.push(name);console.log('PASS '+name);}
   catch(error){
     console.error('FAIL '+name,await desktop.locator('#chat-status,#chat-list-status,#settings-status,#chat-file-status').allTextContents().catch(()=>[]));
@@ -171,7 +179,15 @@ async function chooseModel(page) {
   await page.waitForFunction(() => document.querySelector('#chat-model')?.value === 'test-chat' && !document.querySelector('#chat-send').disabled);
 }
 async function finished(page, expectedRuns) {
-  await page.waitForFunction(expectedRuns => { const rows = [...document.querySelectorAll('#chat-messages .chat-run')]; return rows.length === expectedRuns && rows.every(row => row.querySelector('.chat-run-footer strong')?.textContent === '已完成') && !document.querySelector('#chat-text').disabled; }, expectedRuns);
+  // The selected thread and its directory restore independently. A quick
+  // navigation after only the transcript arrived would cancel a healthy GET.
+  await page.waitForFunction(expectedRuns => {
+    const rows = [...document.querySelectorAll('#chat-messages .chat-run')];
+    return rows.length === expectedRuns &&
+      rows.every(row => row.querySelector('.chat-run-footer strong')?.textContent === '已完成') &&
+      !document.querySelector('#chat-text').disabled &&
+      !document.querySelector('#chat-list-refresh').disabled;
+  }, expectedRuns);
 }
 async function write(page, method, suffix, action, timeout=15000) {
   const pending = page.waitForResponse(r => r.request().method() === method && new URL(r.url()).pathname.endsWith(suffix),{timeout});
@@ -500,7 +516,7 @@ async function main() {
 
   await stage('route isolation and HTTP receipts',async()=>{
     assert.deepEqual(errors,[]);
-    assert.deepEqual(requests.filter(r=>r.status>=400||r.error),[]);
+    assert.deepEqual(requests.filter(r=>!r.status||r.status>=400||r.error),[]);
     assert(runPosts().every(r=>r.content_type.startsWith('text/event-stream')));
     assert(requests.filter(r=>r.role==='chat').every(r=>r.session_stamped&&(r.method==='GET'||r.write_marker)));
   });

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from decimal import Decimal
 import json
+from hashlib import sha256
 import math
 import os
 import statistics
@@ -53,16 +54,19 @@ def connection():
     conn = psycopg.connect(
         value, row_factory=dict_row, autocommit=True, connect_timeout=5
     )
-    if not conn.execute("SELECT inet_server_addr() IS NULL AS local").fetchone()[
-        "local"
-    ]:
+    if not conn.execute(
+        """SELECT inet_server_addr() IS NULL
+           AND current_setting('listen_addresses') = '' AS isolated"""
+    ).fetchone()["isolated"]:
         conn.close()
-        raise RuntimeError("Benchmark requires a disposable local Unix socket")
+        raise RuntimeError(
+            "Benchmark requires a socket-only disposable PostgreSQL instance"
+        )
     return conn
 
 
 @contextmanager
-def fixture(size, owners, *, varied=True):
+def fixture(size, owners, *, varied=True, owner_time_index=False):
     name = "usage_benchmark_" + uuid4().hex
     schema = sql.Identifier(name)
     with connection() as setup:
@@ -88,6 +92,9 @@ def fixture(size, owners, *, varied=True):
             setup.execute(
                 "CREATE INDEX ON logs(created_at); CREATE INDEX ON logs(user_id)"
             )
+            if owner_time_index:
+                # Only the newly generated fixture, never the site's source tables.
+                setup.execute("CREATE INDEX ON logs(user_id,created_at)")
             setup.execute("VACUUM ANALYZE logs")
             yield name
         finally:
@@ -149,10 +156,19 @@ def measured(conn, query, params, kind):
     start = perf_counter()
     rows = conn.execute(query, params).fetchall()
     ms = (perf_counter() - start) * 1000
+
+    def sum_rows(part):
+        return {
+            key: sum((Decimal(r[key]) for r in part), Decimal(0)) for key in COLUMNS
+        }
+
     if kind == "account":
+        # The fixture has at most 16 models, below the public limit of 20.
+        detail = [r for r in rows if not r["is_total"]]
         rows = [r for r in rows if r["is_total"]]
-    totals = {key: sum((Decimal(r[key]) for r in rows), Decimal(0)) for key in COLUMNS}
-    return ms, totals
+        assert len(rows) == 1 and len(detail) == len({r["model_name"] for r in detail})
+        assert sum_rows(detail) == sum_rows(rows)
+    return ms, sum_rows(rows)
 
 
 def plan_stats(conn, query, params):
@@ -168,7 +184,7 @@ def plan_stats(conn, query, params):
         shared_hit=plan.get("Shared Hit Blocks", 0),
         shared_read=plan.get("Shared Read Blocks", 0),
         server_ms=info["Execution Time"],
-        settings=info.get("Settings", {}),
+        work_mem=conn.execute("SHOW work_mem").fetchone()["work_mem"],
     )
 
 
@@ -203,6 +219,11 @@ def benchmark(schema, kind, days, workers, runs, scope="all", query=None):
             median_ms=round(statistics.median(samples), 2),
             p95_ms=round(sorted(samples)[math.ceil(len(samples) * 0.95) - 1], 2),
             matched=reference["request_count"],
+            sha256_totals=sha256(
+                "|".join(
+                    format(Decimal(reference[k]).normalize(), "f") for k in COLUMNS
+                ).encode()
+            ).hexdigest(),
             **stat,
         )
 
@@ -212,6 +233,11 @@ if __name__ == "__main__":
     parser.add_argument("--rows", type=int, default=100000, choices=(100000, 1000000))
     parser.add_argument("--users", type=int, default=100, choices=(1, 100, 1000))
     parser.add_argument("--repeated", action="store_true")
+    parser.add_argument(
+        "--owner-time-index",
+        action="store_true",
+        help="Model a compound user/time index on the synthetic account table only.",
+    )
     parser.add_argument("--days", type=int, default=7, choices=(1, 7, 31, 90))
     parser.add_argument(
         "--kind", choices=("account", "report", "split"), default="report"
@@ -228,13 +254,21 @@ if __name__ == "__main__":
         parser.error("Use short or medium ranges for the concurrency sweep.")
     if args.scope != "all" and args.kind == "account":
         parser.error("Only the report supports channel scope.")
-    with fixture(args.rows, args.users, varied=not args.repeated) as schema:
+    if args.owner_time_index and args.kind != "account":
+        parser.error("Use --owner-time-index only with --kind account.")
+    with fixture(
+        args.rows,
+        args.users,
+        varied=not args.repeated,
+        owner_time_index=args.owner_time_index,
+    ) as schema:
         print(
             json.dumps(
                 dict(
                     rows=args.rows,
                     users=args.users,
                     repeated=args.repeated,
+                    owner_time_index=args.owner_time_index,
                     **benchmark(
                         schema,
                         args.kind,

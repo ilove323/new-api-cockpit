@@ -60,6 +60,9 @@ def benchmark(size=2400, runs=10):
             start = perf_counter()
             detail = snapshots.fetch(one, "benchmark", 1)
             read_ms = (perf_counter() - start) * 1000
+            assert len(slim) == size
+            assert len(detail) == 2 and {r["row_id"] for r in detail} == {0, size - 1}
+            assert not any(snapshots.HEAVY_FIELDS.intersection(r) for r in slim)
             for r in detail:
                 assert r["detail"]["cost_formula"] == json.loads(
                     snapshots.dumps(rows[r["row_id"]]["cost_formula"])
@@ -68,6 +71,7 @@ def benchmark(size=2400, runs=10):
             def nbytes(records):
                 return len(snapshots.dumps(records).encode())
 
+            assert nbytes(slim) < nbytes(rows)
             return dict(
                 rows=size,
                 runs=runs,
