@@ -621,6 +621,21 @@ SCHEMAS = {
         ("enabled", "period", "operation", "groups"),
         oneOf=money_variants(),
     ),
+    "OperationCounts": obj(
+        {
+            "total": integer(description="已发起人数或操作项数，不包含未发起的目标。"),
+            "success": integer(),
+            "failed": integer(),
+            "uncertain": integer(description="结果不明确或请求中。"),
+            "planned": integer(
+                description="定时调额启动时的计划人数。旧记录可能没有此字段。"
+            ),
+            "unsent": integer(description="尚未发起的人数，含资格变化已跳过的用户。"),
+            "skipped": integer(
+                description="因个人资格变化跳过的人数，包含在 unsent 内。"
+            ),
+        }
+    ),
     "Record": obj(
         {
             "id": {"type": ["string", "integer"]},
@@ -631,9 +646,8 @@ SCHEMAS = {
             "action": text(),
             "state": text(),
             "parameters": obj(),
-            "counts": obj(
-                {key: integer() for key in ("total", "success", "failed", "uncertain")}
-            ),
+            "counts": ref("OperationCounts"),
+            "message": text("定时任务的中断或停止原因。"),
             "target_users": array(obj()),
             "target_user_count": integer(),
             "target_rule": obj(),
@@ -1940,6 +1954,8 @@ def document():
             "操作记录",
             obj(
                 {
+                    "counts": ref("OperationCounts"),
+                    "message": text("定时任务的中断或停止原因。"),
                     "rows": array(
                         obj(
                             {

@@ -441,27 +441,33 @@ def claim_due(now):
     return ids
 
 
-def finish_run(conn, run_id, message="", force_status=None):
-    conn.execute("DELETE FROM quota_schedule_run_targets WHERE run_id=%s", (run_id,))
+def finish_run(conn, run_id, message=""):
+    """Finalize under the run lock, before discarding any uninitiated targets."""
     counts = conn.execute(
         """SELECT count(*)::integer AS total_count,
         count(*) FILTER (WHERE status='success')::integer AS success_count,
         count(*) FILTER (WHERE status='failed')::integer AS failed_count,
-        count(*) FILTER (WHERE status='unknown')::integer AS unknown_count
+        count(*) FILTER (WHERE status='unknown')::integer AS unknown_count,
+        (SELECT (snapshot->>'planned_count')::integer FROM quota_schedule_runs WHERE id=%s) AS planned,
+        EXISTS (SELECT 1 FROM quota_schedule_run_targets WHERE run_id=%s) AS pending
         FROM quota_schedule_run_items WHERE run_id=%s""",
-        (run_id,),
+        (run_id, run_id, run_id),
     ).fetchone()
     if not counts["total_count"]:
+        # No request was initiated. Internal targets cascade with the run.
         conn.execute("DELETE FROM quota_schedule_runs WHERE id=%s", (run_id,))
         return
-    if force_status:
-        status = force_status
-    elif counts["unknown_count"]:
+    if counts["unknown_count"]:
         status = "unknown"
-    elif counts["success_count"] == counts["total_count"]:
+    elif (
+        counts["success_count"] == counts["total_count"]
+        and not counts["pending"]
+        and counts["planned"] in (None, counts["total_count"])
+    ):
         status = "success"
     else:
         status = "partial" if counts["success_count"] else "failed"
+    conn.execute("DELETE FROM quota_schedule_run_targets WHERE run_id=%s", (run_id,))
     conn.execute(
         """UPDATE quota_schedule_runs SET status=%s,finished_at=now(),message=%s,
         total_count=%s,success_count=%s,failed_count=%s,unknown_count=%s

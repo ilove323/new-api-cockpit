@@ -79,6 +79,16 @@
     const format=()=>prefix+summary(values,quote,fields===headers);
     fields.set(cell(tr,format()),format);
   }
+  function scheduleProgress(counts){
+    if(!Number.isInteger(counts?.planned))return '';
+    const skipped=counts.skipped?'（其中资格变化跳过 '+counts.skipped+' 人）':'';
+    return '计划 '+counts.planned+' 人 · 已发起 '+counts.total+' 人 · 未发起 '+counts.unsent+' 人'+skipped;
+  }
+  function showExecution({counts,message}){
+    const label=$('records-execution'),progress=scheduleProgress(counts);
+    label.hidden=!progress;
+    label.textContent=progress?[progress,'成功 '+counts.success+' 人 · 失败 '+counts.failed+' 人 · 待核对 '+counts.uncertain+' 人',message].filter(Boolean).join('。'):'';
+  }
   function showQuote(parameters){
     const {quote,amount,currency,amount_units}=parameters||{};
     const label=$('records-quote');
@@ -106,10 +116,15 @@
       for(const row of data.rows){
         const tr=node('tr'),counts=row.counts||{};
         for(const text of [time(row.occurred_at),row.operator_name,actionLabel(row)])cell(tr,text);
-        const batch=row.target_user_count>1&&['quota.add','quota.subtract','schedule.execute'].includes(row.action);
+        const batch=(counts.planned??row.target_user_count)>1&&['quota.add','quota.subtract','schedule.execute'].includes(row.action);
         amountCell(tr,row.parameters,null,headers,batch?'每人 ':'');
         cell(tr,states[row.state]||row.state);
-        cell(tr,`${counts.success||0} / ${counts.failed||0} / ${counts.uncertain||0}`);
+        const totals=cell(tr,`${counts.success||0} / ${counts.failed||0} / ${counts.uncertain||0}`);
+        const progress=scheduleProgress(counts);
+        if(progress){
+          const summary=node('div',progress);
+          summary.className='hint';totals.append(summary);
+        }
         const b=node('button','详情');b.type='button';b.addEventListener('click',()=>show(row));
         cell(tr,'').append(b);$('records-rows').append(tr);
       }
@@ -118,11 +133,12 @@
     }catch(e){$('records-status').textContent=e.message;}
     finally{busy=false;controls();}
   }
-  async function show(row){current=row;after=null;detailEpoch++;details.clear();showQuote(row.parameters);$('records-title').textContent=actionLabel(row);$('records-items').replaceChildren();$('records-dialog').showModal();await items(false);}
+  async function show(row){current=row;after=null;detailEpoch++;details.clear();showQuote(row.parameters);showExecution(row);$('records-title').textContent=actionLabel(row);$('records-items').replaceChildren();$('records-dialog').showModal();await items(false);}
   async function items(more=true){
     if(more&&detailBusy)return;detailBusy=true;const ticket=++detailEpoch,record=current;$('records-items-more').disabled=true;$('records-detail-status').textContent='正在读取…';
     try{
       const data=await api('/'+record.source+'/'+encodeURIComponent(record.id)+(more&&after!==null?'?after='+after:''));if(ticket!==detailEpoch)return;
+      if(data.counts)showExecution(data);
       for(const row of data.rows){const tr=node('tr'),type={user:'用户',token:'KEY',quota_rule:'定时规则'}[row.target_type]||row.target_type,object=type+' / '+(row.target_id>0?'ID '+row.target_id:'ID 未返回'),target=row.target_rule?ruleIdentity(row.target_rule):userIdentity(row.target_user);cell(tr,object);cell(tr,target);
         const quote=data.quote||record.parameters?.quote;
         amountCell(tr,row.before_data,quote,details);

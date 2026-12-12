@@ -592,7 +592,8 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/23/action" \
 - 所有写请求携带 `X-Quota-Action: schedule`，包括 DELETE 的 JSON 请求体。版本冲突 409。
 - 保存或重新启用绑定当前实际管理员，不允许请求体冒充执行人；启用时要求目标组当前可用。
 - 保存不立即执行：北京时间每天 00:00、每周一 00:00、每月1日 00:00，只处理组内启用且未删除用户。
-- 执行名单在到期时读取，不在保存时冻结；错过窗口不补发，网络不明确不重试。
+- 启动时读取执行名单。领取和实际启动均检查 5 分钟窗口，超时不补发，已启动的任务不受此时限影响。
+- 定时调额每批最多 10 人。复核时用户不再符合条件，只跳过本人；执行管理员失效或权限降低、上游失败或结果不明时停止后续批次。不会自动重试。
 
 完整调度及停用语义见[用户配额](quota.md)。
 
@@ -726,6 +727,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/operations" \
 `operator_id`、`operator_name`、`action`、`state`、脱敏 `parameters`、`counts`、
 `target_users`、`target_user_count`，规则操作另有 `target_rule`。
 `counts` 含 total/success/failed/uncertain，目标用户最多展示三位及实际已发起人数。
+新定时调额记录的列表和详情还返回 `counts.planned`（计划人数）、`counts.unsent`（计划人数减去已发起人数）、`counts.skipped`（其中因个人资格变化跳过的人数）和 `message`（中断或停止原因）。`skipped` 包含在 `unsent` 内，不要相加。执行中的 `unsent` 包括等待后续批次的用户。旧记录未保存计划人数时不推算。
 只记录已发起的操作；预览、未发起名单及没有发起请求的定时任务不在记录中。
 新调额记录在 `parameters` 中保存输入的 `amount`、`currency`、每项实际 `amount_units` 及操作时的 `quote`。明细顶层也返回 `quote`，缺失时为 null。不要使用当前汇率倒推历史金额。
 

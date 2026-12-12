@@ -1,12 +1,17 @@
 """Freeze targets, durably mark sending before HTTP, and never resend uncertain mutations."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import logging
 
 from psycopg.types.json import Jsonb
 
 from new_api_cockpit import balance, quota, currency_display
 from new_api_cockpit import quota_schedule as schedules
+from new_api_cockpit.report import TZ
+
+# Manual quota adjustments and KEY group changes have their own limits.
+WAVE_SIZE = 10
 
 
 def _targets(groups, admin):
@@ -71,13 +76,7 @@ def _abort(run_id, message):
         ).fetchone()
         if not run or run["status"] != "running":
             return
-        successes = conn.execute(
-            "SELECT count(*) AS n FROM quota_schedule_run_items WHERE run_id=%s AND status='success'",
-            (run_id,),
-        ).fetchone()["n"]
-        schedules.finish_run(
-            conn, run_id, message, force_status="partial" if successes else "failed"
-        )
+        schedules.finish_run(conn, run_id, message)
 
 
 def execute(run_id, leader_check):
@@ -91,15 +90,19 @@ def execute(run_id, leader_check):
         ).fetchone()
         if not run or run["status"] != "queued":
             return
-        if not run["enabled"] or run["deleted_at"] is not None:
-            schedules.finish_run(
-                conn,
-                run_id,
-            )
+        # The timer claims several rules at once. Time spent queued or waiting
+        # for the row locks counts towards the start window, execution does not.
+        started_at = datetime.now(TZ)
+        if (
+            not run["enabled"]
+            or run["deleted_at"] is not None
+            or started_at - run["scheduled_for"] > schedules.START_WINDOW
+        ):
+            schedules.finish_run(conn, run_id)
             return
         conn.execute(
-            "UPDATE quota_schedule_runs SET status='running',started_at=now() WHERE id=%s",
-            (run_id,),
+            "UPDATE quota_schedule_runs SET status='running',started_at=%s WHERE id=%s",
+            (started_at, run_id),
         )
         frozen = run["snapshot"]
     try:
@@ -109,7 +112,10 @@ def execute(run_id, leader_check):
         else:
             with quota.connect() as source:
                 frozen["quote"] = currency_display.audit_quote(source)
-        admin = schedules.actor(user_id=frozen["executor_user_id"])
+        # Preflight needs the role only. Obtain the executor's credential once
+        # per wave, including the first one, immediately before dispatch.
+        admin = schedules.actor(user_id=frozen["executor_user_id"], require_pat=False)
+        original_role = admin["role"]
         targets = _targets(frozen["groups"], admin)
     except ValueError as exc:
         logging.getLogger(__name__).warning("定时调额任务 %s 未发起：%s", run_id, exc)
@@ -122,12 +128,12 @@ def execute(run_id, leader_check):
         ).fetchone()
         if not status or status["status"] != "running":
             return
-        if frozen.get("quote"):
+        if targets:
+            frozen.update(planned_count=len(targets), skipped_count=0)
             conn.execute(
                 "UPDATE quota_schedule_runs SET snapshot=%s WHERE id=%s",
                 (Jsonb(frozen), run_id),
             )
-        if targets:
             conn.cursor().executemany(
                 """INSERT INTO quota_schedule_run_targets
                 (run_id,user_id,username,display_name,group_name,operation,amount_units)
@@ -146,7 +152,7 @@ def execute(run_id, leader_check):
                 ],
             )
     # Snapshot rows and sending states are COMMITTED before any external request.
-    with ThreadPoolExecutor(max_workers=quota.CONCURRENT_REQUESTS) as pool:
+    with ThreadPoolExecutor(max_workers=WAVE_SIZE) as pool:
         while True:
             leader_check()
             with balance.connect() as conn:
@@ -159,21 +165,23 @@ def execute(run_id, leader_check):
                 wave = conn.execute(
                     """SELECT * FROM quota_schedule_run_targets WHERE run_id=%s
                     ORDER BY user_id LIMIT %s""",
-                    (run_id, quota.CONCURRENT_REQUESTS),
+                    (run_id, WAVE_SIZE),
                 ).fetchall()
                 if not wave:
-                    schedules.finish_run(
-                        conn, run_id, "暂无符合条件的启用用户。" if not targets else ""
-                    )
+                    schedules.finish_run(conn, run_id)
                     return
             try:
                 admin = schedules.actor(user_id=frozen["executor_user_id"])
+                if admin["role"] < original_role:
+                    raise quota.QuotaError("执行管理员权限已降低。")
                 eligible = _check_wave(
                     [item["user_id"] for item in wave], frozen["groups"], admin
                 )
-            except ValueError as exc:
-                _abort(run_id, str(exc))
+            except ValueError:
+                _abort(run_id, "执行管理员身份或权限校验失败，已停止后续批次。")
                 return
+            sending = [item for item in wave if item["user_id"] in eligible]
+            skipped = len(wave) - len(sending)
             leader_check()
             with balance.connect() as conn:
                 current = conn.execute(
@@ -182,20 +190,22 @@ def execute(run_id, leader_check):
                 ).fetchone()
                 if not current or current["status"] != "running":
                     return
-                conn.execute(
-                    """INSERT INTO quota_schedule_run_items
+                if skipped:
+                    # Commit the skipped count and remove those targets together.
+                    # They must never acquire a request journal entry on restart.
+                    frozen["skipped_count"] += skipped
+                    conn.execute(
+                        "UPDATE quota_schedule_runs SET snapshot=%s WHERE id=%s",
+                        (Jsonb(frozen), run_id),
+                    )
+                if sending:
+                    conn.execute(
+                        """INSERT INTO quota_schedule_run_items
                     (run_id,user_id,username,display_name,group_name,operation,amount_units,status,request_started_at)
                     SELECT run_id,user_id,username,display_name,group_name,operation,amount_units,'sending',now()
                     FROM quota_schedule_run_targets WHERE run_id=%s AND user_id=ANY(%s)""",
-                    (
-                        run_id,
-                        [
-                            item["user_id"]
-                            for item in wave
-                            if item["user_id"] in eligible
-                        ],
-                    ),
-                )
+                        (run_id, [item["user_id"] for item in sending]),
+                    )
                 conn.execute(
                     "DELETE FROM quota_schedule_run_targets WHERE run_id=%s AND user_id=ANY(%s)",
                     (
@@ -203,12 +213,9 @@ def execute(run_id, leader_check):
                         [item["user_id"] for item in wave],
                     ),
                 )
-            results = list(
-                pool.map(
-                    lambda item: _attempt(admin, item),
-                    [item for item in wave if item["user_id"] in eligible],
-                )
-            )
+            if not sending:
+                continue
+            results = list(pool.map(lambda item: _attempt(admin, item), sending))
             with balance.connect() as conn:
                 current = conn.execute(
                     "SELECT status FROM quota_schedule_runs WHERE id=%s FOR UPDATE",
@@ -216,28 +223,21 @@ def execute(run_id, leader_check):
                 ).fetchone()
                 if not current or current["status"] != "running":
                     return  # Another leader recovered this run. Never overwrite its unknown records.
-                for result in results:
-                    conn.execute(
+                with conn.cursor() as cur:
+                    cur.executemany(
                         """UPDATE quota_schedule_run_items SET status=%s,message=%s,finished_at=now()
                         WHERE run_id=%s AND user_id=%s AND status='sending'""",
-                        (
-                            result["status"],
-                            result["message"],
-                            run_id,
-                            result["user_id"],
-                        ),
+                        [
+                            (r["status"], r["message"], run_id, r["user_id"])
+                            for r in results
+                        ],
                     )
-                if len(results) != len(wave) or any(
-                    result["status"] != "success" for result in results
-                ):
+                if any(result["status"] != "success" for result in results):
                     schedules.finish_run(
                         conn,
                         run_id,
-                        "当前组已收集结果，停止后续组；不自动重试或回滚。",
-                        force_status="partial"
-                        if len(results) != len(wave)
-                        and results
-                        and all(r["status"] == "success" for r in results)
-                        else None,
+                        "部分请求结果不明确，已停止后续批次。"
+                        if any(result["status"] == "unknown" for result in results)
+                        else "额度调整请求失败，已停止后续批次。",
                     )
                     return

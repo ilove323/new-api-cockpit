@@ -112,9 +112,9 @@ test('quota execution blocks inline user group changes; disabled users stay disa
 });
 test('unified records without a saved rate retain raw units across pages and safely render identities',async()=>{
   const h=environment(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'));const calls=[];
-  h.ctx.fetch=async(url,init)=>{calls.push({url,init});const detail=url.includes('/operations/schedule/7'),user={id:2,username:'<img src=x>'};return {ok:true,json:async()=>detail?{rows:[{target_type:'user',target_id:2,user_id:2,target_user:user,before_data:{username:user.username},after_data:{amount_units:617283945,operation:'add'},state:'unknown',message:'请核对'}],next_after:2}:{rows:[{source:'schedule',id:'7',occurred_at:'2026-10-01T00:00:00+08:00',operator_name:'admin',action:'schedule.execute',parameters:{amount_units:617283945},target_users:[user],target_user_count:1,state:'unknown',counts:{success:4,uncertain:1,pending:5}}],next_before:'fixture-cursor'} };};
-  h.run('report-currency.js');h.run('operations.js');await settle();const row=h.elements.get('records-rows').firstChild;assert.match(row.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.equal(row.children[4].textContent,'结果不明确');assert.equal(row.children[5].textContent,'4 / 0 / 1');assert.doesNotMatch(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'),/未发起/);
-  await row.lastChild.firstChild.fire('click');const item=h.elements.get('records-items').firstChild;assert.match(item.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.match(item.children[2].textContent,/<img src=x>/);assert.equal(item.children[1].textContent,'<img src=x>（ID 2）');
+  h.ctx.fetch=async(url,init)=>{calls.push({url,init});const detail=url.includes('/operations/schedule/7'),user={id:2,username:'<img src=x>'};return {ok:true,json:async()=>detail?{rows:[{target_type:'user',target_id:2,user_id:2,target_user:user,before_data:{username:user.username},after_data:{amount_units:617283945,operation:'add'},state:'unknown',message:'请核对'}],next_after:2}:{rows:[{source:'schedule',id:'7',occurred_at:'2026-10-01T00:00:00+08:00',operator_name:'admin',action:'schedule.execute',parameters:{amount_units:617283945},target_users:[user],target_user_count:1,state:'unknown',counts:{total:5,success:4,failed:0,uncertain:1}}],next_before:'fixture-cursor'} };};
+  h.run('report-currency.js');h.run('operations.js');await settle();const row=h.elements.get('records-rows').firstChild;assert.match(row.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.equal(row.children[4].textContent,'结果不明确');assert.equal(row.children[5].textContent,'4 / 0 / 1');assert.equal(row.children[5].children.length,0);
+  await row.lastChild.firstChild.fire('click');assert.equal(h.elements.get('records-execution').hidden,true);const item=h.elements.get('records-items').firstChild;assert.match(item.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.match(item.children[2].textContent,/<img src=x>/);assert.equal(item.children[1].textContent,'<img src=x>（ID 2）');
   await h.elements.get('records-items-more').fire('click');assert.ok(calls.some(c=>c.url.endsWith('?after=2')));
   h.elements.get('records-dialog').close();await h.elements.get('records-next').fire('click');assert.ok(calls.some(c=>c.url.includes('before=fixture-cursor')));
   await h.elements.get('records-prev').fire('click');assert.equal(h.elements.get('records-page').textContent,'第 1 页');
@@ -170,4 +170,25 @@ test('history uses each operation’s own rate and unit even when viewing two op
   await buttons[1].fire('click');assert.equal(before.textContent,'余额 $ 50');
   assert.deepEqual(list.map(row=>row.children[3].textContent),['+$ 100','+$ 100']);
   assert.equal(calls,2);
+});
+
+test('scheduled execution shows unsent and skipped as a subset without inventing recipients',async()=>{
+  const h=environment(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'));
+  const user={id:2,username:'alice'},counts={planned:12,total:1,success:1,failed:0,uncertain:0,unsent:11,skipped:9};
+  const run={source:'schedule',id:'7',occurred_at:'2026-10-01T00:00:00+08:00',operator_name:'admin',
+    action:'schedule.execute',parameters:{amount_units:500000},target_users:[user],target_user_count:1,state:'partial',counts};
+  const item={target_type:'user',target_id:2,user_id:2,target_user:user,state:'success',message:''};
+  h.ctx.fetch=async url=>({ok:true,json:async()=>url.includes('/operations/schedule/7')
+    ?{rows:[item],next_after:null,counts,message:'执行管理员身份或权限校验失败，已停止后续批次。'}
+    :{rows:[run],next_before:null}});
+  h.run('report-currency.js');h.run('operations.js');await settle();
+  const row=h.elements.get('records-rows').firstChild;
+  assert.equal(row.children[4].textContent,'部分完成');
+  assert.match(row.children[5].lastChild.textContent,/计划 12 人.*已发起 1 人.*未发起 11 人.*其中.*跳过 9 人/);
+  await row.lastChild.firstChild.fire('click');
+  const summary=h.elements.get('records-execution');
+  assert.equal(summary.hidden,false);
+  assert.match(summary.textContent,/未发起 11 人.*成功 1 人.*权限校验失败/);
+  assert.equal(h.elements.get('records-items').children.length,1);
+  assert.equal(h.elements.get('records-items').firstChild.children[1].textContent,'alice（ID 2）');
 });

@@ -1,5 +1,6 @@
 """Real SQL against isolated fixture schemas; upstream mutations are ALWAYS mocked."""
 
+import multiprocessing
 import os
 import threading
 import time
@@ -26,6 +27,40 @@ from new_api_cockpit.report import TZ
 DSN = os.environ.get("TEST_SCHEDULE_DATABASE_URL") or os.environ.get(
     "MONITOR_DATABASE_URL"
 )
+
+
+def _interruptible_leader(schema, now, ready):
+    """Use a fresh process/connection so process death releases a real leader lock."""
+
+    def connect():
+        return psycopg.connect(
+            DSN, row_factory=dict_row, options="-c search_path=" + schema
+        )
+
+    sent = []
+    check_wave = executor._check_wave
+
+    def pause_between_batches(ids, groups, admin):
+        if sent:
+            ready.send(sorted(sent))
+            threading.Event().wait(30)
+            raise InterruptedError("timed out waiting for test parent")
+        return check_wave(ids, groups, admin)
+
+    with (
+        patch.object(balance, "connect", connect),
+        patch.object(balance, "configured", return_value=True),
+        patch.object(quota, "connect", connect),
+        patch.object(quota.user_pat, "configured", return_value=False),
+        patch.object(
+            quota, "_call_manage", side_effect=lambda _, uid, *args: sent.append(uid)
+        ),
+        patch.object(executor, "_check_wave", side_effect=pause_between_batches),
+        patch.object(executor, "datetime") as execution_clock,
+        patch.object(quota_timer, "datetime") as timer_clock,
+    ):
+        timer_clock.now.return_value = execution_clock.now.return_value = now
+        quota_timer.serve(threading.Event())
 
 
 @unittest.skipUnless(
@@ -108,6 +143,8 @@ class ScheduleDatabaseTest(unittest.TestCase):
                 "INSERT INTO users VALUES (14,'disabled','','team-a',1,2,'',0,NULL),(15,'deleted','','team-a',1,1,'',0,now()),(16,'other','','TEAM-A',1,1,'',0,NULL)"
             )
         self.now = datetime(2026, 10, 2, tzinfo=TZ)
+        self.clock = self.enterContext(patch.object(executor, "datetime"))
+        self.clock.now.return_value = self.now
         self.body = {
             "enabled": True,
             "period": "daily",
@@ -152,6 +189,97 @@ class ScheduleDatabaseTest(unittest.TestCase):
         self.assertEqual(sum(len(ids) for ids in claimed), 1)
         self.assertEqual(schedules.claim_due(self.now), [])
         self.assertEqual(schedules.next_due(), self.now + timedelta(days=1))
+
+    def test_start_deadline_applies_to_queued_rules_not_later_waves(self):
+        # All three are claimed on time. The second run crosses the deadline
+        # while it is already sending, and the third is too late to start.
+        for _ in range(3):
+            self.rule()
+        runs = schedules.claim_due(self.now)
+        self.assertEqual(len(runs), 3)
+        for run_id, delay in zip(runs, (299, 300, 301), strict=True):
+            self.clock.now.return_value = self.now + timedelta(seconds=delay)
+
+            def advance_clock(admin, uid, *args):
+                if uid == 2:
+                    self.clock.now.return_value = self.now + timedelta(
+                        seconds=delay + 1
+                    )
+
+            with patch.object(quota, "_call_manage", side_effect=advance_clock) as call:
+                executor.execute(run_id, lambda: None)
+            if delay <= 300:
+                self.assertCountEqual(
+                    [c.args[1] for c in call.call_args_list], range(2, 14)
+                )
+                self.assertEqual(self.run_state(run_id)["run"]["status"], "success")
+            else:
+                call.assert_not_called()
+                self.assert_no_record(run_id)
+        self.assertEqual(schedules.claim_due(self.now + timedelta(minutes=8)), [])
+        self.assertEqual(schedules.next_due(), self.now + timedelta(days=1))
+
+    def test_standby_recovers_only_committed_first_wave_after_leader_death(self):
+        self.rule()
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe(duplex=False)
+        leader = ctx.Process(
+            target=_interruptible_leader, args=(self.schema, self.now, writer)
+        )
+        leader.start()
+        writer.close()
+        try:
+            with reader, self.connect() as standby:
+                standby.autocommit = True
+                self.assertTrue(reader.poll(15), "first wave not completed")
+                self.assertEqual(reader.recv(), list(range(2, 12)))
+                lock_sql = "SELECT pg_try_advisory_lock(%s) AS acquired"
+                self.assertFalse(
+                    standby.execute(lock_sql, (schedules.LEADER_LOCK,)).fetchone()[
+                        "acquired"
+                    ]
+                )
+                row = standby.execute(
+                    "SELECT id,status FROM quota_schedule_runs"
+                ).fetchone()
+                self.assertEqual(row["status"], "running")
+                leader.terminate()
+                leader.join(timeout=5)
+                self.assertFalse(leader.is_alive())
+                deadline = time.monotonic() + 5
+                while not standby.execute(
+                    lock_sql, (schedules.LEADER_LOCK,)
+                ).fetchone()["acquired"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                run_id = row["id"]
+                with patch.object(quota, "_call_manage") as api:
+                    schedules.recover_interrupted()
+                    self.assertEqual(schedules.claim_due(self.now), [])
+                    executor.execute(run_id, lambda: None)
+                    schedules.recover_interrupted()
+                    api.assert_not_called()
+                header = self.header(run_id)
+                self.assertEqual(header["state"], "partial")
+                self.assertEqual(
+                    header["counts"],
+                    dict(
+                        planned=12,
+                        total=10,
+                        success=10,
+                        failed=0,
+                        uncertain=0,
+                        skipped=0,
+                        unsent=2,
+                    ),
+                )
+                self.assertIn("中断", header["message"])
+                self.assert_plans_empty(run_id)
+        finally:
+            if leader.is_alive():
+                leader.kill()
+                leader.join(timeout=5)
+            leader.close()
 
     def test_all_rule_actions_identify_groups_and_never_target_the_executor(self):
         rule_id = self.rule()
@@ -258,7 +386,7 @@ class ScheduleDatabaseTest(unittest.TestCase):
             )
         self.assertEqual(schedules.next_due(), self.now + timedelta(days=41))
 
-    def test_live_members_enabled_filter_five_concurrency_and_durable_sending_state(
+    def test_live_members_enabled_filter_ten_concurrency_and_durable_sending_state(
         self,
     ):
         run_id = self.queued()
@@ -267,7 +395,7 @@ class ScheduleDatabaseTest(unittest.TestCase):
                 "INSERT INTO users VALUES (17,'new-user','','team-a',1,1,'',0,NULL)"
             )
         lock = threading.Lock()
-        barrier = threading.Barrier(5)
+        barrier = threading.Barrier(10)
         active = maximum = 0
         calls = []
 
@@ -291,8 +419,9 @@ class ScheduleDatabaseTest(unittest.TestCase):
 
         with patch.object(quota, "_call_manage", side_effect=mutate):
             executor.execute(run_id, lambda: None)
-        self.assertEqual(maximum, 5)
-        self.assertEqual(set(calls), {*range(2, 14), 17})
+        self.assertEqual(maximum, 10)
+        self.assertCountEqual(calls[:10], range(2, 12))
+        self.assertCountEqual(calls[10:], [12, 13, 17])
         detail = self.run_state(run_id)
         self.assertEqual(detail["run"]["status"], "success")
         self.assertEqual(detail["run"]["success_count"], 13)
@@ -318,13 +447,16 @@ class ScheduleDatabaseTest(unittest.TestCase):
 
                 with patch.object(quota, "_call_manage", side_effect=mutate) as call:
                     executor.execute(run_id, lambda: None)
-                    self.assertEqual(call.call_count, 5)
+                    self.assertCountEqual(
+                        [entry.args[1] for entry in call.call_args_list], range(2, 12)
+                    )
                 detail = self.run_state(run_id)
                 self.assertEqual(detail["run"]["status"], status)
-                self.assertEqual(detail["run"]["success_count"], 4)
-                self.assertEqual(detail["run"]["total_count"], 5)
-                self.assertEqual(len(detail["rows"]), 5)
-                self.assertNotIn("skipped_count", detail["run"])
+                self.assertEqual(detail["run"]["success_count"], 9)
+                self.assertEqual(detail["run"]["total_count"], 10)
+                self.assertEqual(len(detail["rows"]), 10)
+                self.assertEqual(self.header(run_id)["counts"]["unsent"], 2)
+                self.assertEqual(self.header(run_id)["counts"]["skipped"], 0)
                 self.assert_plans_empty(run_id)
                 with patch.object(quota, "_call_manage") as call:
                     executor.execute(run_id, lambda: None)
@@ -353,8 +485,8 @@ class ScheduleDatabaseTest(unittest.TestCase):
 
         with patch.object(quota, "_call_manage", side_effect=mutate):
             executor.execute(run_id, lambda: None)
-        self.assertEqual(tokens[:5], ["fixture-pat"] * 5)
-        self.assertTrue(all(value == "fixture-rotated-pat" for value in tokens[5:]))
+        self.assertEqual(tokens[:10], ["fixture-pat"] * 10)
+        self.assertEqual(tokens[10:], ["fixture-rotated-pat"] * 2)
         self.assertNotIn("fixture-rotated-pat", str(self.run_state(run_id)))
 
     def test_rule_edits_do_not_change_existing_run_snapshot(self):
@@ -407,6 +539,11 @@ class ScheduleDatabaseTest(unittest.TestCase):
         detail = self.run_state(run_id)
         self.assertEqual(detail["run"]["status"], "unknown")
         self.assertEqual([item["status"] for item in detail["rows"]], ["unknown"])
+        # This legacy snapshot had no frozen count; it is not a one-person plan.
+        self.assertEqual(
+            self.header(run_id)["counts"],
+            {"total": 1, "success": 0, "failed": 0, "uncertain": 1},
+        )
         self.assert_plans_empty(run_id)
         with patch.object(quota, "_call_manage") as call:
             executor.execute(run_id, lambda: None)
@@ -573,7 +710,9 @@ class ScheduleDatabaseTest(unittest.TestCase):
                 ).fetchone()["enabled"]
             )
 
-    def test_permission_or_pat_changes_mid_run_preserve_successful_wave(self):
+    def test_lost_executor_pat_stops_remaining_waves_without_marking_recipients_ineligible(
+        self,
+    ):
         run_id = self.queued()
 
         def mutate(admin, user_id, operation, units):
@@ -583,30 +722,203 @@ class ScheduleDatabaseTest(unittest.TestCase):
 
         with patch.object(quota, "_call_manage", side_effect=mutate) as call:
             executor.execute(run_id, lambda: None)
-            self.assertEqual(call.call_count, 5)
+            self.assertEqual(call.call_count, 10)
         detail = self.run_state(run_id)
         self.assertEqual(detail["run"]["status"], "partial")
-        self.assertEqual(detail["run"]["success_count"], 5)
-        self.assertEqual(detail["run"]["total_count"], 5)
+        self.assertEqual(detail["run"]["success_count"], 10)
+        self.assertEqual(detail["run"]["total_count"], 10)
+        record = self.header(run_id)
+        self.assertEqual(
+            (record["counts"]["unsent"], record["counts"]["skipped"]), (2, 0)
+        )
+        self.assertIn("管理员", record["message"])
         self.assert_plans_empty(run_id)
 
-    def test_disabled_or_moved_user_is_skipped_at_wave_recheck(self):
+    def test_promoted_recipient_is_skipped_but_other_authorized_users_continue(self):
+        schedules.save_rule("manager", self.body, now=self.now - timedelta(hours=1))
+        run_id = schedules.claim_due(self.now)[0]
+
+        def promote_recipient(admin, user_id, operation, units):
+            if user_id == 2:
+                with self.connect() as conn:
+                    conn.execute("UPDATE users SET role=10 WHERE id=12")
+
+        with patch.object(quota, "_call_manage", side_effect=promote_recipient) as call:
+            executor.execute(run_id, lambda: None)
+        self.assertCountEqual(
+            [c.args[1] for c in call.call_args_list], [*range(2, 12), 13]
+        )
+        self.assertEqual(self.header(run_id)["counts"]["skipped"], 1)
+        self.assertEqual(self.header(run_id)["state"], "partial")
+
+    def header(self, run_id):
+        return next(
+            r
+            for r in operation_records.list_records("admin", {"kind": "schedule"})[
+                "rows"
+            ]
+            if r["source"] == "schedule" and int(r["id"]) == run_id
+        )
+
+    def test_individual_changes_skip_only_the_affected_users_and_continue(self):
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO users SELECT n,'added-'||n,'','team-a',1,1,'',0,NULL
+                            FROM generate_series(30,40) n""")
         run_id = self.queued()
 
         def mutate(admin, user_id, operation, units):
             if user_id == 6:
                 with self.connect() as conn:
-                    conn.execute("UPDATE users SET status=2 WHERE id=7")
+                    conn.execute("""UPDATE users SET status=2 WHERE id=12;
+                        UPDATE users SET deleted_at=now() WHERE id=13;
+                        UPDATE users SET "group"='other' WHERE id=30;
+                        INSERT INTO users VALUES(41,'late','','team-a',1,1,'',0,NULL)""")
 
         with patch.object(quota, "_call_manage", side_effect=mutate) as call:
             executor.execute(run_id, lambda: None)
-        self.assertNotIn(7, [c.args[1] for c in call.call_args_list])
-        self.assertEqual(call.call_count, 9)
+        expected = [*range(2, 12), *range(31, 41)]
+        self.assertCountEqual([c.args[1] for c in call.call_args_list], expected)
         detail = self.run_state(run_id)
-        self.assertNotIn(7, [item["user_id"] for item in detail["rows"]])
+        self.assertEqual([item["user_id"] for item in detail["rows"]], expected)
         self.assertEqual(detail["run"]["status"], "partial")
-        self.assertEqual(detail["run"]["total_count"], 9)
+        record = self.header(run_id)
+        self.assertEqual(record["target_user_count"], 20)
+        self.assertEqual(
+            record["counts"],
+            dict(
+                planned=23,
+                total=20,
+                success=20,
+                failed=0,
+                uncertain=0,
+                skipped=3,
+                unsent=3,
+            ),
+        )
+        self.assertEqual(
+            operation_records.detail("admin", "schedule", run_id)["counts"],
+            record["counts"],
+        )
         self.assert_plans_empty(run_id)
+
+    def test_entire_middle_wave_ineligible_is_not_a_stop_or_success(self):
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO users SELECT n,'added-'||n,'','team-a',1,1,'',0,NULL
+                            FROM generate_series(30,39) n""")
+        run_id = self.queued()
+
+        def change_team(admin, uid, *args):
+            if uid == 2:
+                with self.connect() as conn:
+                    conn.execute("""UPDATE users SET "group"='other'
+                                    WHERE id IN (12,13) OR id BETWEEN 30 AND 37""")
+
+        with patch.object(quota, "_call_manage", side_effect=change_team) as call:
+            executor.execute(run_id, lambda: None)
+        self.assertCountEqual(
+            [c.args[1] for c in call.call_args_list], [*range(2, 12), 38, 39]
+        )
+        header = self.header(run_id)
+        self.assertEqual(header["state"], "partial")
+        self.assertEqual(
+            header["counts"],
+            dict(
+                planned=22,
+                total=12,
+                success=12,
+                failed=0,
+                uncertain=0,
+                skipped=10,
+                unsent=10,
+            ),
+        )
+        self.assert_plans_empty(run_id)
+
+    def test_no_eligible_final_wave_does_not_turn_ten_of_twelve_into_success(self):
+        run_id = self.queued()
+
+        def disable_tail(admin, uid, *args):
+            if uid == 2:
+                with self.connect() as conn:
+                    conn.execute("UPDATE users SET status=2 WHERE id IN (12,13)")
+
+        with patch.object(quota, "_call_manage", side_effect=disable_tail) as call:
+            executor.execute(run_id, lambda: None)
+        self.assertCountEqual([c.args[1] for c in call.call_args_list], range(2, 12))
+        header = self.header(run_id)
+        self.assertEqual(header["state"], "partial")
+        self.assertEqual(header["counts"]["skipped"], 2)
+        self.assertEqual(header["counts"]["unsent"], 2)
+        self.assertEqual(header["counts"]["success"], 10)
+
+    def test_first_wave_skipped_then_eligible_tail_or_zero_requests(self):
+        check = executor._check_wave
+        for last in (11, 13):
+            with self.connect() as conn:
+                conn.execute("UPDATE users SET status=1 WHERE id BETWEEN 2 AND 13")
+            run_id = self.queued()
+
+            def check_after_disable(ids, groups, admin):
+                if 2 in ids:
+                    with self.connect() as conn:
+                        conn.execute(
+                            "UPDATE users SET status=2 WHERE id BETWEEN 2 AND %s",
+                            (last,),
+                        )
+                return check(ids, groups, admin)
+
+            with (
+                patch.object(executor, "_check_wave", side_effect=check_after_disable),
+                patch.object(quota, "_call_manage") as call,
+            ):
+                executor.execute(run_id, lambda: None)
+            if last == 11:
+                self.assertCountEqual(
+                    [c.args[1] for c in call.call_args_list], [12, 13]
+                )
+                self.assertEqual(self.header(run_id)["counts"]["skipped"], 10)
+                self.assertEqual(self.header(run_id)["state"], "partial")
+            else:
+                call.assert_not_called()
+                self.assert_no_record(run_id)
+
+    def test_skips_do_not_mask_an_uncertain_write_or_lump_in_unattempted_users(self):
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO users SELECT n,'added-'||n,'','team-a',1,1,'',0,NULL
+                            FROM generate_series(30,39) n""")
+        run_id = self.queued()
+
+        def change_then_disconnect(admin, uid, *args):
+            if uid == 2:
+                with self.connect() as conn:
+                    conn.execute("UPDATE users SET status=2 WHERE id=12")
+            if uid == 13:
+                raise quota.QuotaRequestUncertain("fixture lost response")
+
+        with patch.object(
+            quota, "_call_manage", side_effect=change_then_disconnect
+        ) as call:
+            executor.execute(run_id, lambda: None)
+            schedules.recover_interrupted()
+            executor.execute(run_id, lambda: None)
+        self.assertCountEqual(
+            [c.args[1] for c in call.call_args_list],
+            [*range(2, 12), 13, *range(30, 38)],
+        )
+        record = self.header(run_id)
+        self.assertEqual(record["state"], "unknown")
+        self.assertEqual(
+            record["counts"],
+            dict(
+                planned=22,
+                total=19,
+                success=18,
+                failed=0,
+                uncertain=1,
+                skipped=1,
+                unsent=3,
+            ),
+        )
 
     def test_queued_and_preparation_interruptions_are_not_reported_as_success(self):
         first = self.queued()
@@ -662,26 +974,24 @@ class ScheduleDatabaseTest(unittest.TestCase):
                 if r["source"] == "schedule"
             ]
         )
-        barrier = threading.Barrier(5)
 
         def mutate(admin, user_id, operation, units):
-            if user_id <= 6:
-                barrier.wait(timeout=5)
+            if user_id == 2:
                 rows = operation_records.list_records("admin", {"kind": "schedule"})[
                     "rows"
                 ]
                 record = next(
                     row for row in rows if row["action"] == "schedule.execute"
                 )
-                self.assertEqual(record["counts"]["uncertain"], 5)
-                self.assertEqual(record["counts"]["total"], 5)
-                self.assertNotIn("pending", record["counts"])
-                self.assertEqual(record["target_user_count"], 5)
+                self.assertEqual(record["counts"]["uncertain"], 10)
+                self.assertEqual(record["counts"]["total"], 10)
+                self.assertEqual(record["counts"]["planned"], 12)
+                self.assertEqual(record["counts"]["unsent"], 2)
+                self.assertEqual(record["target_user_count"], 10)
                 self.assertEqual(
                     record["target_users"],
                     [{"id": n, "username": f"user-{n}"} for n in range(2, 5)],
                 )
-                barrier.wait(timeout=5)
 
         with patch.object(quota, "_call_manage", side_effect=mutate):
             executor.execute(run_id, lambda: None)

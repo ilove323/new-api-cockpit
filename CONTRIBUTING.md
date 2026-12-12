@@ -51,6 +51,7 @@ export TEST_SCHEDULE_DATABASE_URL="$MONITOR_DATABASE_URL"
 
 定时配额与用户/KEY 管理集成测试使用 `TEST_SCHEDULE_DATABASE_URL`；与 CI 一样指向同一个隔离测试库。
 这些测试会创建和删除临时 schema，但不得指向生产库；真实 New API 配额变更均由 fixture/mock 替代。
+定时调额回归覆盖 10 人并发、整批资格变化、排队 299/300/301 秒边界，以及两个进程使用 PostgreSQL 领导锁接管中断任务。手动调额和 KEY 批量改组仍按各自的 5 人或 5 个 KEY 上限验证。
 
 源库列级授权另由 `test_source_grants_database.py` 验证，使用全新 PostgreSQL 实例，
 不能复用上述测试库或生产库。仅给该测试进程设置 `TEST_SOURCE_GRANTS_DATABASE_URL`：
