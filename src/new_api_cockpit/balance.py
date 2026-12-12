@@ -3,6 +3,7 @@
 import os
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from pathlib import Path
 
 import psycopg
@@ -630,11 +631,12 @@ def persist_state(conn, scope_id, settings, current, amount, now):
         ),
     )
     if remaining < settings["threshold"]:
-        conn.execute(
+        return conn.execute(
             """INSERT INTO balance_alerts(scope_id,remaining,threshold,spent,budget,updated_at)
             VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(scope_id) DO UPDATE SET
             remaining=EXCLUDED.remaining,threshold=EXCLUDED.threshold,spent=EXCLUDED.spent,
-            budget=EXCLUDED.budget,updated_at=EXCLUDED.updated_at,resolved_at=NULL""",
+            budget=EXCLUDED.budget,updated_at=EXCLUDED.updated_at,resolved_at=NULL,
+            notification_event_id=EXCLUDED.notification_event_id RETURNING notification_event_id""",
             (
                 scope_id,
                 remaining,
@@ -643,9 +645,17 @@ def persist_state(conn, scope_id, settings, current, amount, now):
                 settings["budget"],
                 now,
             ),
-        )
+        ).fetchone()["notification_event_id"]
     else:
         conn.execute("DELETE FROM balance_alerts WHERE scope_id=%s", (scope_id,))
+
+
+class DailyStatus(StrEnum):
+    CHECKED = "checked"
+    COMPLETE = "already_checked"
+    BUSY = "busy"
+    DISABLED = "disabled"
+    FAILED = "failed"
 
 
 def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
@@ -653,11 +663,12 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
     from new_api_cockpit import scopes
 
     if _batch is None:
-        scopes.refresh_scopes()
-    scope = scopes.get_scope(scope_id)
-    if not scope["is_visible"]:
-        return None
-    scope_id = scope["id"]
+        try:
+            scopes.refresh_scopes(try_lock=True)
+        except CheckBusy:
+            if not daily:
+                raise
+            return DailyStatus.BUSY
     now = (now or datetime.now(TZ)).astimezone(TZ)
     current = now.date().replace(day=1)
     with connect() as conn:
@@ -666,12 +677,16 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
         ).fetchone()["locked"]:
             if not daily:
                 raise CheckBusy()
-            return
+            return DailyStatus.BUSY
+        scope = scopes.get_scope(scope_id, conn)
+        if not scope["is_visible"]:
+            return DailyStatus.DISABLED if daily else None
+        scope_id = scope["id"]
         settings = conn.execute(
             "SELECT * FROM balance_settings WHERE scope_id=%s", (scope_id,)
         ).fetchone()
         if not settings or not settings["enabled"]:
-            return
+            return DailyStatus.DISABLED if daily else None
         if (
             daily
             and conn.execute(
@@ -679,7 +694,7 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
                 (scope_id, now.date()),
             ).fetchone()
         ):
-            return
+            return DailyStatus.COMPLETE
         if source:
             archived = {
                 r["month"]
@@ -722,8 +737,8 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
         if latest["version"] != settings["version"]:
             if not daily:
                 raise CheckBusy()
-            return
-        persist_state(conn, scope_id, settings, current, amount, now)
+            return DailyStatus.BUSY
+        event_id = persist_state(conn, scope_id, settings, current, amount, now)
         if daily:
             conn.execute(
                 "INSERT INTO balance_daily_runs(scope_id,day) VALUES (%s,%s) ON CONFLICT DO NOTHING",
@@ -731,11 +746,12 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
             )
     from new_api_cockpit.notifications import notify_safely
 
-    notify_safely(scope_id=scope_id)
-    return True
+    if event_id is not None:
+        notify_safely(scope_id=scope_id, event_id=event_id)
+    return DailyStatus.CHECKED if daily else True
 
 
-def check_all_enabled(now=None, _stopped=None):
+def check_all_enabled(now=None, _stopped=None, *, only=None):
     """Daily worker: one failed ledger must not prevent the remaining checks."""
     from new_api_cockpit import scopes
     import logging
@@ -743,14 +759,18 @@ def check_all_enabled(now=None, _stopped=None):
     results = {}
     now = (now or datetime.now(TZ)).astimezone(TZ)
     batch = CurrentMonthBatch()
-    for scope in scopes.list_scopes(refresh=True):
+    for scope in scopes.list_scopes(refresh=True, try_lock=True):
         if _stopped is not None and _stopped.is_set():
             break
+        if only is not None and scope["id"] not in only:
+            continue
         if scope["enabled"]:
             try:
                 results[scope["id"]] = check_once(
                     now=now, scope_id=scope["id"], _batch=batch
                 )
+            except (CheckBusy, psycopg.errors.LockNotAvailable):
+                results[scope["id"]] = DailyStatus.BUSY
             except Exception as exc:
                 logging.error(
                     "Balance scope %s failed: %s", scope["id"], type(exc).__name__
@@ -759,7 +779,9 @@ def check_all_enabled(now=None, _stopped=None):
                     record_failure(scope_id=scope["id"])
                 except Exception:
                     logging.error("Unable to persist scope failure")
-                results[scope["id"]] = False
+                results[scope["id"]] = DailyStatus.FAILED
+        elif only is not None:
+            results[scope["id"]] = DailyStatus.DISABLED
     return results
 
 

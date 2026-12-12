@@ -39,13 +39,17 @@ class ScopeUnitTest(unittest.TestCase):
                 ],
             ),
             patch.object(
-                balance, "check_once", side_effect=[RuntimeError(), True]
+                balance,
+                "check_once",
+                side_effect=[RuntimeError(), balance.DailyStatus.CHECKED],
             ) as check,
             patch.object(balance, "record_failure") as failure,
             self.assertLogs(level="ERROR"),
         ):
             result = balance.check_all_enabled()
-        self.assertEqual(result, {1: False, 3: True})
+        self.assertEqual(
+            result, {1: balance.DailyStatus.FAILED, 3: balance.DailyStatus.CHECKED}
+        )
         self.assertEqual([c.kwargs["scope_id"] for c in check.call_args_list], [1, 3])
         failure.assert_called_once_with(scope_id=1)
 
@@ -146,7 +150,9 @@ class ScopeDatabaseTest(unittest.TestCase):
                 ).fetchall(),
             )
         self.assertNotIn(self.ids["B"], [r["id"] for r in scopes.list_scopes(False)])
-        self.assertIsNone(balance.check_once(scope_id=self.ids["B"]))
+        self.assertEqual(
+            balance.check_once(scope_id=self.ids["B"]), balance.DailyStatus.DISABLED
+        )
         self.catalog.append(dict(channel_id=2, channel_name="two", tag_value="B"))
         scopes.refresh_scopes()
         self.assertIn(self.ids["B"], [r["id"] for r in scopes.list_scopes(False)])

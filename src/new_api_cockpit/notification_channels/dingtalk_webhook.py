@@ -8,7 +8,7 @@ import time
 from urllib import parse, request
 from urllib.error import HTTPError
 
-from .base import DeliveryError
+from .base import DeliveryError, DeliveryUnconfirmed
 
 DISPLAY_NAME = "钉钉自定义 Webhook 机器人"
 
@@ -83,12 +83,22 @@ def _post(url, body):
             raise ValueError()
     except Exception:
         detail = f"（HTTP {status}）" if isinstance(status, int) else ""
-        raise DeliveryError(
+        raise DeliveryUnconfirmed(
             "钉钉连接或响应异常" + detail + "，请检查网络和 Webhook 配置。"
         ) from None
     code = result.get("errcode")
     if not 200 <= status < 300 or code not in (0, "0"):
-        suffix = f"，错误码 {code}" if isinstance(code, (str, int)) else ""
+        suffix = (
+            f"，错误码 {code}"
+            if type(code) is int
+            or (
+                isinstance(code, str)
+                and len(code) <= 12
+                and code.isascii()
+                and code.isdecimal()
+            )
+            else ""
+        )
         raise DeliveryError(
             f"钉钉发送失败（HTTP {status}{suffix}），请检查 Webhook、安全设置和消息关键词。"
         )

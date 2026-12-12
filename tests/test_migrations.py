@@ -32,7 +32,7 @@ class MigrationTest(unittest.TestCase):
                 "INSERT INTO balance_months(month,amount) VALUES('2026-01-01',12.345678)"
             )
 
-    def verify(self, connect, *, fresh=False):
+    def verify(self, connect, *, expected_budget=154.25):
         ledger = ledger_money.LedgerMoney.from_options({"USDExchangeRate": "8"})
         with (
             patch.object(balance, "connect", connect),
@@ -53,7 +53,7 @@ class MigrationTest(unittest.TestCase):
                 conn.execute(
                     "SELECT budget FROM balance_settings WHERE id=1"
                 ).fetchone()["budget"],
-                1234 if fresh else 154.25,
+                expected_budget,
             )
 
     def test_fresh_schema_is_idempotent(self):
@@ -61,7 +61,7 @@ class MigrationTest(unittest.TestCase):
             balance.initialize()
             with connect() as conn:
                 conn.execute("UPDATE balance_settings SET budget=1234 WHERE id=1")
-            self.verify(connect, fresh=True)
+            self.verify(connect, expected_budget=1234)
 
     def test_each_recorded_prefix_upgrades_without_reset(self):
         for count in range(1, len(MIGRATIONS)):
@@ -70,7 +70,11 @@ class MigrationTest(unittest.TestCase):
                 isolated_schema() as connect,
             ):
                 self.apply_prefix(connect, count)
-                self.verify(connect)
+                # Inserted after this prefix: 016 must not convert it again.
+                converted = any(
+                    p.name == "016_legacy_cny.sql" for p in MIGRATIONS[:count]
+                )
+                self.verify(connect, expected_budget=1234 if converted else 154.25)
                 with connect() as conn:
                     self.assertEqual(
                         str(
@@ -274,12 +278,13 @@ class MigrationTest(unittest.TestCase):
                 ).fetchall()
             self.verify(connect)
             with connect() as conn:
+                upgraded = conn.execute(
+                    "SELECT * FROM notification_settings WHERE channel!='wecom_webhook' ORDER BY channel"
+                ).fetchall()
                 self.assertEqual(
-                    conn.execute(
-                        "SELECT * FROM notification_settings WHERE channel!='wecom_webhook' ORDER BY channel"
-                    ).fetchall(),
-                    before,
+                    [{k: r[k] for k in before[0]} for r in upgraded], before
                 )
+                self.assertTrue(all(r["last_delivery_id"] is None for r in upgraded))
                 self.assertEqual(
                     conn.execute(
                         "SELECT secret_encrypted FROM notification_email_settings"

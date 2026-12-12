@@ -1,9 +1,8 @@
 """Advisory lock identifiers must not collide across monitoring subsystems."""
 
 import unittest
-from unittest.mock import MagicMock, patch
 
-from new_api_cockpit import locks, notifications, quota_schedule
+from new_api_cockpit import locks, quota_schedule
 
 
 class AdvisoryLockTest(unittest.TestCase):
@@ -21,20 +20,4 @@ class AdvisoryLockTest(unittest.TestCase):
                 }
             ),
             4,
-        )
-
-    def test_notification_delivery_uses_its_own_lock(self):
-        conn = MagicMock()
-        conn.execute.return_value.fetchone.return_value = {
-            "channel": "feishu_app",
-            "enabled": False,
-        }
-        with (
-            patch.object(notifications.balance, "connect") as connect,
-            patch.object(notifications, "provider_config", return_value={}),
-        ):
-            connect.return_value.__enter__.return_value = conn
-            notifications.deliver_channel("feishu_app")
-        conn.execute.assert_any_call(
-            "SELECT pg_advisory_xact_lock(%s)", (locks.NOTIFICATION_LOCK,)
         )

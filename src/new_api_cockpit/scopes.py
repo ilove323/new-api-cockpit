@@ -39,10 +39,16 @@ def ensure_settings(conn):
     )
 
 
-def refresh_scopes(*, full_discovery=False):
+def refresh_scopes(*, full_discovery=False, try_lock=False):
     balance.require_schema()
     with balance.connect() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (BALANCE_LOCK,))
+        if try_lock:
+            if not conn.execute(
+                "SELECT pg_try_advisory_xact_lock(%s) AS locked", (BALANCE_LOCK,)
+            ).fetchone()["locked"]:
+                raise balance.CheckBusy()
+        else:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (BALANCE_LOCK,))
         state = conn.execute(
             "SELECT history_discovered FROM channel_catalog_sync_state WHERE id=1"
         ).fetchone()
@@ -77,9 +83,9 @@ def refresh_scopes(*, full_discovery=False):
     return live
 
 
-def list_scopes(refresh=True):
+def list_scopes(refresh=True, *, try_lock=False):
     if refresh:
-        refresh_scopes()
+        refresh_scopes(try_lock=try_lock)
     with balance.connect() as conn:
         return conn.execute("""SELECT s.*,b.enabled FROM balance_scopes s
             JOIN balance_settings b ON b.scope_id=s.id

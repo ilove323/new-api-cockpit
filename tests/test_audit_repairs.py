@@ -336,10 +336,13 @@ class PerformanceDatabaseTest(unittest.TestCase):
             balance, "source_channel_amounts", return_value=details
         ) as query:
             result = balance.check_all_enabled(now)
-            self.assertTrue(all(result.values()))
+            self.assertEqual(set(result.values()), {balance.DailyStatus.CHECKED})
             query.assert_called_once_with([current], now)
             self.assertTrue(
-                all(value is None for value in balance.check_all_enabled(now).values())
+                all(
+                    value == balance.DailyStatus.COMPLETE
+                    for value in balance.check_all_enabled(now).values()
+                )
             )
             self.assertEqual(query.call_count, 1)
             tag = scopes.list_scopes(False)[1]["id"]

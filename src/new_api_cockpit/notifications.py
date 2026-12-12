@@ -2,16 +2,20 @@
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from functools import cache
+from threading import Lock
 
 from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
 from new_api_cockpit import balance, ledger_money, scopes
-from new_api_cockpit.locks import NOTIFICATION_LOCK
 from new_api_cockpit.notification_channels import CHANNELS
-from new_api_cockpit.notification_channels.base import DeliveryError
+from new_api_cockpit.notification_channels.base import (
+    DeliveryError,
+    DeliveryUnconfirmed,
+)
 from new_api_cockpit.report import load_site_name
 
 
@@ -339,103 +343,207 @@ def save(body, username):
             )
         conn.execute(
             """UPDATE notification_settings SET enabled=%s,version=version+1,
-            updated_at=now(),updated_by=%s,last_attempt_at=NULL,last_success_at=NULL,last_error=NULL
+            updated_at=now(),updated_by=%s,last_attempt_at=NULL,last_success_at=NULL,last_error=NULL,last_delivery_id=NULL
             WHERE channel=%s""",
             (body["enabled"], username, channel),
         )
 
 
-def deliver(test=False, expected_version=None, scope_id=1, channel=None):
-    """Fan out to enabled channels; tests target exactly one saved channel."""
+def deliver(
+    test=False, expected_version=None, scope_id=1, channel=None, *, event_id=None
+):
+    """Fan out only the event committed by this check. Tests never fan out."""
     if test:
         if not isinstance(channel, str) or channel not in CHANNELS:
             raise ValueError("请选择要测试的通知渠道。")
         return deliver_channel(channel, test=True, expected_version=expected_version)
     with balance.connect() as conn:
-        selected = [
-            row["channel"]
-            for row in conn.execute(
-                """SELECT channel FROM notification_settings
-                WHERE enabled AND channel=ANY(%s) ORDER BY channel""",
-                (list(CHANNELS),),
-            )
-        ]
-    # Lazy and local to this delivery: no lookup for an empty alert, one quote
-    # for all the enabled channels, never inherited by the next check.
-    quote = cache(ledger_money.load)
-    for name in selected:
+        selected = conn.execute(
+            """SELECT n.channel,n.version,a.notification_event_id
+               FROM notification_settings n
+               CROSS JOIN balance_alerts a JOIN balance_settings b USING(scope_id)
+               WHERE n.enabled AND n.channel=ANY(%s) AND b.enabled
+                 AND a.scope_id=%s AND a.resolved_at IS NULL
+                 AND (%s::uuid IS NULL OR a.notification_event_id=%s)""",
+            (list(CHANNELS), scope_id, event_id, event_id),
+        ).fetchall()
+    if not selected:
+        return
+
+    # A single source read per event, after claiming and outside monitor locks.
+    # functools.cache alone permits concurrent misses for the same key.
+    guard = Lock()
+
+    @cache
+    def load_quote():
         try:
-            deliver_channel(name, scope_id=scope_id, quote=quote)
+            return ledger_money.load()
+        except Exception:
+            return None
+
+    def quote():
+        with guard:
+            return load_quote()
+
+    def send(row):
+        name = row["channel"]
+        try:
+            deliver_channel(
+                name,
+                scope_id=scope_id,
+                quote=quote,
+                event_id=row["notification_event_id"],
+                expected_version=row["version"],
+            )
         except Exception as exc:
-            # A database/decryption/provider failure must not skip other channels.
             logging.error("Notification %s failed (%s)", name, type(exc).__name__)
 
+    if len(selected) == 1:
+        send(selected[0])
+    else:
+        # Bounded by the four supported channels. Never leave work running
+        # after the caller returns; the first slow destination cannot queue the rest.
+        with ThreadPoolExecutor(
+            max_workers=len(selected), thread_name_prefix="notify"
+        ) as workers:
+            list(workers.map(send, selected))
 
-def deliver_channel(name, *, test=False, expected_version=None, scope_id=1, quote=None):
-    """Own transaction/status per provider, separate from committed billing data."""
+
+def _claim(name, test, expected_version, scope_id, event_id):
+    """Claim once. A crashed sender leaves an unconfirmed, non-replayable receipt."""
     with balance.connect() as conn:
-        # Serialize deliveries/settings; no job or minute polling is introduced.
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (NOTIFICATION_LOCK,))
-        common = conn.execute(
+        config = conn.execute(
             "SELECT * FROM notification_settings WHERE channel=%s FOR UPDATE", (name,)
         ).fetchone()
-        config = dict(common)
-        config.update(provider_config(conn, common["channel"], lock=True))
-        if test and expected_version != config["version"]:
-            raise balance.SettingsConflict()
-        if not test and not config["enabled"]:
+        if expected_version is not None and expected_version != config["version"]:
+            if test:
+                raise balance.SettingsConflict()
             return
-        if test:
-            alert = None
-        else:
+        alert = None
+        if not test:
+            if not config["enabled"] or event_id is None:
+                return
             alert = conn.execute(
-                "SELECT * FROM balance_alerts WHERE resolved_at IS NULL AND scope_id=%s",
-                (scope_id,),
+                """SELECT a.* FROM balance_alerts a JOIN balance_settings b USING(scope_id)
+                   WHERE a.scope_id=%s AND a.resolved_at IS NULL AND b.enabled
+                     AND notification_event_id=%s""",
+                (scope_id, event_id),
             ).fetchone()
-            enabled = conn.execute(
-                "SELECT enabled FROM balance_settings WHERE scope_id=%s", (scope_id,)
-            ).fetchone()
-            if not alert or not enabled or not enabled["enabled"]:
+            if not alert:
                 return
             alert["scope_name"] = scopes.scope_name(scopes.get_scope(scope_id, conn))
-        error = None
-        try:
-            # Share the page's live SystemName lookup, rather than a deployment label.
-            if test:
-                site_name = load_site_name()
-                channel = CHANNELS[config["channel"]]
-                text = f"【余额监控测试】\n站点：{site_name}\n{channel.DISPLAY_NAME}连接成功。"
-            else:
-                text = format_alert_message(alert, (quote or ledger_money.load)())
-            channel = CHANNELS[config["channel"]]
-            if config["channel"] in ("dingtalk_webhook", "wecom_webhook"):
-                config["webhook_url"] = decrypt(config["webhook_encrypted"])
-            secret = (
-                ""
-                if name == "wecom_webhook"
-                or (name == "email" and not config["auth_enabled"])
-                else decrypt(config["secret_encrypted"])
-            )
-            channel.send(config, secret, text)
-        except ValueError as exc:
-            error = str(exc)
-        except Exception as exc:
-            error = (
-                str(exc)
-                if isinstance(exc, DeliveryError)
-                else "通知发送失败，请检查服务配置。"
-            )
+        config.update(provider_config(conn, name))
+        claim = conn.execute(
+            """INSERT INTO notification_deliveries(channel,config_version,scope_id,event_id)
+               VALUES (%s,%s,%s,%s) ON CONFLICT(event_id,channel) DO NOTHING RETURNING id,claimed_at""",
+            (name, config["version"], None if test else scope_id, event_id),
+        ).fetchone()
+        if not claim:
+            return
         conn.execute(
-            """UPDATE notification_settings SET last_attempt_at=now(),last_error=%s,
-            last_success_at=CASE WHEN %s THEN now() ELSE last_success_at END WHERE channel=%s""",
-            (error, error is None, name),
+            """UPDATE notification_settings SET last_attempt_at=%s,last_delivery_id=%s,
+               last_error='投递结果尚未确认，请勿重复发送。' WHERE channel=%s""",
+            (claim["claimed_at"], claim["id"], name),
         )
+        return claim["id"], config, alert
+
+
+def _still_current(config, alert):
+    """A site lookup may have been slow. Never switch to a different destination."""
+    with balance.connect() as conn:
+        return bool(
+            conn.execute(
+                """SELECT 1 FROM notification_settings n WHERE n.channel=%s AND n.version=%s
+               AND (%s OR (n.enabled AND EXISTS (
+                 SELECT 1 FROM balance_alerts a JOIN balance_settings b USING(scope_id)
+                 WHERE a.notification_event_id=%s AND a.resolved_at IS NULL AND b.enabled
+               )))""",
+                (
+                    config["channel"],
+                    config["version"],
+                    alert is None,
+                    alert["notification_event_id"] if alert else None,
+                ),
+            ).fetchone()
+        )
+
+
+def _finish(claim, config, outcome, error):
+    # A late reply can finish its own receipt but cannot rewrite a newer
+    # attempt or status for edited settings.
+    with balance.connect() as conn:
+        conn.execute(
+            """UPDATE notification_deliveries SET finished_at=clock_timestamp(),outcome=%s
+               WHERE id=%s AND config_version=%s AND finished_at IS NULL""",
+            (outcome, claim, config["version"]),
+        )
+        conn.execute(
+            """UPDATE notification_settings SET last_error=%s,
+               last_success_at=CASE WHEN %s THEN clock_timestamp() ELSE last_success_at END
+               WHERE channel=%s AND version=%s AND last_delivery_id=%s""",
+            (error, outcome == "sent", config["channel"], config["version"], claim),
+        )
+
+
+def deliver_channel(
+    name, *, test=False, expected_version=None, scope_id=1, event_id=None, quote=None
+):
+    entry = _claim(name, test, expected_version, scope_id, event_id)
+    if not entry:
+        return
+    claim, config, alert = entry
+    outcome, error = "failed", None
+    sending = False
+    try:
+        channel = CHANNELS[name]
+        if test:
+            text = f"【余额监控测试】\n站点：{load_site_name()}\n{channel.DISPLAY_NAME}连接成功。"
+        else:
+            ledger = quote()
+            if not ledger:
+                raise DeliveryError("站点金额配置不可用，未发送。")
+            text = format_alert_message(alert, ledger)
+        if name in ("dingtalk_webhook", "wecom_webhook"):
+            config["webhook_url"] = decrypt(config["webhook_encrypted"])
+        secret = (
+            ""
+            if name == "wecom_webhook"
+            or (name == "email" and not config["auth_enabled"])
+            else decrypt(config["secret_encrypted"])
+        )
+        if not _still_current(config, alert):
+            outcome, error = "superseded", "通知配置或报警已更新，未发送。"
+        else:
+            sending = True
+            channel.send(config, secret, text)
+            outcome = "sent"
+    except DeliveryUnconfirmed as exc:
+        outcome, error = "unknown", str(exc) + " 投递结果未确认，请勿直接重发。"
+    except DeliveryError as exc:
+        error = str(exc)
+    except Exception:
+        outcome = "unknown" if sending else "failed"
+        error = (
+            "投递结果未确认，请勿直接重发。"
+            if sending
+            else "通知准备失败，请检查服务配置。"
+        )
+    try:
+        _finish(claim, config, outcome, error)
+    except Exception:
+        if test and sending:
+            raise ValueError(
+                "通知请求已发出，但投递状态未能保存，请勿直接重发。"
+            ) from None
+        raise
     if test and error:
+        if outcome == "superseded":
+            raise balance.SettingsConflict()
         raise ValueError(error)
 
 
-def notify_safely(scope_id=1):
+def notify_safely(scope_id=1, *, event_id=None):
     try:
-        deliver(scope_id=scope_id)
+        deliver(scope_id=scope_id, event_id=event_id)
     except Exception as exc:
         logging.error("Notification delivery failed: %s", type(exc).__name__)

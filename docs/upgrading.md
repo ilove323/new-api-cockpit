@@ -140,7 +140,9 @@ docker compose -f compose.release.yml logs --tail=100 statistics image-studio
 
 `MONITOR_DATABASE_URL` 必须指向独立监控库。
 网页池入口在启动前应用 `migrations/` 中尚未执行的脚本，按编号顺序处理；图片池不执行迁移。
-`schema_migrations` 保存文件名，已登记的脚本不会重复执行；当前迁移范围为 `001`～`016`，实际以目标安装包的 `install/migrations.txt` 为准。
+迁移 017 增加历史归档预览签名和修正记录；018 增加通知事件与投递回执。仅修改 Cockpit 监控库，沿用现有通知设置，不需要给 New API 增加权限。不要并行运行新旧两版定时器或用回滚镜像重放未确认的通知。
+
+`schema_migrations` 保存文件名，已登记的脚本不会重复执行；本分支包含迁移 `001`～`018`，实际以目标安装包的 `install/migrations.txt` 为准。
 迁移在事务和数据库锁内运行，失败回滚且不登记版本，也不启动网页进程。
 
 正常页面/API 请求不执行 DDL，仅在必要时检查迁移版本。

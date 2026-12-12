@@ -8,7 +8,7 @@ import time
 import uuid
 from urllib import request
 from urllib.error import HTTPError
-from .base import DeliveryError
+from .base import DeliveryError, DeliveryUnconfirmed
 
 BASE = "https://open.feishu.cn/open-apis"
 DISPLAY_NAME = "飞书企业自建应用机器人"
@@ -64,7 +64,7 @@ def _post(path, body, token=None):
     except Exception:
         # Do not retain response bodies, credentials, proxies or request headers.
         detail = f"（HTTP {status}）" if isinstance(status, int) else ""
-        raise DeliveryError(
+        raise DeliveryUnconfirmed(
             "飞书连接或响应异常" + detail + "，请检查网络和应用配置。"
         ) from None
     if isinstance(status, int) and not 200 <= status < 300:
