@@ -706,6 +706,7 @@ def _perform(
     credential=None,
     pat_credential=None,
     adjustment=None,
+    expected_owner_id=None,
 ):
     def api(scope, user_id, path, **kwargs):
         if credential is not None:
@@ -786,6 +787,8 @@ def _perform(
         if action == "create"
         else token_owner(operator, object_id)[0]
     )
+    if expected_owner_id is not None and user["id"] != expected_owner_id:
+        raise Conflict("KEY 所属用户已变化，请重新预览。")
     if action == "create":
         allowed = {
             "name",
@@ -844,6 +847,8 @@ def _perform(
         )
     # Official PUT overwrites remain_quota. Re-read immediately before update;
     # UI must explicitly warn it cannot be atomic against concurrent inference.
+    if action in ("edit", "group") and data.get("id") != token_id:
+        raise Conflict("返回的 KEY 与所选 KEY 不一致，请刷新。")
     payload = token_payload(data)
     if before and any(data.get(k) != v for k, v in before.items()):
         raise Conflict("KEY 分组或配置已变化，请重新预览。")
@@ -1160,7 +1165,12 @@ def preview_group(username, body):
     group = body.get("target_group")
     if not isinstance(group, str) or len(group) > 64:
         raise ManagementError("请选择目标 KEY 分组。")
-    if body.get("all_filtered"):
+    all_filtered = body.get("all_filtered", False)
+    if type(all_filtered) is not bool:
+        raise ManagementError("all_filtered 必须为布尔值。")
+    if all_filtered and body.get("token_ids"):
+        raise ManagementError("请选择具体 KEY 或全部筛选结果，不能同时选择。")
+    if all_filtered:
         where, params = filters(operator, body.get("filters", {}), tokens=True)
         with quota.connect() as conn:
             rows = conn.execute(
@@ -1240,6 +1250,9 @@ def preview_group(username, body):
             )
     return {
         "operation_id": str(operation_id),
+        "operator_id": operator["id"],
+        "target_group": group,
+        "all_filtered": all_filtered,
         "count": len(rows),
         "rows": [
             {
@@ -1324,6 +1337,7 @@ def apply_wave(username, operation_id, *, pat_credential=None):
                 "group",
                 op["parameters"],
                 item["before_data"],
+                expected_owner_id=item["user_id"],
                 **(
                     {"pat_credential": pat_credential}
                     if pat_credential is not None

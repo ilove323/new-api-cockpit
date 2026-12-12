@@ -731,6 +731,89 @@ class UserManagementDatabaseTest(unittest.TestCase):
                 manage.selectable_groups(self.operator, {"group": "a"}), ["a", "b"]
             )
 
+    def test_all_filtered_writes_exactly_the_frozen_set_not_later_matches(self):
+        ids = [10, 11, *range(20, 120)]
+        insert = """INSERT INTO tokens(id,user_id,key,name,status,"group")
+                    VALUES(%s,2,%s,'fixture',1,'a')"""
+        with psycopg.connect(DSN) as conn:
+            conn.cursor().executemany(insert, [(i, f"fixture-{i}") for i in ids[2:]])
+
+        writes = []
+
+        def upstream(operator, owner, path, **kwargs):
+            if kwargs.get("method") == "PUT":
+                body = kwargs["body"]
+                writes.append((owner, path, body["id"], body["group"]))
+                return {}
+            with self.source() as source:
+                return source.execute(
+                    """SELECT id,status,expired_time,"group",remain_quota,unlimited_quota,
+                       name,model_limits_enabled,model_limits,allow_ips,cross_group_retry,auto_groups
+                       FROM tokens WHERE id=%s AND user_id=%s""",
+                    (int(path.split("/")[-1]), owner),
+                ).fetchone()
+
+        with patch.object(manage, "call_api", side_effect=upstream) as api:
+            preview = manage.preview_group(
+                "admin",
+                {
+                    "target_group": "b",
+                    "all_filtered": True,
+                    "filters": {"user_id": 2, "token_groups": ["a"]},
+                },
+            )
+            api.assert_not_called()
+            self.assertEqual(preview["operator_id"], 1)
+            self.assertTrue(preview["all_filtered"])
+            self.assertEqual(preview["target_group"], "b")
+            self.assertEqual(preview["count"], len(ids))
+            self.assertTrue(preview["preview_truncated"])
+            self.assertEqual([r["id"] for r in preview["rows"]], ids[:100])
+            self.assertEqual({r["after_group"] for r in preview["rows"]}, {"b"})
+            with psycopg.connect(DSN) as conn:
+                conn.execute(insert, (120, "fixture-late"))
+            op = preview["operation_id"]
+            with self.assertRaises(manage.Forbidden):
+                manage.apply_wave("manager", op)
+            api.assert_not_called()
+            for start in range(0, len(ids), 5):
+                result = manage.apply_wave("admin", op)
+                expected = ids[start : start + 5]
+                self.assertCountEqual(
+                    writes[start:], [(2, "/api/token/", i, "b") for i in expected]
+                )
+                self.assertEqual(result["done"], start + 5 >= len(ids))
+            self.assertEqual(manage.apply_wave("admin", op)["results"], [])
+        self.assertCountEqual(writes, [(2, "/api/token/", i, "b") for i in ids])
+
+    def test_ambiguous_batch_scope_cannot_expand_to_all_filtered_keys(self):
+        for flag in ("false", True):
+            with self.assertRaises(manage.ManagementError):
+                manage.preview_group(
+                    "admin",
+                    {"target_group": "b", "all_filtered": flag, "token_ids": [10]},
+                )
+        with self.monitor() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT id FROM user_management_operations").fetchone()
+            )
+
+    def test_deleted_or_reassigned_keys_are_not_updated_by_an_old_preview(self):
+        plan = manage.preview_group(
+            "admin", {"target_group": "b", "token_ids": [10, 11]}
+        )
+        with psycopg.connect(DSN) as conn:
+            conn.execute("UPDATE tokens SET deleted_at=now() WHERE id=10")
+            conn.execute("UPDATE tokens SET user_id=3 WHERE id=11")
+        with patch.object(manage, "call_api") as api:
+            result = manage.apply_wave("admin", plan["operation_id"])
+            api.assert_not_called()
+        self.assertTrue(result["done"])
+        self.assertEqual(
+            {r["id"]: r["state"] for r in result["results"]},
+            {10: "failed", 11: "conflict"},
+        )
+
     def test_bulk_frozen_ids_pagination_over_100_and_five_concurrent(self):
         with psycopg.connect(DSN) as c:
             for id in range(20, 225):
@@ -752,7 +835,7 @@ class UserManagementDatabaseTest(unittest.TestCase):
         mutex = threading.Lock()
         barrier = threading.Barrier(5)
 
-        def perform(*_):
+        def perform(*_, **kwargs):
             nonlocal active, maximum
             with mutex:
                 active += 1
@@ -820,7 +903,7 @@ class UserManagementDatabaseTest(unittest.TestCase):
                 7,
             )
 
-        def perform(operator, kind, object_id, *args):
+        def perform(operator, kind, object_id, *args, **kwargs):
             if object_id == 10:
                 raise manage.Uncertain("fixture uncertainty")
 

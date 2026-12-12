@@ -1837,7 +1837,7 @@ def document():
             example={"action": "group", "changes": {"group": "default"}},
             header=manage,
             effect="write",
-            description="create 时路径 ID 是所属用户 ID，其余是 KEY ID。reveal 会返回明文密钥。改组/编辑/额度更新前先暂停 KEY 并发调用；官方覆盖更新不与推理扣费原子执行。",
+            description="create 时路径 ID 是所属用户 ID，其余是 KEY ID。edit 只传修改字段；expired_time 为 Unix 秒，-1 表示永不过期。reveal 会返回明文密钥。改组/编辑/额度更新前先暂停 KEY 并发调用；官方覆盖更新不与推理扣费原子执行。",
         ),
         operation(
             "POST",
@@ -1847,7 +1847,10 @@ def document():
             obj(
                 {
                     "operation_id": text(format="uuid"),
-                    "count": integer(),
+                    "operator_id": integer(1),
+                    "target_group": text("目标分组，空字符串表示跟随用户组"),
+                    "all_filtered": BOOL,
+                    "count": integer(1),
                     "rows": array(
                         obj(
                             {
@@ -1889,7 +1892,7 @@ def document():
             },
             header=manage,
             effect="preview",
-            description="有效期 15 分钟，冻结完整名单；只展示前 100 项。不改 KEY、不补 PAT、不进操作记录。",
+            description="有效期 15 分钟，冻结完整名单；只展示前 100 项。确认前核对操作人、目标分组、选择范围和数量，条件变化后重新预览。不改 KEY、不补 PAT、不进操作记录。",
         ),
         operation(
             "POST",

@@ -665,6 +665,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/keys/query/grouped" \
 
 - 名称最多 50 UTF-8 字节；文本限制字段最长 10000 字符；组最长 64 字符且必须可用。
 - 到期时间为整数 Unix 秒，`-1` 永不过期；布尔开关必须传 JSON true/false，不传字符串。
+- 只改名称传 `{"action":"edit","changes":{"name":"develop"}}`。不改有效期就省略 `expired_time`，不要把页面显示的分钟数转回时间戳。Cockpit 保存时读取最新配置再合并变更。
 - `model_limits` 为英文逗号分隔模型；`allow_ips` 为换行分隔 IP；`auto_groups` 为字符串数组。
 - 有限额度 `set` 允许零且关闭无限开关；`add/subtract` 不允许直接对无限 KEY 使用，结果不能小于零。
 - 新建有限 KEY 或调整限额的金额规则同手动调额。示例：`{"action":"quota","changes":{"mode":"add","amount":"73","currency":"CNY"}}`。可附 `changes.quote`（从 KEY 列表 `currency_display` 复制 `quota_per_unit` 和 `usd_cny_rate`），配置变化时停止保存。新建有限 KEY 或 `set` 允许零；`unlimited` 不传金额和币种。兼容旧 `amount_yuan`，两种输入不可混用。
@@ -694,10 +695,11 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/keys/10/action" \
 {"target_group":"default","all_filtered":true,"filters":{"user_statuses":[1],"token_groups":["vip"]}}
 ```
 
-`filters` 规则同合并列表；批量默认仍只选启用用户，KEY 状态未指定时不限状态。
+`filters` 规则同合并列表；批量默认仍只选启用用户，KEY 状态未指定时不限状态。选择全部筛选结果时不要再指定 KEY ID。
 预览冻结具体 ID、所属用户、原组及状态；禁用所属用户或目标组不可用时报错。
-返回 `operation_id`、`count`、`rows`（最多前 100 项）、`preview_truncated`；
+返回 `operation_id`、`operator_id`（操作人）、`target_group`、`all_filtered`（是否全部筛选结果）、`count`、`rows`（最多前 100 项）、`preview_truncated`；
 行含 `id`、`user_id`、`username`、`before_group`、`after_group`。预览只展示前 100 项，执行使用冻结的完整名单。
+确认页的目标组、范围、数量和操作 ID 应取自同一次预览。切换账号、分组或选择范围后，丢弃旧响应并重新预览。
 预览有效期 15 分钟，不修改 KEY、不补 PAT、不进入操作记录。
 
 核对后调用 `POST /cockpit/api/keys/operations/{operation_id}/apply`，请求 `{}`。
