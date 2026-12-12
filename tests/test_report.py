@@ -2,6 +2,8 @@
 
 from session_fixture import fixture_identity, session_auth
 
+import gzip
+import re
 import unittest
 from io import BytesIO
 from copy import deepcopy
@@ -428,9 +430,33 @@ class ReportTest(unittest.TestCase):
             self.assertIn("input.checked=false;input.disabled=true", script)
             presets = Path(app.static_folder, "presets.js").read_text()
             self.assertIn("preset === 'current-month'", presets)
-            stylesheet = Path(app.static_folder, "ui.css").read_text()
-            self.assertIn("/cockpit/static/ui.css", text)
-            self.assertIn("[hidden] { display: none !important; }", stylesheet)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            urls = re.findall(
+                r"/cockpit/static/statistics\.(?:js|css)\?v=[0-9a-f]+", text
+            )
+            self.assertEqual(len(urls), 2)
+            client = app.test_client()
+            for url in urls:
+                plain = client.get(url)
+                self.assertEqual(plain.status_code, 200)
+                self.assertIn("immutable", plain.headers["Cache-Control"])
+                self.assertNotIn("示例网关", plain.text)
+                compressed = client.get(url, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(gzip.decompress(compressed.data), plain.data)
+                self.assertLess(len(compressed.data), len(plain.data))
+                self.assertIn("Accept-Encoding", compressed.headers["Vary"])
+                self.assertNotEqual(plain.headers["ETag"], compressed.headers["ETag"])
+                self.assertEqual(
+                    client.get(
+                        url, headers={"If-None-Match": plain.headers["ETag"]}
+                    ).status_code,
+                    304,
+                )
+                self.assertEqual(
+                    client.get(url + "bad").headers["Cache-Control"], "no-store"
+                )
+                if ".css?" in url:
+                    self.assertIn("[hidden] { display: none !important; }", plain.text)
 
     def setUp(self):
         self.rows = decorate(

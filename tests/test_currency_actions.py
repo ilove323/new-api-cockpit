@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
@@ -370,18 +369,31 @@ class CurrencyActionsTest(TestCase):
         executor.execute(schedules.claim_due(rule["next_run_at"])[0], lambda: None)
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {90000000})
 
-    def test_upgrade_leaves_existing_units_fixed_after_fx_or_site_unit_changes(self):
-        old = self.enterContext(isolated_schema())
-        migrations = Path(schedules.__file__).parent / "migrations"
-        with old() as c:
-            c.execute((migrations / "007_quota_schedules.sql").read_text())
-            c.execute("""INSERT INTO quota_schedule_rules(enabled,period,operation,amount_units,
-                executor_user_id,executor_username,created_by_user_id) VALUES(false,'daily','add',1234567,1,'admin',1)""")
-            c.execute((migrations / "015_schedule_currency.sql").read_text())
-            row = c.execute(
-                "SELECT amount, currency, amount_units FROM quota_schedule_rules"
-            ).fetchone()
-        self.assertEqual(row, dict(amount=None, currency=None, amount_units=1234567))
+    def test_pre_currency_schedule_issues_its_original_rmb_at_run_time(self):
+        with self.monitor() as c:
+            # Model the deployed 015 trial before the one-time RMB migration.
+            c.execute(
+                "DELETE FROM schema_migrations WHERE version='016_legacy_cny.sql'"
+            )
+            c.execute(
+                """INSERT INTO quota_schedule_rules(enabled,period,operation,amount_units,
+                executor_user_id,executor_username,created_by_user_id,next_run_at,updated_at)
+                VALUES(true,'daily','add',50000000,1,'admin',1,%s,now()-interval '1 day')""",
+                (self.now,),
+            )
+            c.execute("INSERT INTO quota_schedule_rule_groups VALUES(1,'dev')")
+        balance.initialize()
+        self.send.assert_not_called()
+        rule = schedules.list_rules("admin")["rows"][0]
+        self.assertEqual(
+            (rule["currency"], Decimal(rule["amount"])), ("CNY", Decimal(100))
+        )
+        self.option("USDExchangeRate", "6.8")
+        executor.execute(schedules.claim_due(self.now)[0], lambda: None)
+        self.assertEqual({c.args[3] for c in self.send.call_args_list}, {7352941})
+        self.assertEqual(schedules.claim_due(self.now), [])
+
+    def test_explicit_legacy_api_after_upgrade_still_uses_fixed_units(self):
         legacy = {k: v for k, v in self.rule.items() if k not in ("currency", "amount")}
         schedules.save_rule(
             "admin",

@@ -154,6 +154,45 @@ test('display minimum does not inflate totals or turn a real ranking into a tie'
   assert.deepEqual(bars.map(bar=>bar.children[0].textContent),['1. z','2. a']);
   assert.deepEqual(bars.map(bar=>bar.children.at(-1).textContent),['$ 0.0001','$ 0.0001']);
 });
+test('a slow filter cannot block the total or replace a newer report for the same ledger',async()=>{
+  const h=harness();
+  let release;
+  h.respond(url=>{
+    if(url.includes('/tokens?'))return new Promise(resolve=>{release=()=>resolve({
+      ok:true,json:async()=>({rows:[{token_id:999,token_name:'obsolete'}]})
+    });});
+    return h.defaultResponse(url);
+  });
+  await h.run('query()');
+  assert.equal(h.elements.get('export').disabled,false);
+  assert.equal(h.elements.get('rows').children.length,1);
+  assert.equal(h.elements.get('token-options').attrs['aria-busy'],'true');
+  assert.equal(h.elements.get('group-options').attrs['aria-busy'],'false');
+  h.respond(h.defaultResponse);
+  h.elements.get('end').value='2026-10-03T23:59:59';
+  await h.run('query()');
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.run('snapshot.end'),'2026-10-03T23:59:59');
+  h.select('token','1');
+  assert.equal(h.elements.get('token-options').querySelectorAll('label').length,1);
+});
+test('filter errors are local on first paint and never expand an existing selection',async()=>{
+  const h=harness();
+  h.respond(url=>url.includes('/groups?')?{ok:false}:h.defaultResponse(url));
+  await h.run('query()');
+  assert.equal(h.elements.get('rows').children.length,1);
+  assert.match(h.elements.get('group-options').textContent,/失败/);
+  h.select('token','1');
+  await h.run('refreshSelection()');
+  const before=h.run('snapshot');
+  h.elements.get('start').value='2026-09-12T00:00:00';
+  h.respond(url=>url.includes('/tokens?')?Promise.reject(new Error()):h.defaultResponse(url));
+  await h.run('query()');
+  assert.equal(h.run('snapshot'),before);
+  assert.equal(h.run("selectedFilterValues('token').has('1')"),true);
+  assert.match(h.elements.get('status').textContent,/筛选项加载失败/);
+});
 test('optional columns default off even with old dev URLs, and saved choices restore independently',async()=>{
   const optional=['cache_hit_rate','amount_per_million','failure_requests'];
   for(const search of ['', '?dev=1','?dev=2']){

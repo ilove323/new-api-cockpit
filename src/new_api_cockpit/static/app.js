@@ -2,8 +2,6 @@
 const $ = id => document.getElementById(id);
 let snapshot = null;
 let tokenSnapshot = null;
-let tokenOptions = [];
-let groupOptions = [];
 let filteredSelectionSnapshot = null;
 let detailMode = 'summary';
 let modelMode = 'model';
@@ -200,13 +198,13 @@ function populateFilter(id,placeholder,values,label,change=()=>{if(snapshot)rend
   });
   updateFilterSummary(id,placeholder);
 }
-function populateTokenFilter(){
+function populateTokenFilter(tokenOptions){
   const counts=new Map();
   tokenOptions.forEach(row=>counts.set(row.token_name,(counts.get(row.token_name)||0)+1));
   const labels=new Map(tokenOptions.map(row=>[String(row.token_id),counts.get(row.token_name)>1?`${row.token_name}（ID ${row.token_id}）`:row.token_name]));
   populateFilter('token','全部令牌',[...labels.keys()].sort((a,b)=>labels.get(a).localeCompare(labels.get(b))),value=>labels.get(value),refreshSelection);
 }
-function populateGroupFilter(){
+function populateGroupFilter(groupOptions){
   populateFilter('group','全部分组',groupOptions.map(row=>row.group_name),value=>value||'未分组',refreshSelection);
 }
 // Optional table columns never change Excel exports.
@@ -318,21 +316,32 @@ async function loadTokenDetails(){
   const result=await response.json();Scope.guard(ticket);
   if(expected===snapshot)tokenSnapshot=result;
 }
-async function loadTokenOptions(){
-  const ticket=Scope.epoch;
-  const expected=snapshot,params=reportParams();
-  const response=await Scope.request('/cockpit/api/statistics/usage/tokens?'+params);
-  if(!response.ok){let msg='令牌列表查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  if(expected===snapshot)tokenOptions=result.rows;
+// Start these reads with the report, using the same immutable query parameters.
+// No option request can reject unobserved if the main report fails first.
+async function fetchOptions(path,params){
+  try{
+    const response=await Scope.request('/cockpit/api/statistics/usage/'+path+'?'+params);
+    if(response.ok){
+      const result=await response.json();
+      if(Array.isArray(result.rows))return result.rows;
+    }
+  }catch{/* Aborted ledgers and failed reads are handled by the owning snapshot. */}
+  return null;
 }
-async function loadGroupOptions(){
-  const ticket=Scope.epoch;
-  const expected=snapshot,params=reportParams();
-  const response=await Scope.request('/cockpit/api/statistics/usage/groups?'+params);
-  if(!response.ok){let msg='分组列表查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  if(expected===snapshot)groupOptions=result.rows;
+function attachOptions(id,promise,populate,report,ticket){
+  const options=$(id+'-options');
+  options.replaceChildren();
+  options.textContent='正在加载…';
+  options.setAttribute('aria-busy','true');
+  promise.then(rows=>{
+    if(ticket!==Scope.epoch||snapshot!==report)return;
+    options.setAttribute('aria-busy','false');
+    if(rows===null){
+      options.textContent='加载失败，请重新查询。';
+      return;
+    }
+    populate(rows);
+  });
 }
 async function loadFilteredSelection(){
   const ticket=Scope.epoch;
@@ -449,14 +458,29 @@ async function query(event,range){
   const params=new URLSearchParams(range||{start:$('start').value,end:$('end').value});
   if(includeFailures)params.set('include_failures','1');
   try{
-    const response=await Scope.request('/cockpit/api/statistics/usage?'+params+'&details=lazy');
+    const report=Scope.request('/cockpit/api/statistics/usage?'+params+'&details=lazy');
+    const tokens=fetchOptions('tokens',params),groups=fetchOptions('groups',params);
+    const response=await report;
     if(!response.ok){let msg='查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-    const result=await response.json();Scope.guard(ticket);snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;filteredSelectionSnapshot=null;tokenOptions=[];groupOptions=[];
+    const result=await response.json();Scope.guard(ticket);
+    // An active filter must be reconciled before displaying a different
+    // interval. Never silently replace a filtered table with unfiltered data.
+    const selected=selectedFilterValues('token').size||selectedFilterValues('group').size;
+    if(selected){
+      const [tokenRows,groupRows]=await Promise.all([tokens,groups]);
+      Scope.guard(ticket);
+      if(!tokenRows||!groupRows)throw new Error('筛选项加载失败，请重新查询。');
+      populateTokenFilter(tokenRows);populateGroupFilter(groupRows);
+    }
+    snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;filteredSelectionSnapshot=null;
+    if(!selected){
+      attachOptions('token',tokens,populateTokenFilter,result,ticket);
+      attachOptions('group',groups,populateGroupFilter,result,ticket);
+    }
     const userNames=[...new Set(snapshot.rows.map(r=>r.username))].sort();
     const displayNames=new Map(snapshot.rows.map(r=>[r.username,r.display_name]));
     populateFilter('user','全部用户',userNames,name=>displayNames.get(name)?`${name}（${displayNames.get(name)}）`:name);
     populateFilter('model','全部模型',[...new Set(snapshot.rows.map(r=>r.model_name))].sort(),name=>name);
-    await Promise.all([loadTokenOptions(),loadGroupOptions()]);Scope.guard(ticket);populateTokenFilter();populateGroupFilter();
     if(selectedFilterValues('token').size||selectedFilterValues('group').size)await loadFilteredSelection();
     else if(detailMode==='token')await loadTokenDetails();
     Scope.guard(ticket);$('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';render();$('export').disabled=currency.rate===null;
@@ -490,7 +514,7 @@ loadVisibleColumns();applyColumnVisibility();
 window.addEventListener('scopechange',()=>{
   hideMoneyTooltip();
   detailAmounts.clear();delete $('amount').dataset.usd;
-  snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;tokenOptions=[];groupOptions=[];
+  snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;
   for(const key of ['user','model','token','group'])populateFilter(key,{user:'全部用户',model:'全部模型',token:'全部令牌',group:'全部分组'}[key],[],x=>x);
   for(const id of ['rows','totals','chart'])$(id).replaceChildren();
   document.querySelectorAll('.metrics strong').forEach(el=>el.textContent='—');
@@ -499,4 +523,7 @@ window.addEventListener('scopechange',()=>{
   query();
 });
 $('export').disabled=true;
-window.addEventListener('DOMContentLoaded',()=>Scope.init(),{once:true});
+// A deferred script already has a complete DOM. Start the ledger read now;
+// scopechange is dispatched asynchronously after the remaining handlers bind.
+if(document.readyState==='interactive'||document.readyState==='complete')Scope.init();
+else window.addEventListener('DOMContentLoaded',()=>Scope.init(),{once:true});

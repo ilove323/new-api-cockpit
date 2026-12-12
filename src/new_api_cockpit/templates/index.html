@@ -3,21 +3,10 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{ site_name }} · 用量统计</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='ui.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-  {% include "partials/auth.html" %}
-  <script defer src="{{ url_for('static', filename='presets.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='report-currency.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='money-tooltip.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='scopes.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='channel-flow.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='app.js') }}"></script>
-  <link rel="stylesheet" href="{{ url_for('static', filename='balance.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='channel.css') }}">
-  <script defer src="{{ url_for('static', filename='balance.js') }}"></script>
-  <link rel="stylesheet" href="/cockpit/static/navigation.css">
-  <script defer src="/cockpit/static/navigation.js"></script>
-  <script defer src="/cockpit/static/dropdowns.js"></script>
+  <link rel="stylesheet" href="{{ statistics_asset_url('css') }}">
+  {% with auth_script=statistics_asset_url('js') %}
+    {% include "partials/auth.html" %}
+  {% endwith %}
 </head>
 <body class="app-layout">
   {% from "partials/header.html" import app_header %}

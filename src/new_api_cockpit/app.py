@@ -28,6 +28,7 @@ from werkzeug.exceptions import HTTPException
 from new_api_cockpit import user_pat, balance
 from new_api_cockpit import pat_permissions
 from new_api_cockpit import scopes as scope_backend
+from new_api_cockpit.statistics_assets import asset_url, statistics_asset
 from new_api_cockpit import notifications
 from new_api_cockpit import quota as quota_backend
 from new_api_cockpit import (
@@ -77,6 +78,10 @@ from new_api_cockpit.auth import (
 )
 
 app = Flask(__name__, static_url_path="/cockpit/static")
+app.add_url_rule(
+    "/cockpit/static/statistics.<any(css,js):ext>", view_func=statistics_asset
+)
+app.jinja_env.globals["statistics_asset_url"] = asset_url
 PAT_ONLY_ENDPOINTS = {"balance_api", "balance_alert_api"}
 # Every other route keeps its administrator requirement, including new routes.
 USER_ENDPOINTS = {
@@ -293,6 +298,7 @@ def authenticate():
             ), 503
     if request.endpoint is None or request.endpoint in {
         "static",
+        "statistics_asset",
         "health",
         "login_page",
     }:
@@ -414,13 +420,14 @@ def headers(response):
         if isinstance(body, dict):
             body["scope"] = scope_context()
             response.set_data(app.json.dumps(body))
-    # Static sources contain no user data. Their names are not fingerprinted,
-    # so require revalidation rather than leaving an old client after upgrades.
-    response.headers["Cache-Control"] = (
-        "public, max-age=0, must-revalidate"
-        if request.endpoint == "static" and response.status_code in {200, 304}
-        else "no-store"
-    )
+    # Only the fingerprinted statistics assets can opt into long caching.
+    if request.endpoint == "static" and response.status_code in {200, 304}:
+        response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    elif request.endpoint != "statistics_asset" or response.status_code not in {
+        200,
+        304,
+    }:
+        response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     if request.endpoint == account_mcp_http.ENDPOINT and response.status_code == 401:
         response.headers["WWW-Authenticate"] = 'Bearer realm="cockpit-account-mcp"'

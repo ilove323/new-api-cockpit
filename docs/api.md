@@ -583,7 +583,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/23/action" \
 ```
 
 `enabled` 为布尔值；`period=daily|weekly|monthly`；`operation=add|subtract`。新规则保存 `amount` 和 `currency`（CNY 或 USD），不提交 `quote`。每次开始执行时按当时设置换算一次，同一轮所有批次使用相同的换算结果。
-旧版 `amount_yuan` 规则按固定整数 `amount_units` 执行，两字段一同返回。明确提交 `amount` 和 `currency` 可把旧规则改为币种规则，不能用旧金额字段覆盖币种规则。
+迁移 016 将旧版定时规则恢复为 `amount` + `currency: "CNY"`，不改试升后编辑过的规则。仍通过兼容接口新建的 `amount_yuan` 规则按固定整数 `amount_units` 执行，两字段一同返回。明确提交 `amount` 和 `currency` 可把旧规则改为币种规则，不能用旧金额字段覆盖币种规则。
 `groups` 是非空、不重复的用户组数组，最多 1000 个，单组最多 256 字符；不是 KEY 分组或渠道标签。
 新增不需要 `version`，返回 HTTP 201；编辑必须提供当前版本。成功对象为 `id`、`next_run_at`。
 

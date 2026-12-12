@@ -95,15 +95,12 @@ test('no monitor configuration does not disable ledger tabs',async()=>{
   await h.elements.get('scope-tabs').children[1].fire('click');await settle();
   assert.equal(h.scope.current.id,3);assert.ok(h.elements.get('scope-tabs').children.every(b=>!b.disabled));
 });
-test('template static IDs, script order, scoped reports/export and global notifications contract',()=>{
+test('template controls and ledger/notification separation',()=>{
   const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(new Set(ids).size,ids.length);
   for(const file of ['static/app.js','static/balance.js']){
     for(const match of read(file).matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.includes(match[1]),`missing DOM id ${match[1]}`);
   }
-  const app=read('static/app.js');assert.ok(!app.includes("fetch('/cockpit/api/statistics/usage"));
-  assert.ok(app.includes("Scope.url('/cockpit/api/statistics/export?"));
-  assert.ok(!app.includes('balance-enabled'));assert.ok(app.includes("DOMContentLoaded"));
-  assert.ok(html.indexOf("filename='scopes.js'")<html.indexOf("filename='app.js'"));
+  assert.ok(!read('static/app.js').includes('balance-enabled'));
   assert.match(html,/id="balance-enabled" type="checkbox"/);assert.ok(!html.includes('usage-channels-all'));
 });
 test('old balance settings save cannot reopen dialogs in the new ledger',async()=>{

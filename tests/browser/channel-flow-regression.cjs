@@ -8,12 +8,16 @@ const {spawnSync}=require('node:child_process');
 const {chromium}=require('playwright');
 const root=path.resolve(__dirname,'../..'),staticRoot=path.join(root,'src/new_api_cockpit/static');
 const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/python'),['-c',
-  'from flask import render_template,g\nfrom new_api_cockpit.app import app\n'
+  'import json\nfrom flask import render_template\nfrom new_api_cockpit.app import app\nfrom new_api_cockpit.statistics_assets import asset_url\n'
   +'with app.test_request_context("/cockpit/statistics/"):\n'
+  +' from flask import g\n'
   +' g.current_user={"id":1,"username":"fixture-admin","role":100,"session_id":"fixture-session","expires_at":4102444800}\n'
-  +' print(render_template("index.html",site_name="渠道分流离线验证",start="2026-10-01T00:00:00",end="2026-10-01T23:59:59"))'],
+  +' html=render_template("index.html",site_name="渠道分流离线验证",start="2026-10-01T00:00:00",end="2026-10-01T23:59:59")\n'
+  +' assets={asset_url(ext):app.test_client().get(asset_url(ext)).get_data(as_text=True) for ext in ("css","js")}\n'
+  +' print(json.dumps(dict(html=html,assets=assets)))'],
   {cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},encoding:'utf8'});
 assert.equal(rendered.status,0,rendered.stderr);
+const fixture=JSON.parse(rendered.stdout);
 const record={user_id:12,username:'账号甲',display_name:'',model_name:'fixture-model',request_count:4,amount:'2',total_tokens:100,input_tokens:50,output_tokens:50,cache_read_tokens:0,cache_write_tokens:0,group_ratio:'1',input_price:'2',output_price:'4',cache_price:'0.0049',write_price:'2.5'};
 const channelRows=[
   {channel_id:1,channel_name:'渠道 A',amount:'2',user_count:2,request_count:4,users:[
@@ -29,13 +33,15 @@ const mime={'.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.w
 
 async function verify(browser,viewport){
   const context=await browser.newContext({viewport}),page=await context.newPage(),calls=[],errors=[],usageCalls=[];
-  let siteCurrency='CNY';
+  let siteCurrency='CNY',release;
+  const slowFilters=new Promise(resolve=>{release=resolve;});
   page.on('pageerror',error=>errors.push(error.message));
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());assert.equal(url.origin,'http://channel-flow.test');
-    if(url.pathname==='/cockpit/statistics/')return route.fulfill({contentType:'text/html',body:rendered.stdout});
-    if(url.pathname==='/cockpit/static/auth.js')return route.fulfill({contentType:'text/javascript',body:'window.CockpitAuth={ensure:async()=>{}};'});
-    if(url.pathname==='/cockpit/static/balance.js')return route.fulfill({contentType:'text/javascript',body:'/* unrelated balance API is outside this fixture */'});
+    if(url.pathname==='/cockpit/statistics/')return route.fulfill({contentType:'text/html',body:fixture.html});
+    const asset=fixture.assets[url.pathname+url.search];
+    if(asset)return route.fulfill({contentType:mime[path.extname(url.pathname)],body:asset});
+    if(url.pathname==='/cockpit/api/statistics/balance/status')return route.fulfill({json:{configured:false}});
     if(url.pathname.startsWith('/cockpit/static/')){
       const file=path.resolve(staticRoot,decodeURIComponent(url.pathname.slice('/cockpit/static/'.length)));
       assert(file.startsWith(staticRoot+path.sep)&&fs.existsSync(file));
@@ -48,6 +54,7 @@ async function verify(browser,viewport){
     }
     if(url.pathname.startsWith('/cockpit/api/statistics/usage')){
       usageCalls.push(url.pathname);
+      if(url.pathname.endsWith('/tokens')||url.pathname.endsWith('/groups'))await slowFilters;
       const rows=url.pathname.endsWith('/tokens')?[]:url.pathname.endsWith('/groups')?[]:[record];
       return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),rows,currency_display:{default_currency:siteCurrency,usd_cny_rate:'7.2',rate_source:'USDExchangeRate'},totals:{duration_seconds:86400},updated_at:'2026-10-01T23:59:59+08:00'}});
     }
@@ -57,6 +64,10 @@ async function verify(browser,viewport){
   try{
     await page.goto('http://channel-flow.test/cockpit/statistics/');
     await page.waitForFunction(()=>document.getElementById('export').disabled===false);
+    assert.equal(await page.locator('#amount').innerText(),'¥ 14.4','Do not wait for filter responses');
+    assert.equal(await page.locator('#token-options').getAttribute('aria-busy'),'true');
+    release();
+    await page.waitForFunction(()=>['token','group'].every(k=>document.getElementById(k+'-options').getAttribute('aria-busy')==='false'));
     assert.equal(calls.length,0,'No channel query on ordinary statistics load');
     await page.locator('.column-picker > summary').click();
     await page.locator('[data-column-toggle="amount_per_million"]').check();
@@ -131,7 +142,7 @@ async function verify(browser,viewport){
     assert.equal(calls.length,2);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({offline:true,width:viewport.width,channels:3,channel_queries:2,tab_cache:true,range_refresh:true,zero_and_empty:true,no_horizontal_overflow:true}));
-  }finally{await context.close();}
+  }finally{release();await context.close();}
 }
 
 (async()=>{

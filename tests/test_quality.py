@@ -451,6 +451,42 @@ class QualitySQLTest(unittest.TestCase):
         self.assertEqual(upstream["rows"][0]["success_rate"], 50)
         self.assertEqual(upstream["rows"][0]["failure_count"], 1)
 
+    def test_direct_pair_and_repeated_channel_use_the_same_outcome_rules(self):
+        # A redundant bookkeeping event changes the policy shape, not the
+        # elapsed time or the meaning of a stream that failed after HTTP 200.
+        pair = [event(1, 1, 100, "attempt"), event(1, 1, 600, "success")]
+        for index, events in enumerate((pair, [*pair, event(1, 1, 900, "report")])):
+            self.add(10 + index, meta=metadata(events, {"status": "ok"}))
+            self.add(20 + index, meta=metadata(events, {"response_status": "failed"}))
+        self.add(30, kind=5, request="repeat", meta=metadata(status_code=503))
+        self.add(
+            31,
+            request="repeat",
+            meta=metadata(
+                [
+                    event(1, 1, 0, "attempt"),
+                    event(1, 1, 120, "failure"),
+                    event(2, 1, 150, "attempt"),
+                    event(2, 1, 400, "success"),
+                ]
+            ),
+        )
+        for trends in (False, True):
+            result = quality.load(self.args, with_trends=trends)
+            totals = result["totals"]
+            self.assertEqual(totals["unique_requests"], 5)
+            self.assertEqual(totals["request_count"], 6)
+            self.assertEqual(totals["success_count"], 3)
+            self.assertEqual(totals["failure_count"], 3)
+            # The 503 has no attempt number and cannot be assigned uniquely.
+            self.assertEqual(
+                totals["failure_codes"], {"流式失败（未记录错误码）": 2, "未知": 1}
+            )
+            self.assertEqual(totals["duration_samples"], 2)
+            self.assertEqual(totals["duration_p95_ms"], 500)
+            self.assertEqual(totals["tps_output_tokens"], 200)
+            self.assertEqual(Decimal(totals["amount"]), 5)
+
     def test_error_codes_follow_attempt_not_final_channel_or_http_200(self):
         first = [
             event(1, 1, 0, "attempt"),

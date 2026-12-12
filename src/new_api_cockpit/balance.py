@@ -44,6 +44,8 @@ def initialize():
         ):
             if migration.name not in applied:
                 conn.execute(migration.read_text())
+                if migration.name == "016_legacy_cny.sql":
+                    _migrate_legacy_cny(conn)
                 conn.execute(
                     "INSERT INTO schema_migrations(version) VALUES (%s)",
                     (migration.name,),
@@ -51,6 +53,51 @@ def initialize():
         conn.execute(
             "INSERT INTO balance_settings(id,start_month) VALUES (1,%s) ON CONFLICT DO NOTHING",
             (datetime.now(TZ).date().replace(day=1),),
+        )
+
+
+def _migrate_legacy_cny(conn):
+    """Translate old RMB inputs once. 015 trial edits already use ledger units."""
+    rows = conn.execute(
+        """SELECT * FROM balance_settings
+           WHERE (budget <> 0 OR threshold <> 0)
+             AND updated_at <= (SELECT applied_at FROM schema_migrations
+                                WHERE version='015_schedule_currency.sql')
+           ORDER BY scope_id FOR UPDATE"""
+    ).fetchall()
+    if not rows:
+        return
+
+    ledger = ledger_money.load()
+    quote = ledger.site.quote()
+    actor = "migration:016_legacy_cny"
+    for old in rows:
+        scope_id = old["scope_id"]
+        values = {
+            **old,
+            "budget": ledger.setting(old["budget"], "CNY", quote),
+            "threshold": ledger.setting(old["threshold"], "CNY", quote),
+        }
+        row = update_settings(conn, values, actor, scope_id)
+        audit_settings(conn, row, actor)
+        # Reuse the last measured consumption. No log rewrite, fresh check,
+        # notification, or promotion of a stale state to a current one.
+        conn.execute(
+            """UPDATE balance_state SET version=%s, remaining=%s-archived_amount-current_amount
+               WHERE scope_id=%s AND version=%s""",
+            (row["version"], row["budget"], scope_id, old["version"]),
+        )
+        conn.execute(
+            """UPDATE balance_alerts SET budget=%s,threshold=%s,remaining=%s-spent
+               WHERE scope_id=%s AND resolved_at IS NULL AND budget=%s AND threshold=%s""",
+            (
+                row["budget"],
+                row["threshold"],
+                row["budget"],
+                scope_id,
+                old["budget"],
+                old["threshold"],
+            ),
         )
 
 

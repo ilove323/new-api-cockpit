@@ -433,6 +433,9 @@ class ScheduleDatabaseTest(unittest.TestCase):
 
     def test_both_notification_channels_send_while_quota_leader_lock_is_held(self):
         with self.connect() as conn:
+            conn.execute("""INSERT INTO options VALUES ('SystemName','Fixture Gateway'),
+                ('general_setting.quota_display_type','CNY'),('USDExchangeRate','6.8'),
+                ('QuotaPerUnit','500000')""")
             conn.execute("DELETE FROM balance_alerts")
             conn.execute("UPDATE balance_settings SET enabled=true WHERE scope_id=1")
             conn.execute(
@@ -467,8 +470,12 @@ class ScheduleDatabaseTest(unittest.TestCase):
             patch.object(
                 notifications, "load_site_name", return_value="Fixture Gateway"
             ),
+            patch.object(notifications.ledger_money, "psycopg") as source,
             self.connect() as leader,
         ):
+            # The live alert (unlike the connection test) reads the site quote.
+            # Exercise that query against the same isolated options as the timer.
+            source.connect.side_effect = lambda **kwargs: self.source_connect()
             leader.autocommit = True
             self.assertTrue(
                 leader.execute(
@@ -500,6 +507,7 @@ class ScheduleDatabaseTest(unittest.TestCase):
                     self.assertEqual(send.call_count, 2)
                     self.assertIn("余额监控测试", send.call_args_list[0].args[2])
                     self.assertIn("余额不足报警", send.call_args_list[1].args[2])
+                    self.assertIn("总额度：¥680.00", send.call_args_list[1].args[2])
                     state = notifications.snapshot(name)
                     self.assertIsNotNone(state["last_success_at"])
                     self.assertIsNone(state["last_error"])
