@@ -364,7 +364,9 @@ class PerformanceDatabaseTest(unittest.TestCase):
         body = dict(report_id=slim[0]["report_id"], row_ids=[0])
         before = deepcopy(original[0]["cost_formula"])
         original[0]["cost_formula"]["buckets"][0]["actual"] = "changed"
-        detail = report_snapshots.fetch(body, "alice", 1)[0]["detail"]["cost_formula"]
+        item = report_snapshots.fetch(body, "alice", 1)[0]
+        self.assertTrue(0 < item["ttl_ms"] <= 900_000)
+        detail = item["detail"]["cost_formula"]
         self.assertEqual(detail, json.loads(report_snapshots.dumps(before)))
         for owner, scope_id in [("bob", 1), ("alice", 2)]:
             with self.assertRaises(report_snapshots.SnapshotExpired):
@@ -384,6 +386,28 @@ class PerformanceDatabaseTest(unittest.TestCase):
                     "n"
                 ],
                 report_snapshots.MAX_REPORTS_PER_OWNER,
+            )
+
+    def test_lazy_bulk_write_is_atomic_and_does_not_evict_on_bad_data(self):
+        original = [
+            dict(
+                cost_formula={"text": "换行\n与\t制表符\\", "price": Decimal("1.2300")}
+            )
+        ] * 500
+        with patch.object(report_snapshots, "MAX_REPORTS_PER_OWNER", 1):
+            slim = report_snapshots.create(original, "alice", 1)
+            self.assertEqual(report_snapshots.create([], "alice", 1), [])
+            with self.assertRaises(TypeError):
+                report_snapshots.create(
+                    original + [dict(cost_formula=object())], "alice", 1
+                )
+        body = dict(report_id=slim[0]["report_id"], row_ids=list(reversed(range(500))))
+        details = report_snapshots.fetch(body, "alice", 1)
+        self.assertEqual([r["row_id"] for r in details], list(range(500)))
+        for r in details:
+            self.assertEqual(
+                r["detail"],
+                {"cost_formula": {"text": "换行\n与\t制表符\\", "price": "1.2300"}},
             )
 
     def test_lazy_api_keeps_default_response_and_enforces_detail_access(self):
@@ -418,6 +442,19 @@ class PerformanceDatabaseTest(unittest.TestCase):
                     headers={"X-Statistics-Request": "1"},
                 )
                 self.assertEqual(response.status_code, expected)
+            with patch(
+                "new_api_cockpit.app.request_identity",
+                side_effect=lambda: {**fixture_identity(), "id": 2},
+            ):
+                self.assertEqual(
+                    client.post(
+                        route,
+                        json=payload,
+                        auth=session_auth("alice"),
+                        headers={"X-Statistics-Request": "1"},
+                    ).status_code,
+                    410,
+                )
             for ids in ([True], [-1], [2147483648], [], [0] * 501):
                 response = client.post(
                     route,

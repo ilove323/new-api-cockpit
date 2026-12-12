@@ -137,7 +137,7 @@ test('usage rows, prices and footer format money independently of ratios and tok
   const footer=h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='amount');
   assert.equal(footer.textContent,'1,234.57');
   assert.equal(cells.get('amount').formula(),row.amount);
-  assert.equal(footer.formula(),row.amount);
+  assert.equal(Number(footer.formula()),row.amount);
   assert.equal(h.run('snapshot.rows[0].amount'),row.amount);
 });
 test('display minimum does not inflate totals or turn a real ranking into a tie',async()=>{
@@ -149,7 +149,7 @@ test('display minimum does not inflate totals or turn a real ranking into a tie'
   assert.equal(h.elements.get('amount').textContent,'$ 0.0001');
   const footer=fee(h.elements.get('totals').children[0]);
   assert.equal(footer.textContent,'0.0001');
-  assert.equal(footer.formula(),0.000006);
+  assert.equal(Number(footer.formula()),0.000006);
   const bars=h.elements.get('chart').children;
   assert.deepEqual(bars.map(bar=>bar.children[0].textContent),['1. z','2. a']);
   assert.deepEqual(bars.map(bar=>bar.children.at(-1).textContent),['$ 0.0001','$ 0.0001']);
@@ -285,7 +285,7 @@ test('token detail and model-summary tables keep the same presentation-only form
   for(const [detail,model] of [['token','model'],['summary','summary'],['token','summary']]){
     const h=harness();h.run(`detailMode='${detail}';modelMode='${model}';snapshot={rows:[${JSON.stringify(row)}]};tokenSnapshot=snapshot;renderDetails()`);
     const amount=h.elements.get('rows').children[0].children.find(c=>c.dataset.column==='amount');
-    assert.equal(amount.textContent,'1,234.57');assert.equal(amount.formula(),row.amount);
+    assert.equal(amount.textContent,'1,234.57');assert.equal(Number(amount.formula()),row.amount);
   }
 });
 test('unknown cache counts propagate to table totals rather than pretending zero',()=>{
@@ -543,4 +543,19 @@ test('an export interrupted by ledger change or another session never uses a new
   const pending=h.elements.get('export-filtered').fire('click');
   h.context.Scope.epoch++;h.context.Scope.current={id:33};next();await pending;
   assert.equal(h.context.exportURL,undefined);
+});
+test('a 7.3 exchange-rate half-cent across many charges rounds once in cards, details and rankings',async()=>{
+  const usageRows=Array.from({length:16},(_,i)=>({...row,tier_name:String(i),amount:'0.021875'}));
+  const h=harness({site:'CNY',rate:'7.3',usageRows});
+  await h.run('query()');
+  const amount=id=>h.elements.get(id).children[0].children.find(c=>c.dataset.column==='amount').textContent;
+  assert.equal(h.elements.get('amount').textContent,'¥ 2.56'); // 0.35 × 7.3
+  assert.equal(amount('totals'),'2.56');
+  assert.equal(h.elements.get('chart').children[0].children[2].textContent,'¥ 2.56');
+  await h.context.document.querySelectorAll('[data-ranking]').find(b=>b.dataset.ranking==='user_amount').fire('click');
+  assert.equal(h.elements.get('chart').children[0].children[2].textContent,'¥ 2.56');
+  await h.context.document.querySelectorAll('[data-model-mode]').find(b=>b.dataset.modelMode==='summary').fire('click');
+  assert.equal(amount('rows'),'2.56');
+  await switchButton(h,'detail','USD').fire('click');
+  assert.equal(amount('rows'),'0.35');assert.equal(amount('totals'),'0.35');
 });

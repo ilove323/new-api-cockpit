@@ -1118,11 +1118,14 @@ def selected(*, by_token=False, include_failures=False, display_currency=None):
     return start, end, rows
 
 
+def snapshot_owner():
+    # A recycled username must not inherit another account's report.
+    return f"{g.current_user['id']}:{g.current_user['username']}"
+
+
 def report_rows(rows):
     if request.args.get("details") == "lazy" and balance.configured():
-        return report_snapshots.create(
-            rows, g.current_user["username"], scope_context()["id"]
-        )
+        return report_snapshots.create(rows, snapshot_owner(), scope_context()["id"])
     return rows
 
 
@@ -1132,7 +1135,7 @@ def usage_details():
         return jsonify(error="不允许的详情请求。"), 403
     return jsonify(
         rows=report_snapshots.fetch(
-            request.get_json(), g.current_user["username"], scope_context()["id"]
+            request.get_json(), snapshot_owner(), scope_context()["id"]
         )
     )
 

@@ -348,7 +348,8 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage/by-selection
 ```
 
 必须使用原查询账本的 `scope_id`、相同管理员身份；`row_ids` 为 1～500 个非负整数，最大 2147483647。
-返回 `{"rows":[{"row_id":0,"detail":{"cost_formula":{...}}}]}`。
+返回 `{"rows":[{"row_id":0,"ttl_ms":897000,"detail":{"cost_formula":{...}}}]}`。
+`ttl_ms` 是读取时剩余的有效毫秒数，客户端按行复用时不得跨查询或账本。
 详情来自查询时的不可变结果，不重新查日志或当前价格；有效期 15 分钟，每账号最近 10 份，失效返回 410。
 
 ### Excel

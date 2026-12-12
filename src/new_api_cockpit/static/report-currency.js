@@ -26,6 +26,16 @@ window.CockpitReportCurrency=(function create(){
     const fraction=match[3]||'';
     return {digits:BigInt(match[1]+match[2]+fraction),power:Number(match[4]||0)-fraction.length};
   }
+  // Aggregate source decimals before conversion, including across pages.
+  // Adding 16 × 0.021875 in binary gives 0.3499999999999999, one cent
+  // short at a rate of 7.3. Do not round individual rows to display units.
+  function addAmounts(left,right){
+    const a=decimal(left),b=decimal(right);
+    if(!a||!b||Math.abs(a.power)>512||Math.abs(b.power)>512)return null;
+    const power=Math.min(a.power,b.power);
+    const sum=a.digits*10n**BigInt(a.power-power)+b.digits*10n**BigInt(b.power-power);
+    return String(sum)+(power===0?'':'e'+power);
+  }
   function rateFactor(value){
     const n=numeric(value);
     return n!==null&&n>0&&n<=1000000?decimal(value):null;
@@ -90,6 +100,7 @@ window.CockpitReportCurrency=(function create(){
       choices.set(area,currency);return true;
     },
     convert,
+    addAmounts,
     oppositeDraft,
     formatValue,
     inputUnits,

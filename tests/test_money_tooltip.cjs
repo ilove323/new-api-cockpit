@@ -113,10 +113,27 @@ test('all tooltip pricing modes convert money and prices, never token counts or 
 test('switching currency reuses the same lazy raw detail instead of fetching or converting twice',async()=>{
   const h=tooltipHarness();let calls=0;
   h.context.window.CockpitReportCurrency.configure({default_currency:'CNY',usd_cny_rate:'7.2'});
-  h.context.Scope.request=async()=>{calls++;return {ok:true,json:async()=>({rows:[{detail:{cost_formula:{mode:'unknown'}}}]})};};
+  h.context.Scope.request=async()=>{calls++;return {ok:true,json:async()=>({rows:[{row_id:0,ttl_ms:5000,detail:{cost_formula:{mode:'unknown'}}}]})};};
   h.context.row={report_id:'same-snapshot',row_id:0,username:'fixture',model_name:'model',amount:'1.25'};
   const rmb=await h.run('lazyRowMoneyFormula(row)');assert(rmb.some(line=>line.includes('¥ 9')));
   h.context.window.CockpitReportCurrency.select('USD');
   const usd=await h.run('lazyRowMoneyFormula(row)');assert(usd.some(line=>line.includes('$ 1.25')));
   assert.equal(calls,1);assert.equal(h.context.row.amount,'1.25');
+});
+test('tooltip cache respects server lifetime, failed reads, row identity and ledger changes',async()=>{
+  const h=tooltipHarness();let now=10,calls=0;
+  h.context.Date={now:()=>now};
+  h.context.row={report_id:'frozen',row_id:7,username:'alice',model_name:'gpt',amount:2};
+  h.context.Scope.epoch=1;
+  h.context.Scope.request=async()=>{
+    calls++;
+    if(calls===3)return {ok:false,json:async()=>({error:'已过期'})};
+    return {ok:true,json:async()=>({rows:[{row_id:calls===1?8:7,ttl_ms:100,detail:{cost_formula:{mode:'unknown'}}}]})};
+  };
+  const read=()=>h.run('lazyRowMoneyFormula(row)');
+  await assert.rejects(read(),/不匹配/);
+  await read();now=109;await read();assert.equal(calls,2);
+  now=110;await assert.rejects(read(),/已过期/);
+  await read();await read();assert.equal(calls,4);
+  h.context.Scope.epoch=2;await read();assert.equal(calls,5);
 });

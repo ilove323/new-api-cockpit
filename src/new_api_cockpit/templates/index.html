@@ -121,9 +121,14 @@
     </div></div>
       <p class="usage-currency-note">筛选仅影响明细。两种 Excel 均按已查询时段重新读取消费记录，不含失败请求。</p>
       <p id="usage-exchange-rate" class="usage-currency-note" role="status"></p>
-      <div class="table-wrap" tabindex="0" aria-label="用户模型用量表，可横向滚动">
+      <div class="table-wrap" id="usage-viewport" tabindex="0" aria-label="用户模型用量表，可横向滚动">
         <table id="usage-table"><thead><tr><th data-column="username">用户名</th><th data-token-column hidden>令牌</th><th data-column="request_count">消费请求数</th><th data-column="model_name">模型</th><th data-column="tier_name">档位</th><th data-column="total_tokens">总 Token</th><th data-column="input_tokens">输入 Token</th><th data-column="output_tokens">输出 Token</th><th data-column="cache_read_tokens">缓存读取 Token</th><th data-column="cache_write_tokens">缓存写入 Token</th><th data-column="group_ratio">倍率</th><th data-column="input_price">输入价格</th><th data-column="output_price">输出价格</th><th data-column="cache_price">缓存读价格</th><th data-column="write_price">缓存写价格</th><th data-column="amount">消费金额</th><th data-column="cache_hit_rate" hidden>缓存命中率</th><th data-column="amount_per_million" hidden>每百万 Token 金额</th><th data-column="failure_requests" hidden>失败请求</th><th data-column="logs">日志</th></tr></thead><tbody id="rows"></tbody><tfoot id="totals"></tfoot></table>
       </div>
+      <nav class="pagination" id="usage-pagination" aria-label="用量明细翻页" hidden>
+        <span id="usage-page" role="status" aria-live="polite"></span>
+        <button type="button" id="usage-prev" aria-controls="usage-table">上一页</button>
+        <button type="button" id="usage-next" aria-controls="usage-table">下一页</button>
+      </nav>
     </section>
   </main>
   {% macro ledger_currency(area, label) %}

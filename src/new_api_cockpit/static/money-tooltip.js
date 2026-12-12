@@ -6,20 +6,27 @@ let moneyAnchor=null,moneyHideTimer,moneyTipVersion=0;
 const moneyDetails=new WeakMap();
 async function lazyRowMoneyFormula(row){
   if(row.cost_formula||!row.report_id)return rowMoneyFormula(row);
-  if(!moneyDetails.has(row)){
+  const start=Date.now(),cached=moneyDetails.get(row);
+  if(!cached||cached.epoch!==Scope.epoch||cached.expires<=start){
+    const entry={epoch:Scope.epoch,expires:Infinity};
     const promise=(async()=>{
       const response=await Scope.request('/cockpit/api/statistics/usage/details',{method:'POST',headers:{'Content-Type':'application/json','X-Statistics-Request':'1'},body:JSON.stringify({report_id:row.report_id,row_ids:[row.row_id]})});
       const body=await response.json();
       if(!response.ok)throw new Error(body.error||'详情加载失败，请重新查询。');
-      return body.rows[0].detail;
+      const item=body.rows?.[0];
+      if(item?.row_id!==row.row_id||!item.detail)throw new Error('报表详情不匹配，请重新查询。');
+      entry.expires=start+Math.max(0,Math.min(900000,Number(item.ttl_ms)||0));
+      return item.detail;
     })();
-    moneyDetails.set(row,promise);
-    promise.catch(()=>moneyDetails.delete(row));
+    entry.promise=promise;
+    moneyDetails.set(row,entry);
+    promise.catch(()=>{if(moneyDetails.get(row)===entry)moneyDetails.delete(row);});
   }
-  const detail=await moneyDetails.get(row);
+  const detail=await moneyDetails.get(row).promise;
   return rowMoneyFormula({...row,...detail});
 }
-const moneyNumber=n=>n===null||n===undefined?'未配置':Number(n).toLocaleString('zh-CN',{maximumFractionDigits:9});
+const moneyFormatter=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:9});
+const moneyNumber=n=>n===null||n===undefined?'未配置':moneyFormatter.format(n);
 const moneyValue=n=>moneyNumber(window.CockpitReportCurrency.convert(n));
 const moneyAmount=n=>window.CockpitReportCurrency.symbol+' '+moneyValue(n);
 const moneyUnit=()=>window.CockpitReportCurrency.unit;
@@ -84,6 +91,19 @@ function rowMoneyFormula(row){
   return lines;
 }
 function totalMoneyFormula(rows,total){
+  // Bound both DOM size and formatted strings. Large selections are
+  // itemized in contiguous ranges, including rows outside the current page.
+  if(rows.length>100){
+    const lines=['当前明细消费金额合计'],step=Math.max(100,Math.ceil(rows.length/30));
+    for(let first=0;first<rows.length;first+=step){
+      const end=Math.min(first+step,rows.length);
+      let subtotal=0;
+      for(let i=first;i<end;i++)subtotal=window.CockpitReportCurrency.addAmounts(subtotal,rows[i].amount);
+      lines.push(`第 ${first+1}–${end} 条：${moneyAmount(subtotal)}`);
+    }
+    lines.push(`全部 ${rows.length} 条：${moneyAmount(total)}`);
+    return lines;
+  }
   return ['当前明细消费金额合计',...rows.map((r,i)=>`${i+1}. ${r.username} · ${r.model_name}：${moneyAmount(r.amount)}`),
     `${rows.length?rows.map(r=>moneyValue(r.amount)).join(' + '):'0'} = ${moneyAmount(total)}`];
 }

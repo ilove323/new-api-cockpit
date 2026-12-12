@@ -3,6 +3,8 @@ const $ = id => document.getElementById(id);
 let snapshot = null;
 let tokenSnapshot = null;
 let filteredSelectionSnapshot = null;
+const usagePageSize=100;
+let detailPage=null;
 let detailMode = 'summary';
 let modelMode = 'model';
 let ranking = 'model_amount';
@@ -113,18 +115,14 @@ function logsCell(tr,row,bounds){
 function aggregateModels(data){
   const grouped=new Map();
   for(const row of data){
-    const key=[row.user_id,row.username,detailMode==='token'?row.token_id:''].join('\u0000');
-    if(!grouped.has(key)){
-      grouped.set(key,{...row,model_name:'',amount:0,request_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(field=>[field,0])),...Object.fromEntries(modelSummaryColumns.map(field=>[field,null])),_sourceRows:[]});
-    }
-    const total=grouped.get(key);
-    total.amount+=Number(row.amount);total.request_count+=Number(row.request_count);
-    tokenFields.forEach(field=>total[field]=total[field]===null||row[field]===null?null:total[field]+Number(row[field]));
-    for(const [code,count] of Object.entries(row.failure_codes||{}))total.failure_codes[code]=(total.failure_codes[code]||0)+Number(count);
-    total.failure_count+=Number(row.failure_count||0);
-    total._sourceRows.push(row);
+    const key=JSON.stringify([userKey(row),detailMode==='token'?row.token_id:null]);
+    if(!grouped.has(key))grouped.set(key,[]);
+    grouped.get(key).push(row);
   }
-  return [...grouped.values()];
+  const hiddenPrices=Object.fromEntries(modelSummaryColumns.map(field=>[field,null]));
+  return [...grouped.values()].map(rows=>({
+    ...rows[0],...sumRows(rows),...hiddenPrices,model_name:'',tier_name:'-',_sourceRows:rows
+  }));
 }
 function selectedRows(){
   if(!snapshot)return [];
@@ -233,7 +231,7 @@ function optionalCells(tr,row){
 function sumRows(data) {
   const total={amount:0,request_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,0]))};
   data.forEach(r=>{
-    total.amount+=Number(r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
+    total.amount=currency.addAmounts(total.amount,r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
     tokenFields.forEach(k=>total[k]=total[k]===null||r[k]===null?null:total[k]+Number(r[k]));
     for(const [code,count] of Object.entries(r.failure_codes||{}))total.failure_codes[code]=(total.failure_codes[code]||0)+Number(count);
   });
@@ -250,10 +248,28 @@ function renderSummary(data) {
   $('counts').textContent=`${new Set(data.map(userKey)).size} / ${new Set(data.map(r=>r.model_name)).size}`;
 }
 function renderDetails(data=selectedRows()) {
+  // Keep the complete filtered result for totals, model aggregation and
+  // Excel. Only physical rows, links and tooltip bindings are paginated.
+  detailPage={all:data,total:sumRows(data),labels:userLabels(data),index:0};
+  showDetailPage(0);
+}
+function showDetailPage(index){
+  if(!detailPage)return;
+  const {all,total,labels}=detailPage, pages=Math.max(1,Math.ceil(all.length/usagePageSize));
+  index=Math.max(0,Math.min(index,pages-1));
+  detailPage.index=index;
+  const offset=index*usagePageSize,data=all.slice(offset,offset+usagePageSize);
+  const prev=$('usage-prev'),next=$('usage-next');
+  $('usage-pagination').hidden=pages<=1;
+  $('usage-page').textContent=`${number(offset+1,0)}–${number(offset+data.length,0)} / ${number(all.length,0)} 条 · 第 ${index+1} / ${pages} 页`;
+  const focus=document.activeElement;
+  prev.disabled=index===0;next.disabled=index===pages-1;
+  if(focus===next&&next.disabled&&!prev.disabled)prev.focus();
+  if(focus===prev&&prev.disabled&&!next.disabled)next.focus();
   hideMoneyTooltip();
   detailAmounts.clear();
-  const total=sumRows(data);
-  const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds(),labels=userLabels(data);
+  $('usage-viewport').scrollTop=0;
+  const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds();
   rows.replaceChildren();totals.replaceChildren();
   for(let i=0;i<data.length;i++) {
     const r=data[i],tr=document.createElement('tr');
@@ -277,15 +293,22 @@ function renderDetails(data=selectedRows()) {
     rows.append(tr);
   }
   if(!data.length){const tr=document.createElement('tr');cell(tr,failureMode()?'该时间范围内暂无消费或失败请求':'该时间范围内暂无消费记录','empty').colSpan=visibleColumnCount();rows.append(tr);}
-  const tr=document.createElement('tr');cell(tr,'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.forEach(k=>cell(tr,number(total[k],0),'',k));
+  const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.forEach(k=>cell(tr,number(total[k],0),'',k));
   for(const key of modelSummaryColumns)cell(tr,'','',key);
   const totalCell=moneyCell(tr,'amount',total.amount);
-  bindMoneyTooltip(totalCell,()=>totalMoneyFormula(data,total.amount));
+  bindMoneyTooltip(totalCell,()=>totalMoneyFormula(all,total.amount));
   optionalCells(tr,total);
   cell(tr,'','','logs');
   totals.append(tr);
   applyColumnVisibility();
 }
+$('usage-next').addEventListener('click',()=>{if(detailPage)showDetailPage(detailPage.index+1);});
+$('usage-prev').addEventListener('click',()=>{if(detailPage)showDetailPage(detailPage.index-1);});
+$('usage-pagination').addEventListener('keydown',event=>{
+  if(!detailPage||event.altKey||event.ctrlKey||event.metaKey)return;
+  const target={ArrowRight:detailPage.index+1,ArrowLeft:detailPage.index-1,Home:0,End:Infinity}[event.key];
+  if(typeof target==='number'){event.preventDefault();showDetailPage(target);}
+});
 function setDetailMode(mode){
   detailMode=mode;
   document.querySelectorAll('[data-detail-mode]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.detailMode===mode)));
@@ -468,10 +491,10 @@ function renderRanking(data) {
   if(ranking==='channel_flow')return window.CockpitChannelFlow.show($('chart'),{start:snapshot.start,end:snapshot.end});
   window.CockpitChannelFlow?.hide();
   $('chart').setAttribute('aria-busy','false');
-  const models=new Map();data.forEach(r=>models.set(r.model_name,(models.get(r.model_name)||0)+Number(r.amount)));
+  const models=new Map();data.forEach(r=>models.set(r.model_name,currency.addAmounts(models.get(r.model_name)??0,r.amount)));
   const tokens=ranking==='user_tokens';
   const entries=ranking==='model_amount'?[...models].map(([name,value])=>[name||'未知模型',value]).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])):
-    rankingsForSelection(data,ranking).map(r=>[r.username,r[tokens?'total_tokens':'amount']===null?null:Number(r[tokens?'total_tokens':'amount'])]);
+    rankingsForSelection(data,ranking).map(r=>[r.username,r[tokens?'total_tokens':'amount']]);
   const max=Math.max(...entries.map(e=>e[1]),1);
   $('chart').replaceChildren();
   if(!entries.length){$('chart').textContent='该时间范围内暂无消费记录';return;}
@@ -491,7 +514,8 @@ function rankingsForSelection(data,type){
   const labels=userLabels(data);
   for(const row of data){
     const id=userKey(row),value=users.get(id);
-    users.set(id,value===null||row[field]===null?null:(value||0)+Number(row[field]));
+    users.set(id,value===null||row[field]===null?null:
+      field==='amount'?currency.addAmounts(value??0,row[field]):(value??0)+Number(row[field]));
   }
   return [...users].map(([id,value])=>({username:labels.get(id),[field]:value})).sort((a,b)=>(a[field]===null)-(b[field]===null)||(b[field]||0)-(a[field]||0)||a.username.localeCompare(b.username));
 }
@@ -614,6 +638,7 @@ window.addEventListener('scopechange',()=>{
   window.CockpitChannelFlow?.reset();
   hideMoneyTooltip();
   detailAmounts.clear();delete $('amount').dataset.usd;
+  detailPage=null;$('usage-pagination').hidden=true;$('usage-page').textContent='';
   snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;
   for(const key of Object.keys(filterTitle)){
     $(key+'-options').replaceChildren();populateFilter(key,filterTitle[key],[],x=>x);
