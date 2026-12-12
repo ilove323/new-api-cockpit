@@ -1,4 +1,4 @@
-export interface Connection { endpoint: string; pat: string }
+export interface Connection { endpoint: string; pat: string; confirmedHttpOrigin?: string }
 export interface Balance {
   user: { id: number; username: string };
   remaining_amount: string;
@@ -13,20 +13,35 @@ export class BalanceError extends Error {
 }
 
 export function normalizeEndpoint(input: string): string {
-  let url: URL;
-  try { url = new URL(input.trim()); } catch { throw new BalanceError('请填写完整站点地址，例如 https://gateway.example.com。'); }
-  if (url.username || url.password || url.search || url.hash || !url.hostname) {
-    throw new BalanceError('地址中不能包含账号、密码、查询参数或锚点。');
+  const address = input.trim();
+  if (!/^https?:\/\/[^/\\]/i.test(address) || /[\\\s]/.test(address)) {
+    throw new BalanceError('请填写以 https:// 或 http:// 开头的完整站点地址。');
   }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
-    throw new BalanceError('请使用 HTTPS；HTTP 仅允许本机回环地址。');
+  let url: URL;
+  try { url = new URL(address); } catch { throw new BalanceError('请检查站点地址和端口。'); }
+  if (url.username || url.password || /[?#]/.test(address) || !url.hostname) {
+    throw new BalanceError('地址中不能包含账号、密码、查询参数或锚点。');
   }
   if (!['', '/', '/cockpit', '/cockpit/', '/cockpit/mcp', '/cockpit/mcp/'].includes(url.pathname)) {
     throw new BalanceError('请填写 New API 站点首页地址，不是模型 API 地址。');
   }
   // Accept saved Cockpit addresses on upgrade, but never call their MCP path.
   return url.origin;
+}
+
+export function isRemoteHttp(endpoint: string): boolean {
+  const url = new URL(endpoint);
+  return url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
+// Approval belongs to one origin in SecretStorage, never to a workspace setting.
+export function normalizeConnection(connection: Connection): Connection {
+  const endpoint = normalizeEndpoint(connection.endpoint);
+  const remoteHttp = isRemoteHttp(endpoint);
+  if (remoteHttp && connection.confirmedHttpOrigin !== endpoint) {
+    throw new BalanceError('请重新配置账户连接，确认使用该站点的 HTTP 地址。');
+  }
+  return {endpoint, pat: normalizePat(connection.pat), confirmedHttpOrigin: remoteHttp ? endpoint : undefined};
 }
 
 export function normalizePat(input: string): string {
@@ -49,7 +64,7 @@ function httpError(status: number, retry: string | undefined, scope: string): Ba
   if (status === 401) return new BalanceError('用户 API PAT 无效、已过期或已撤销，请重新配置连接。', status);
   if (status === 403) return new BalanceError('PAT 需要 ' + scope + ' 权限；请同时检查账号状态。', status, 0, scope);
   if (status === 429) return new BalanceError('请求过于频繁（HTTP 429），请稍后再试。', status, retryAfter(retry));
-  if (status >= 300 && status < 400) return new BalanceError('站点返回重定向，请填写最终的 HTTPS 地址。', status);
+  if (status >= 300 && status < 400) return new BalanceError('站点返回重定向，请填写跳转后的站点首页地址。', status);
   if (status === 404) return new BalanceError(scope.startsWith('api_key:') ? 'KEY 接口或记录不存在，请检查 New API 版本并刷新列表。' : '未找到 New API 账户接口，请检查站点地址。', status);
   return new BalanceError('账户查询暂不可用（HTTP ' + status + '）。', status);
 }
@@ -78,7 +93,7 @@ export interface OwnRequest {
 }
 
 export async function requestOwnJson(connection: Connection, options: OwnRequest): Promise<unknown> {
-  const endpoint = normalizeEndpoint(connection.endpoint), pat = normalizePat(connection.pat);
+  const {endpoint, pat} = normalizeConnection(connection);
   const {method, path, signal, scope, timeout = 10_000} = options;
   const allowed = method === 'GET' && (path === '/api/user/self' || path === '/api/status')
     || method === 'GET' && /^\/api\/token\/\?p=[1-9]\d{0,3}&page_size=50$/.test(path)
@@ -89,7 +104,7 @@ export async function requestOwnJson(connection: Connection, options: OwnRequest
     || method === 'POST' && /^\/api\/token\/[1-9]\d{0,14}\/key$/.test(path);
   if (!allowed) throw new BalanceError('不允许的账户请求。');
   if (signal.aborted) throw new BalanceError('查询已取消。');
-  const url = new URL(path, new URL(endpoint).origin), abort = new AbortController();
+  const url = new URL(path, endpoint), abort = new AbortController();
   let timedOut = false;
   const cancel = () => abort.abort(); signal.addEventListener('abort', cancel, {once: true});
   const timer = setTimeout(() => {timedOut = true; abort.abort();}, timeout);
@@ -156,9 +171,9 @@ function quotaAmount(quota: number, unit: number): string {
 }
 
 export async function fetchBalance(connection: Connection, signal: AbortSignal, timeout = 10_000, knownQuotaPerUnit?: number): Promise<Balance> {
-  const verified = {endpoint: normalizeEndpoint(connection.endpoint), pat: normalizePat(connection.pat)};
+  const snapshot = {...connection};
   const deadline = Date.now() + timeout;
-  const value = await requestOwnJson(verified, {path: '/api/user/self', method: 'GET', scope: 'profile:read', signal, timeout});
+  const value = await requestOwnJson(snapshot, {path: '/api/user/self', method: 'GET', scope: 'profile:read', signal, timeout});
   const data = record(value) && value.success === true ? value.data : undefined;
   if (!record(data) || !integer(data.id) || data.id < 1 ||
       typeof data.username !== 'string' || !data.username || data.username.length > 128 || /[\u0000-\u001f\u007f]/.test(data.username) ||
@@ -168,7 +183,7 @@ export async function fetchBalance(connection: Connection, signal: AbortSignal, 
   if (data.status !== 1) throw new BalanceError('账户已禁用，请检查账户状态。', 403);
   let unit = knownQuotaPerUnit;
   if (unit === undefined) {
-    const status = await requestOwnJson(verified, {path: '/api/status', method: 'GET', scope: 'public', signal, timeout: Math.max(1, deadline - Date.now())});
+    const status = await requestOwnJson(snapshot, {path: '/api/status', method: 'GET', scope: 'public', signal, timeout: Math.max(1, deadline - Date.now())});
     unit = record(status) && status.success === true && record(status.data) ? status.data.quota_per_unit as number : undefined;
   }
   if (!integer(unit) || unit < 1) throw new BalanceError('New API 未返回有效的额度单位，未显示为零。');

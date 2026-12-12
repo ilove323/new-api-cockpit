@@ -38,6 +38,7 @@ exports.run = async () => {
   const oldAutoSave = settings.inspect('autoSave')?.globalValue, oldDelay = settings.inspect('autoSaveDelay')?.globalValue;
   const draftEditor = new DraftEditor();
   const opened = [], key = 'sk-host_draft_fixture_not_a_real_key';
+  const httpSite = 'http://192.0.2.20:3000';
   try {
     await settings.update('autoSave', 'afterDelay', vscode.ConfigurationTarget.Global);
     await settings.update('autoSaveDelay', 100, vscode.ConfigurationTarget.Global);
@@ -52,7 +53,7 @@ exports.run = async () => {
     // and ExtensionContext are not mocked, which catches userdata URI schemes.
     const accept = setInterval(() => {void vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');}, 150);
     let prepare;
-    try {prepare = await new ConfigDrafts(actualContext, draftEditor).prepare('claude', 'https://gateway.example.com');}
+    try {prepare = await new ConfigDrafts(actualContext, draftEditor).prepare('claude', httpSite);}
     finally {clearInterval(accept);}
     assert(prepare); await prepare(key);
     const claudeDocument = vscode.window.activeTextEditor.document; opened.push(claudeDocument);
@@ -61,17 +62,20 @@ exports.run = async () => {
     await new Promise(resolve => setTimeout(resolve, 250));
     assert.equal(await fs.readFile(settingsPath.fsPath, 'utf8'), beforeSettings);
     await draftEditor.save(claudeDocument.uri);
-    assert(JSON.parse(await fs.readFile(settingsPath.fsPath, 'utf8'))['claudeCode.environmentVariables'].some(v => v.name === 'ANTHROPIC_AUTH_TOKEN' && v.value === key));
+    const variables = JSON.parse(await fs.readFile(settingsPath.fsPath, 'utf8'))['claudeCode.environmentVariables'];
+    assert(variables.some(v => v.name === 'ANTHROPIC_AUTH_TOKEN' && v.value === key));
+    assert(variables.some(v => v.name === 'ANTHROPIC_BASE_URL' && v.value === httpSite));
     console.log('Native VS Code Claude configuration verified using the real activation context, native target picker, unsaved draft and explicit Save in an isolated profile.');
     const originals = [
       {file: 'settings.json', content: '{"editor.fontSize":17}', language: 'jsonc', build: text => claudeConfig(text, 'https://gateway.example.com', key)},
-      {file: 'config.toml', content: '# keep\nmodel="keep-model"\n', language: 'toml', build: text => codexConfig(text, 'https://gateway.example.com')},
+      {file: 'config.toml', content: '# keep\nmodel="keep-model"\n', language: 'toml', build: text => codexConfig(text, httpSite)},
       {file: 'auth.json', content: '{"tokens":{"refresh_token":"old-fixture"}}', language: 'json', build: text => codexAuth(text, key)}
     ];
     for (const original of originals) await fs.writeFile(path.join(temporary, original.file), original.content);
     const drafts = originals.map(original => ({target: vscode.Uri.file(path.join(temporary, original.file)), language: original.language, content: original.build(original.content), source: original.content, label: original.file, sensitive: original.file !== 'config.toml'}));
     const existingDrafts = await draftEditor.open(drafts); opened.push(...existingDrafts);
     assert(existingDrafts.every(document => document.isUntitled && document.isDirty && document.uri.scheme === 'untitled'));
+    assert(existingDrafts[1].getText().includes(httpSite + '/v1'));
     await new Promise(resolve => setTimeout(resolve, 500));
     for (const original of originals) assert.equal(await fs.readFile(path.join(temporary, original.file), 'utf8'), original.content);
     assert.throws(() => draftEditor.ensureAvailable(drafts.map(d => d.target)), /未保存草稿/);

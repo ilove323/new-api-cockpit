@@ -13,20 +13,20 @@
 
 ## VS Code 独立插件与本站下载
 
-插件 0.4.2 可独立连接 New API，不依赖 Cockpit 或账户 MCP。也可在 GitHub Release 下载 VSIX。本站提供的下载方式是在 **文档 → 辅助工具 → VS Code 插件与下载** 中点击“下载 VSIX”。包来自当前 Cockpit 镜像内的文件，不依赖 GitHub、市场或维护者电脑上的临时路径。
+插件直接连接 New API，不依赖 Cockpit 或账户 MCP。在 **文档 → 辅助工具 → VS Code 插件与下载** 中点击“下载 VSIX”，即可获取当前 Cockpit 镜像内的安装包，也可从对应 GitHub Release 下载。远程 HTTP 站点需要插件 **0.4.3 或更高版本**，请看下载按钮上的插件版本号。
 版本号、文件名、大小和 SHA-256 都从镜像内的包读取，不在页面写死。稳定下载入口是 `/cockpit/downloads/vscode`，每次下载都检查登录状态，支持普通用户。
 
 1. VS Code 扩展面板 → 右上角“…” → **从 VSIX 安装**。已有旧版直接覆盖并重载窗口，账户连接保留。
 2. 在 New API **安全与访问**创建用户 API PAT：余额需 `profile:read`；KEY 列表/修改需 `api_key:read` / `api_key:write`；复制 KEY 或配置客户端另需 `api_key:reveal`。
-3. 执行 **Cockpit 余额：配置账户连接**，填写本站首页地址及用户 PAT，不使用 sk- 模型 KEY。地址与 PAT 保存在 VS Code 密钥库。
+3. 执行 **Cockpit 余额：配置账户连接**，填站点首页地址，例如 `https://gateway.example.com` 或 `http://192.168.1.100:3000`。远程 HTTP 会明文传输 PAT 和模型 KEY，仅在可信网络中选择 **使用 HTTP**。接着输入用户 PAT，不是 sk- 模型 KEY。连接保存在 VS Code 密钥库，同一连接刷新或重启无需再次确认。
 4. 状态栏显示账户和可用余额；侧栏独立 KEY 区支持申请、复制、删除和改分组。缓存不自动过期，手动刷新才更新，每次修改前后各查询一次，KEY 查询不受余额刷新间隔影响。
-5. 选择 KEY → **配置 Claude / Codex** → 编辑未保存草稿 → 手动保存。Claude 使用实际的 VS Code 用户 settings.json；Codex 识别 CODEX_HOME，打开 config.toml + auth.json，两份都要保存后再重载客户端。
+5. 选择 KEY → **配置 Claude / Codex** → 编辑未保存草稿 → 手动保存。两种草稿保留站点协议和端口。Claude 在 VS Code 用户 settings.json 中使用站点根地址；Codex 在地址后加 `/v1`，识别 CODEX_HOME，打开 config.toml + auth.json，两份都要保存后再重载客户端。
 
 同名连接配置覆盖而不追加重复项，保留无关设置、模型选择、MCP 和注释。自动保存不会修改原配置；原文件在别处变更时停止覆盖。KEY 操作和结果确认都在插件内完成。
 完整 KEY 仅在用户主动复制或配置客户端时读取，复用连接内存缓存，不查询模型目录或调用模型。
 
 客户端配置草稿目前限本机窗口，不猜测 SSH、WSL 或容器中的用户目录。配置文件和编辑器备份可能包含明文 KEY，不要分享、提交仓库或同步。
-余额直接读取 New API `/api/user/self`，额度单位首次读取后缓存一小时。KEY 改组使用官方 PUT；没有额外的 New API 镜像或补丁要求。应用与插件分别编号，Cockpit v0.4.2 随附插件仍为 0.4.2。
+余额直接读取 New API `/api/user/self`，额度单位首次读取后缓存一小时。KEY 改组使用官方 PUT；没有额外的 New API 镜像或补丁要求。
 完整说明与排错见[VS Code 插件手册](../vsix/README.md)。
 
 ## 账户 MCP
