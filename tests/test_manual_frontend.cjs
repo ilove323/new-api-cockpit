@@ -44,6 +44,11 @@ class Element {
 }
 async function harness({clipboard = 'promise', handler, guides: suppliedGuides, missingModule = false, actualGuides = false, build} = {}) {
   const elements = new Map([...html.matchAll(/<([a-z][\w-]*)[^>]*\bid="([^"]+)"/g)].map(match => [match[2], new Element(match[1])]));
+  const units = [...html.matchAll(/data-limit-currency="([^"]+)"/g)].map(([,unit])=>{
+    const button = new Element('button'); button.dataset = {limitCurrency: unit};
+    elements.set('manual-limit-'+unit, button);
+    return button;
+  });
   elements.set('logout', new Element('button')); elements.get('manual-platform').value = 'macos';
   const meta = {content: 'fixture-session-a'}, events = {}, calls = [], writes = [], buildCalls = [], timers = new Map();
   const channels = [], observers = [], clipboardCalls = [], forbidden = [];
@@ -100,6 +105,7 @@ async function harness({clipboard = 'promise', handler, guides: suppliedGuides, 
   };
   const ctx = {
     document: {getElementById: id => elements.get(id), createElement: tag => new Element(tag),
+      querySelectorAll: selector => selector==='[data-limit-currency]' ? units : [],
       querySelector: query => query === 'meta[name="cockpit-session"]' ? meta : null},
     navigator: {clipboard: clip}, location: {origin: 'https://models.example.test', href: 'https://models.example.test/cockpit/manual'},
     AbortController, URL, Blob, Date,
@@ -134,6 +140,7 @@ async function harness({clipboard = 'promise', handler, guides: suppliedGuides, 
     }};
   }
   h.ctx = ctx; h.meta = meta;
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'static/report-currency.js'), 'utf8'), ctx);
   vm.runInNewContext(source, ctx, {filename: 'manual.js'}); await settle();
   return h;
 }
@@ -178,6 +185,46 @@ test('tokens are personal, masked, grouped and gated; selecting a disabled token
   assert.equal(h.calls.length, 1); assert.equal(h.el('model').disabled, true);
   assert.equal(h.el('refresh-models').disabled, true); assert.match(h.el('load-status').textContent, /令牌已禁用/);
   assert.match(h.dom(), /不限额/); assert.equal(h.el('token-manager').href, '/keys');
+});
+test('finite KEY uses the site quote; switching neither reloads nor changes a configuration', async () => {
+  const data = {tokens:[{...tokens[0],remain_quota:350000,remain_quota_usd:'0.35'},tokens[1]],
+    currency_display:{default_currency:'CNY',quota_per_unit:'1000000',usd_cny_rate:'7.3'}};
+  const h=await harness({handler:async url=>response(url.endsWith('/tokens')?data:{models})});
+  await h.choose();
+  assert.equal(h.el('limit-value').textContent,'¥ 2.56');
+  const preview=h.el('code').textContent, count=h.buildCalls.length;
+  await h.fire('limit-USD');
+  assert.equal(h.el('limit-value').textContent,'$ 0.35');
+  await h.fire('limit-CNY');
+  assert.equal(h.el('limit-value').textContent,'¥ 2.56');
+  assert.equal(h.el('code').textContent,preview);
+  assert.equal(h.buildCalls.length,count);
+  assert.equal(h.el('model').value,'model-one');
+  assert.equal(h.calls.length,2);
+  await h.fire('token','change','2');
+  assert.equal(h.el('limit-value').textContent,'不限额');
+  assert.equal(h.el('limit-switch').hidden,true);
+  assert.equal(h.calls.length,2);
+  await h.event('cockpit-auth-changed');
+  assert.equal(h.el('limit-value').textContent,'');
+});
+test('refresh replaces the quote, including invalid rates, zero balances and raw-only fallback',async()=>{
+  const data={tokens:[{...tokens[0],usable:false,remain_quota:500000,remain_quota_usd:'1'}],
+    currency_display:{default_currency:'CNY',usd_cny_rate:'6.8'}};
+  const h=await harness({handler:async()=>response(data)});
+  const refresh=async()=>{await h.fire('refresh-tokens');await h.fire('token','change','1');};
+  await h.fire('token','change','1');
+  assert.equal(h.el('limit-value').textContent,'¥ 6.8');
+  data.currency_display.usd_cny_rate='7.3';await refresh();
+  assert.equal(h.el('limit-value').textContent,'¥ 7.3');
+  data.currency_display.usd_cny_rate=null;data.tokens[0].remain_quota_usd='0';data.tokens[0].remain_quota=0;
+  await refresh();
+  assert.equal(h.el('limit-value').textContent,'$ 0');
+  assert.equal(h.el('limit-CNY').disabled,true);
+  data.currency_display=null;await refresh();
+  assert.equal(h.el('limit-value').textContent,'0 额度');
+  assert.equal(h.el('limit-switch').hidden,true);
+  assert.ok(h.calls.every(c=>c.url.endsWith('/tokens')));
 });
 test('POSTs use the required guard, safe fetch options and the global session bridge; no paid calls', async () => {
   const h = await harness(); await h.choose(); await h.fire('copy-key');

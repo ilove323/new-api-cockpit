@@ -13,16 +13,19 @@ class Element{
   addEventListener(type,fn){(this.events[type]??=[]).push(fn);}
   async fire(type){for(const fn of this.events[type]||[])await fn({preventDefault(){}});}
   setAttribute(key,value){this.attrs[key]=value;}
-  querySelectorAll(selector){return descendants(this).filter(el=>selector==='label'?el.tag==='label':el.tag==='input'&&el.checked);}
+  querySelectorAll(selector){
+    if(selector==='[data-usd]')return descendants(this).filter(el=>Object.hasOwn(el.dataset,'usd'));
+    return descendants(this).filter(el=>selector==='label'?el.tag==='label':el.tag==='input'&&el.checked);
+  }
 }
 function descendants(el){return el.children.flatMap(child=>[child,...descendants(child)]);}
-function harness({search='',preferences}={}){
+function harness({search='',preferences,site='CNY',rate='1',usageRows=[row]}={}){
   const elements=new Map();
   const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const columns=new Map(),headers=new Map(),controls=[];
   for(const match of html.matchAll(/<(input|th|button)\b([^>]*)>/g)){
     const attrs=Object.fromEntries([...match[2].matchAll(/([\w-]+)="([^"]*)"/g)].map(m=>[m[1],m[2]]));
-    if(!attrs['data-column-toggle']&&!attrs['data-column']&&!Object.keys(attrs).some(k=>/data-(detail-mode|model-mode|detail-currency|preset|ranking)/.test(k)))continue;
+    if(!attrs['data-column-toggle']&&!attrs['data-column']&&!Object.keys(attrs).some(k=>/data-(detail-mode|model-mode|\w+-currency|preset|ranking)/.test(k)))continue;
     const el=attrs.id?get(attrs.id):new Element();el.tag=match[1];el.attrs=attrs;el.id=attrs.id||'';
     el.checked=/\bchecked\b/.test(match[2]);el.hidden=/\bhidden\b/.test(match[2]);
     for(const [key,value] of Object.entries(attrs))if(key.startsWith('data-'))el.dataset[key.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=value;
@@ -37,7 +40,7 @@ function harness({search='',preferences}={}){
     if(selector==='#usage-table .empty')return allCells().filter(el=>el.className==='empty');
     const filter=selector.match(/^#(\w+)-options input:checked$/);
     if(filter)return get(filter[1]+'-options').querySelectorAll('input:checked');
-    const control=selector.match(/^\[data-(detail-mode|model-mode|detail-currency|preset|ranking)\]$/);
+    const control=selector.match(/^\[data-(detail-mode|model-mode|\w+-currency|preset|ranking)\]$/);
     if(control)return controls.filter(el=>Object.hasOwn(el.attrs,'data-'+control[1]));
     return [];
   };
@@ -45,11 +48,11 @@ function harness({search='',preferences}={}){
   get('start').value='2026-09-01T00:00:00';get('end').value='2026-09-30T23:59:59';
   const defaultResponse=url=>{
     const u=new URL(url,'https://fixture.invalid'),params=u.searchParams;
-    let rows=[{...row}];
+    let rows=usageRows.map(item=>({...item}));
     if(params.get('include_failures')==='1')rows=[{...row,failure_count:3,failure_codes:{429:3}},{...row,user_id:2,username:'failure-only',model_name:'failed-model',request_count:0,amount:0,total_tokens:0,input_tokens:0,output_tokens:0,cache_read_tokens:0,cache_write_tokens:0,failure_count:1,failure_codes:{502:1}}];
     if(u.pathname.endsWith('/tokens'))rows=[{token_id:1,token_name:'key'}];
     if(u.pathname.endsWith('/groups'))rows=[{group_name:'default'}];
-    return {ok:true,json:async()=>({start:params.get('start'),end:params.get('end'),rows,currency_display:{usd_cny_rate:'1',rate_source:'USDExchangeRate'},totals:{duration_seconds:60},updated_at:'2026-10-04T12:00:00+08:00'})};
+    return {ok:true,json:async()=>({start:params.get('start'),end:params.get('end'),rows,currency_display:{default_currency:site,usd_cny_rate:rate,rate_source:'USDExchangeRate'},totals:{duration_seconds:60},updated_at:'2026-10-04T12:00:00+08:00'})};
   };
   let respond=defaultResponse;
   const scope={epoch:1,current:{id:7},guard(epoch){if(epoch!==this.epoch)throw new Error('stale scope');},
@@ -64,7 +67,7 @@ function harness({search='',preferences}={}){
   };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(root,'report-currency.js'),'utf8'),context);
-  context.window.CockpitReportCurrency.configure({usd_cny_rate:'1',rate_source:'USDExchangeRate'});
+  context.window.CockpitReportCurrency.configure({default_currency:site,usd_cny_rate:rate,rate_source:'USDExchangeRate'});
   vm.runInContext(fs.readFileSync(path.join(root,'presets.js'),'utf8'),context);
   vm.runInContext(fs.readFileSync(path.join(root,'app.js'),'utf8'),context);
   return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),select:(id,value)=>{
@@ -94,14 +97,18 @@ test('calendar shortcut clicks fill Beijing bounds and query the current ledger 
     assert.ok(buttons.filter(b=>b!==button).every(b=>b.attrs['aria-pressed']==='false'));
   }
 });
-test('table currency formatter fixes two decimals, including zeros, rounding and missing values',()=>{
+test('money distinguishes zero, tiny charges and credits, and missing prices without padding',()=>{
   const h=harness();
-  for(const [value,expected] of [[2,'2.00'],[0,'0.00'],[0.0049,'0.00'],[0.005,'0.01'],[-12.3456,'-12.35'],['1234.567891','1,234.57'],[null,'—']]){
-    assert.equal(h.run(`tableMoney(${JSON.stringify(value)})`),expected);
+  for(const [value,expected] of [
+    [0,'0'],['-0','0'],[0.000001,'0.0001'],[-0.000001,'-0.0001'],
+    [0.0049,'0.0049'],[0.123456,'0.1235'],[-0.123456,'-0.1235'],
+    [0.99999,'1'],[1.0049,'1'],[-12.3456,'-12.35'],['100.50','100.5'],
+    ['1234.567891','1,234.57'],[10000,'10,000'],[null,'—'],['n/a','—']
+  ]){
+    assert.equal(h.run(`tableMoney(${JSON.stringify(value)})`),expected,String(value));
   }
   assert.equal(h.run('tableMoney(undefined)'),'—');
   assert.equal(h.run('number(3.456789)'),'3.456789');
-  assert.equal(h.run("priceDisplay({pricing_mode:'expression'},'input_price')"),'无法拆分');
 });
 
 test('fourth ranking tab queries all channels for the displayed report, not unsent inputs or detail filters',async()=>{
@@ -121,10 +128,10 @@ test('fourth ranking tab queries all channels for the displayed report, not unse
   await h.elements.get('tab-model').fire('click');
   assert.equal(h.elements.get('chart').attrs['aria-labelledby'],'tab-model');
 });
-test('usage rows, monetary prices, optional unit prices and footer use two decimals only',()=>{
+test('usage rows, prices and footer format money independently of ratios and tokens',()=>{
   const h=harness();h.run(`snapshot={rows:[${JSON.stringify(row)}]};renderDetails()`);
   const cells=new Map(h.elements.get('rows').children[0].children.map(c=>[c.dataset.column,c]));
-  for(const [column,expected] of Object.entries({input_price:'2.00',output_price:'10.12',cache_price:'0.00',write_price:'—',amount:'1,234.57',amount_per_million:'1,234.57',group_ratio:'3.456789',total_tokens:'1,000,000'})){
+  for(const [column,expected] of Object.entries({input_price:'2',output_price:'10.12',cache_price:'0.0049',write_price:'—',amount:'1,234.57',amount_per_million:'1,234.57',group_ratio:'3.456789',total_tokens:'1,000,000'})){
     assert.equal(cells.get(column).textContent,expected,column);
   }
   const footer=h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='amount');
@@ -132,6 +139,59 @@ test('usage rows, monetary prices, optional unit prices and footer use two decim
   assert.equal(cells.get('amount').formula(),row.amount);
   assert.equal(footer.formula(),row.amount);
   assert.equal(h.run('snapshot.rows[0].amount'),row.amount);
+});
+test('display minimum does not inflate totals or turn a real ranking into a tie',async()=>{
+  const usageRows=[{...row,model_name:'a',amount:'0.000002'},{...row,model_name:'z',amount:'0.000004'}];
+  const h=harness({site:'USD',rate:'7.3',usageRows});
+  await h.run('query()');
+  const fee=tr=>tr.children.find(c=>c.dataset.column==='amount');
+  assert.deepEqual(h.elements.get('rows').children.map(tr=>fee(tr).textContent),['0.0001','0.0001']);
+  assert.equal(h.elements.get('amount').textContent,'$ 0.0001');
+  const footer=fee(h.elements.get('totals').children[0]);
+  assert.equal(footer.textContent,'0.0001');
+  assert.equal(footer.formula(),0.000006);
+  const bars=h.elements.get('chart').children;
+  assert.deepEqual(bars.map(bar=>bar.children[0].textContent),['1. z','2. a']);
+  assert.deepEqual(bars.map(bar=>bar.children.at(-1).textContent),['$ 0.0001','$ 0.0001']);
+});
+test('a slow filter cannot block the total or replace a newer report for the same ledger',async()=>{
+  const h=harness();
+  let release;
+  h.respond(url=>{
+    if(url.includes('/tokens?'))return new Promise(resolve=>{release=()=>resolve({
+      ok:true,json:async()=>({rows:[{token_id:999,token_name:'obsolete'}]})
+    });});
+    return h.defaultResponse(url);
+  });
+  await h.run('query()');
+  assert.equal(h.elements.get('export').disabled,false);
+  assert.equal(h.elements.get('rows').children.length,1);
+  assert.equal(h.elements.get('token-options').attrs['aria-busy'],'true');
+  assert.equal(h.elements.get('group-options').attrs['aria-busy'],'false');
+  h.respond(h.defaultResponse);
+  h.elements.get('end').value='2026-10-03T23:59:59';
+  await h.run('query()');
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.run('snapshot.end'),'2026-10-03T23:59:59');
+  h.select('token','1');
+  assert.equal(h.elements.get('token-options').querySelectorAll('label').length,1);
+});
+test('filter errors are local on first paint and never expand an existing selection',async()=>{
+  const h=harness();
+  h.respond(url=>url.includes('/groups?')?{ok:false}:h.defaultResponse(url));
+  await h.run('query()');
+  assert.equal(h.elements.get('rows').children.length,1);
+  assert.match(h.elements.get('group-options').textContent,/失败/);
+  h.select('token','1');
+  await h.run('refreshSelection()');
+  const before=h.run('snapshot');
+  h.elements.get('start').value='2026-09-12T00:00:00';
+  h.respond(url=>url.includes('/tokens?')?Promise.reject(new Error()):h.defaultResponse(url));
+  await h.run('query()');
+  assert.equal(h.run('snapshot'),before);
+  assert.equal(h.run("selectedFilterValues('token').has('1')"),true);
+  assert.match(h.elements.get('status').textContent,/筛选项加载失败/);
 });
 test('optional columns default off even with old dev URLs, and saved choices restore independently',async()=>{
   const optional=['cache_hit_rate','amount_per_million','failure_requests'];
@@ -320,35 +380,88 @@ test('log time bounds preserve legacy dates, minute precision, and inclusive sin
     assert.equal(h.run(`newApiLogsURL(${JSON.stringify(row)})`),null);
   }
 });
-test('RMB default and USD toggle cover all monetary columns and totals without querying or mutating data',async()=>{
-  const h=harness(),currency=h.context.window.CockpitReportCurrency;
-  currency.configure({usd_cny_rate:'7.2',rate_source:'USDExchangeRate'});
-  h.run(`snapshot={rows:[${JSON.stringify(row)}]};updateDetailCurrency();renderDetails()`);
+test('CNY site: detail toggle covers prices and totals in place without querying or mutating data',async()=>{
+  const h=harness({rate:'7.2'}),currency=h.context.window.CockpitReportCurrency;
+  await h.run('query()');
+  const count=h.requests.length,first=h.elements.get('rows').children[0];
   const read=column=>h.elements.get('rows').children[0].children.find(c=>c.dataset.column===column).textContent;
   const controls=h.context.document.querySelectorAll('[data-detail-currency]');
-  assert.equal(currency.currency,'CNY');assert.equal(read('input_price'),'14.40');
-  assert.equal(read('output_price'),'72.89');assert.equal(read('cache_price'),'0.04');assert.equal(read('write_price'),'—');
+  assert.equal(currency.currency,'CNY');assert.equal(read('input_price'),'14.4');
+  assert.equal(read('output_price'),'72.89');assert.equal(read('cache_price'),'0.0353');assert.equal(read('write_price'),'—');
   assert.equal(read('amount'),'8,888.89');assert.equal(read('amount_per_million'),'8,888.89');
   assert.equal(read('group_ratio'),'3.456789');assert.equal(read('total_tokens'),'1,000,000');
   assert.match(h.elements.get('usage-exchange-rate').textContent,/1 USD = 7.2 RMB/);
   const before=h.run('JSON.stringify(snapshot.rows)');
   for(let i=0;i<4;i++){
     await controls.find(b=>b.dataset.detailCurrency==='USD').fire('click');
-    assert.equal(read('input_price'),'2.00');assert.equal(read('amount'),'1,234.57');
+    assert.equal(read('input_price'),'2');assert.equal(read('amount'),'1,234.57');
     assert.match(h.elements.get('usage-price-unit').textContent,/USD/);
     await controls.find(b=>b.dataset.detailCurrency==='CNY').fire('click');
-    assert.equal(read('input_price'),'14.40');assert.equal(read('amount'),'8,888.89');
+    assert.equal(read('input_price'),'14.4');assert.equal(read('amount'),'8,888.89');
   }
-  assert.equal(h.requests.length,0);
+  assert.equal(h.requests.length,count);
+  assert.equal(h.elements.get('rows').children[0],first);
   assert.equal(h.run('JSON.stringify(snapshot.rows)'),before);
   assert.equal(h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='amount').textContent,'8,888.89');
 });
-test('missing or invalid exchange rates never display fake RMB, while USD remains selectable',async()=>{
-  const h=harness(),currency=h.context.window.CockpitReportCurrency;
-  currency.configure({usd_cny_rate:null});h.run('updateDetailCurrency()');
-  assert.equal(h.run('tableMoney(2)'),'—');
-  const controls=h.context.document.querySelectorAll('[data-detail-currency]');
-  assert.equal(controls.find(b=>b.dataset.detailCurrency==='CNY').disabled,true);
-  await controls.find(b=>b.dataset.detailCurrency==='USD').fire('click');
-  assert.equal(h.run('tableMoney(2)'),'2.00');assert.match(h.elements.get('usage-exchange-rate').textContent,/汇率不可用/);
+function switchButton(h,area,unit){
+  return h.context.document.querySelectorAll('[data-'+area+'-currency]').find(b=>b.dataset[area+'Currency']===unit);
+}
+test('site and historical conversion agree on decimal ties, then keep their own rates',()=>{
+  const h=harness({rate:'7.3'}),view=h.context.window.CockpitReportCurrency;
+  for(const value of ['0.35',.35,'35e-2']){
+    assert.equal(view.format(value),'¥ 2.56');
+    assert.equal(view.formatAtRate(value,'7.3'),'¥ 2.56');
+    assert.equal(view.convert(value),2.555);
+  }
+  assert.equal(view.format('-0.35'),'¥ -2.56');
+  assert.equal(view.format('0.3499999999999999999'),'¥ 2.55');
+  view.configure({default_currency:'CNY',usd_cny_rate:'6.8'});
+  assert.equal(view.format('0.35'),'¥ 2.38');
+  assert.equal(view.formatAtRate('0.35','7.3'),'¥ 2.56');
+  view.configure({default_currency:'CNY',usd_cny_rate:null});
+  assert.equal(view.format('0.35'),'$ 0.35');
+  assert.equal(view.formatAtRate('0.35','7.3'),'¥ 2.56');
+  assert.equal(view.formatAtRate('0.35','0'),'—');
+});
+test('invalid exchange rate leaves all three areas in USD, disables CNY and the RMB-only export',async()=>{
+  const h=harness({rate:null});await h.run('query()');
+  for(const area of ['summary','ranking','detail']){
+    assert.equal(switchButton(h,area,'CNY').disabled,true);
+    assert.equal(switchButton(h,area,'USD').attrs['aria-pressed'],'true');
+  }
+  assert.equal(h.elements.get('amount').textContent,'$ 1,234.57');
+  assert.equal(h.elements.get('export').disabled,true);
+  assert.match(h.elements.get('usage-exchange-rate').textContent,/汇率不可用/);
+});
+test('USD site: summary, model, user and detail switches are independent and temporary',async()=>{
+  const h=harness({site:'USD',rate:'7.2'});await h.run('query()');
+  const requests=h.requests.length;
+  const card=()=>h.elements.get('amount').textContent;
+  const bar=()=>h.elements.get('chart').children[0].children.at(-1).textContent;
+  const detail=()=>h.elements.get('rows').children[0].children.find(c=>c.dataset.column==='amount').textContent;
+  assert.equal(card(),'$ 1,234.57');assert.equal(bar(),'$ 1,234.57');assert.equal(detail(),'1,234.57');
+  await switchButton(h,'summary','CNY').fire('click');
+  assert.equal(card(),'¥ 8,888.89');assert.equal(bar(),'$ 1,234.57');
+  await switchButton(h,'ranking','CNY').fire('click');
+  assert.equal(bar(),'¥ 8,888.89');assert.equal(detail(),'1,234.57');
+  await h.elements.get('tab-amount').fire('click');
+  assert.equal(bar(),'$ 1,234.57');
+  await switchButton(h,'detail','CNY').fire('click');
+  assert.equal(detail(),'8,888.89');assert.equal(bar(),'$ 1,234.57');
+  await h.elements.get('tab-token').fire('click');
+  assert.equal(h.elements.get('ranking-currency').hidden,true);
+  assert.equal(bar(),'1,000,000 Token');
+  await h.elements.get('tab-model').fire('click');
+  assert.equal(h.elements.get('ranking-currency').hidden,false);
+  assert.equal(bar(),'¥ 8,888.89');
+  assert.equal(h.requests.length,requests);assert.equal(h.storage.size,0);
+});
+test('unknown expression prices stay unknown when changing the detail currency',async()=>{
+  const h=harness({rate:'7'});await h.run('query()');
+  h.run("renderDetails([{...snapshot.rows[0],pricing_mode:'expression',price_tiers:[]}])");
+  await switchButton(h,'detail','USD').fire('click');
+  const cells=h.elements.get('rows').children[0].children;
+  assert.equal(cells.find(c=>c.dataset.column==='input_price').textContent,'无法拆分');
+  assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
 });

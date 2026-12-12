@@ -44,6 +44,10 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .button-primary, button[type=submit] { background: var(--ui-primary); color: #fff; border-color: transparent; }
 .button-primary:hover:not(:disabled), button[type=submit]:hover:not(:disabled) { background: color-mix(in oklch, var(--ui-primary) 85%, white); }
 .button-small { height: 28px; min-height: 28px; font-size: 12.8px; border-radius: 13px; }
+.ranking-tabs, .detail-mode { display: flex; align-items: center; gap: 2px; width: fit-content; padding: 3px; border-radius: 16px; background: var(--ui-muted); }
+.ranking-tabs button, .detail-mode button { background: transparent; border-color: transparent; color: var(--ui-muted-text); height: 28px; min-height: 28px; padding: 0 10px; border-radius: 13px; font-size: 12px; }
+.ranking-tabs button[aria-selected=true], .detail-mode button[aria-pressed=true] { color: var(--ui-foreground); background: var(--ui-background); box-shadow: 0 1px 3px #00000014; }
+.currency-switch button { padding-inline: 8px; height: 24px; min-height: 24px; }
 .button-ghost { background: transparent; border-color: transparent; }
 .danger, .schedule-danger, .error { color: var(--ui-danger); }
 .error { color: var(--ui-danger) !important; }
@@ -138,6 +142,16 @@ dialog p { overflow-wrap: anywhere; }
 .dialog-heading, .schedule-heading { justify-content: space-between; margin-bottom: 16px; }
 .dialog-heading h2, .schedule-heading h2 { margin: 0; }
 .preview-wrap { max-height: 420px; }
+@media (max-width:700px) {
+  .money-comparison thead { display: none; }
+  table.money-comparison, .money-comparison tbody { display: block; }
+  .money-comparison tr { display: grid; height: auto; padding: 10px 14px; }
+  .money-comparison tr + tr { border-top: 1px solid var(--ui-border); }
+  .money-comparison td { padding: 4px 0; border: 0; overflow-wrap: anywhere; }
+  .money-comparison td:first-child { font-weight: 600; }
+  .money-comparison td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .money-comparison td[data-label]::before { content: attr(data-label); flex: none; color: var(--ui-muted-text); }
+}
 .preview-wrap td:nth-child(2), .preview-wrap td:nth-child(3), .preview-wrap th:nth-child(2), .preview-wrap th:nth-child(3) { text-align: right; }
 @media (max-width: 767px) {
   input:not([type=checkbox]), select, textarea, .search-control > input { font-size: 16px; }

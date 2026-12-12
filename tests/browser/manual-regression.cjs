@@ -32,7 +32,10 @@ async function verify(browser,viewport){
     }
     if(url.pathname.startsWith('/cockpit/api/manual/')){
       calls.push(url.pathname);
-      if(url.pathname.endsWith('/tokens'))return route.fulfill({json:{tokens:[{id:1,name:'fixture',key_masked:'sk-***',group:'default',usable:true,unlimited_quota:true}]}});
+      if(url.pathname.endsWith('/tokens'))return route.fulfill({json:{
+        currency_display:{default_currency:'CNY',quota_per_unit:'1000000',usd_cny_rate:'7.3'},
+        tokens:[{id:1,name:'fixture',key_masked:'sk-***',group:'default',usable:true,
+          unlimited_quota:false,remain_quota:350000,remain_quota_usd:'0.35'}]}});
       if(url.pathname.endsWith('/models'))return route.fulfill({json:{models:[{id:'fixture-model'}]}});
       if(url.pathname.endsWith('/key'))return route.fulfill({json:{key}});
     }
@@ -45,6 +48,14 @@ async function verify(browser,viewport){
     await page.locator('#manual-model').selectOption('fixture-model');
     assert.equal(await page.locator('#manual-tools option').count(),15);
     const before=calls.length;let cases=0;
+    await page.locator('#manual-token-info summary').click();
+    assert.equal(await page.locator('#manual-limit-value').innerText(),'¥ 2.56');
+    await page.locator('[data-limit-currency="USD"]').click();
+    assert.equal(await page.locator('#manual-limit-value').innerText(),'$ 0.35');
+    assert.equal(await page.locator('#manual-model').inputValue(),'fixture-model');
+    await page.locator('[data-limit-currency="CNY"]').click();
+    assert.equal(calls.length,before);
+    assert.ok(await page.locator('.manual-limit').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     for(const guide of manual.guides){
       await page.locator('#manual-tools').selectOption(guide.id);
       for(const variant of guide.variants||[{id:''}]){

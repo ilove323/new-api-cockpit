@@ -12,7 +12,7 @@ from unittest.mock import patch, MagicMock
 
 from cryptography.fernet import Fernet
 from new_api_cockpit import notifications
-from new_api_cockpit import balance
+from new_api_cockpit import balance, ledger_money
 from new_api_cockpit.notification_channels import feishu_app as feishu
 from new_api_cockpit.notification_channels import dingtalk_webhook as dingtalk
 from new_api_cockpit.notification_channels.base import DeliveryError
@@ -271,7 +271,16 @@ class NotificationsTest(unittest.TestCase):
             updated_at=datetime(2026, 9, 16, 23, 34, 46, tzinfo=TZ),
         )
         self.assertEqual(
-            notifications.format_alert_message(alert, "示例网关"),
+            notifications.format_alert_message(
+                alert,
+                ledger_money.LedgerMoney.from_options(
+                    {
+                        "SystemName": "示例网关",
+                        "general_setting.quota_display_type": "CNY",
+                        "USDExchangeRate": "1",
+                    }
+                ),
+            ),
             "【余额不足报警】\n站点：示例网关\n账本：全部\n总额度：¥220,000.00\n"
             "累计消费：¥218,042.91\n剩余额度：¥1,957.09\n报警阈值：¥2,000.00\n"
             "检查时间：2026-09-16 23:34:46（北京时间）",
@@ -339,8 +348,15 @@ class NotificationsTest(unittest.TestCase):
                 return_value={"id": 1, "kind": "all", "tag_value": ""},
             ),
             patch(
-                "new_api_cockpit.notifications.load_site_name",
-                return_value="示例网关",
+                "new_api_cockpit.ledger_money.load",
+                return_value=ledger_money.LedgerMoney.from_options(
+                    {
+                        "SystemName": "示例网关",
+                        "general_setting.quota_display_type": "USD",
+                        "QuotaPerUnit": "1000000",
+                        "USDExchangeRate": "1",
+                    }
+                ),
             ),
         ):
             record = notifications.current_alert_record()
@@ -351,11 +367,11 @@ class NotificationsTest(unittest.TestCase):
                 "scope_id": 1,
                 "scope_name": "全部",
                 "site_name": "示例网关",
-                "budget": 220000.0,
-                "spent": 218042.91,
-                "remaining": 1957.09,
-                "threshold": 2000.0,
-                "currency": "CNY",
+                "budget": 110000.0,
+                "spent": 109021.455,
+                "remaining": 978.545,
+                "threshold": 1000.0,
+                "currency": "USD",
                 "checked_at": "2026-09-16T23:34:46+08:00",
                 "timezone": "Asia/Shanghai",
             },

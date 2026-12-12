@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/cockpit/static/manual.css">
   {% include "partials/auth.html" %}
   <script defer src="/cockpit/static/navigation.js"></script>
+  <script defer src="/cockpit/static/report-currency.js"></script>
   <script defer src="/cockpit/static/manual-guides.js"></script>
   <script defer src="/cockpit/static/manual.js"></script>
 </head>
@@ -26,7 +27,18 @@
         <label for="manual-model">可用模型<select id="manual-model" disabled><option value="">请先选择可用令牌</option></select></label>
         <div class="manual-refresh"><button id="manual-refresh-tokens" type="button">刷新令牌</button><button id="manual-refresh-models" type="button" disabled>读取模型</button></div>
       </div>
-      <details id="manual-token-info" class="manual-token-info" hidden><summary>令牌详情</summary><dl id="manual-token-details" class="manual-token-details" hidden></dl></details>
+      <details id="manual-token-info" class="manual-token-info" hidden>
+        <summary>令牌详情</summary>
+        <div class="manual-limit">
+          <span>令牌剩余额度</span><strong id="manual-limit-value"></strong>
+          <div id="manual-limit-switch" class="detail-mode currency-switch" role="group" aria-label="令牌剩余额度币种" hidden>
+            <button type="button" data-limit-currency="CNY" disabled>RMB</button>
+            <button type="button" data-limit-currency="USD" disabled>USD</button>
+          </div>
+          <span id="manual-limit-note" class="hint"></span>
+        </div>
+        <dl id="manual-token-details" class="manual-token-details" hidden></dl>
+      </details>
       <p id="manual-load-status" role="status" aria-live="polite">正在读取本人令牌…</p>
       <p id="manual-empty" class="manual-notice" hidden>没有可用令牌？请先到 <a href="/keys">New API 的令牌管理</a> 创建或启用自己的令牌，再回来刷新。</p>
       <p class="hint"><a href="#manual-basics-title">接入配置说明</a> · <a href="/cockpit/tools#manual-mcp-title">查询本人余额和用量的 MCP</a></p>

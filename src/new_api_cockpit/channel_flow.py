@@ -5,10 +5,10 @@ from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
 
+from .money import QUOTA_PER_USD, quota_unit
 from .report import period
 
 MAX_ROWS = 10000
-QUOTA_PER_UNIT = Decimal(500000)
 SQL = """
 WITH enabled AS MATERIALIZED (
     SELECT id AS channel_id,name AS channel_name FROM channels WHERE status=1
@@ -21,6 +21,7 @@ WITH enabled AS MATERIALIZED (
     GROUP BY l.channel_id,l.user_id
 )
 SELECT c.channel_id,c.channel_name,g.user_id,g.request_count,g.quota,
+    (SELECT value FROM options WHERE key='QuotaPerUnit') AS quota_per_unit,
     COALESCE(NULLIF(btrim(u.username),''),g.logged_username,'未知用户') AS username,
     COALESCE(u.display_name,'') AS display_name
 FROM enabled c LEFT JOIN usage g ON g.channel_id=c.channel_id
@@ -46,6 +47,9 @@ def summarize(records):
     """Do not round or reprice charges; each denominator is the whole channel."""
     if len(records) > MAX_ROWS:
         raise FlowUnavailable("渠道分流结果过多，请缩小时间范围后再查询。")
+    # Scalar subquery shared by the entire result (no per-channel reads).
+    unit = records[0].get("quota_per_unit") if records else None
+    per_usd = quota_unit(QUOTA_PER_USD if unit is None else unit)
     channels = {}
     for row in records:
         channel = channels.setdefault(
@@ -61,7 +65,7 @@ def summarize(records):
         )
         if row["request_count"] is None:  # Keep enabled channels with no logs.
             continue
-        amount = Decimal(row["quota"]) / QUOTA_PER_UNIT
+        amount = Decimal(row["quota"]) / per_usd
         channel["amount"] += amount
         channel["request_count"] += row["request_count"]
         channel["users"].append(

@@ -19,7 +19,8 @@ import uuid
 import psycopg
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import user_pat, balance, quota
+from new_api_cockpit import user_pat, balance, quota, currency_display
+from new_api_cockpit.money import Adjustment, explicit_amount
 
 
 class ManagementError(ValueError):
@@ -73,10 +74,16 @@ def config_map(values, key, default=None):
         raise ManagementError("New API 分组配置无效。") from None
 
 
-def actor(username):
+def actor(username, *, with_display=False):
     with quota.connect() as conn:
         row = conn.execute(
-            "SELECT id,username,role,status FROM users WHERE username=%s AND deleted_at IS NULL",
+            "SELECT id,username,role,status"
+            + (
+                ", (SELECT value FROM options WHERE key='general_setting.quota_display_type') AS display_currency"
+                if with_display
+                else ""
+            )
+            + " FROM users WHERE username=%s AND deleted_at IS NULL",
             (username,),
         ).fetchone()
     if not row or row["role"] < 10 or row["status"] != 1:
@@ -463,10 +470,12 @@ def token_columns():
     )
 
 
-def money_fields(row):
+def money_fields(row, site=None):
     for field in ("quota", "used_quota", "remain_quota"):
         if field in row:
             row[field + "_yuan"] = str(Decimal(row[field]) / quota.QUOTA_PER_YUAN)
+            if site is not None:
+                row[field + "_usd"] = str(site.from_quota(row[field], "USD"))
     return row
 
 
@@ -491,6 +500,11 @@ def list_grouped(username, body):
     size = min(positive_id(values.get("page_size", 50)), 100)
     with quota.connect() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        try:
+            site, display = currency_display.read_site(conn)
+        except ValueError:
+            # Keep non-monetary KEY management available on a misconfigured site.
+            site = display = None
         total = conn.execute(
             "SELECT count(*) AS n FROM users u WHERE " + user_where, user_params
         ).fetchone()["n"]
@@ -522,13 +536,14 @@ def list_grouped(username, body):
         )
     by_user = {}
     for user in users:
-        money_fields(user)
+        money_fields(user, site)
         user["tokens"] = []
         by_user[user["id"]] = user
     for token in children:
-        by_user[token["user_id"]]["tokens"].append(money_fields(token))
+        by_user[token["user_id"]]["tokens"].append(money_fields(token, site))
     return {
         "rows": users,
+        "currency_display": display,
         "total": total,
         "total_keys": total_keys,
         "page": page,
@@ -644,9 +659,7 @@ def amount_units(value):
             return 0
     except (DecimalException, ValueError):
         pass
-    return quota.validate_request(
-        {"user_ids": [1], "mode": "add", "amount_yuan": value}
-    )[2]
+    return quota.legacy_amount(value)[0]
 
 
 def token_payload(data):
@@ -692,6 +705,7 @@ def _perform(
     *,
     credential=None,
     pat_credential=None,
+    adjustment=None,
 ):
     def api(scope, user_id, path, **kwargs):
         if credential is not None:
@@ -790,7 +804,11 @@ def _perform(
         _validate_token_fields(changes)
         validate_group(operator, user, changes.get("group", ""))
         payload = dict(changes)
-        payload["remain_quota"] = amount_units(payload.pop("amount_yuan", "0"))
+        payload["remain_quota"] = (
+            adjustment.units
+            if adjustment
+            else amount_units(payload.pop("amount_yuan", "0"))
+        )
         payload.setdefault("expired_time", -1)
         return api(
             "api_key:write", user["id"], "/api/token/", method="POST", body=payload
@@ -840,7 +858,11 @@ def _perform(
         if mode == "unlimited":
             payload["unlimited_quota"] = True
         else:
-            units = amount_units(changes.get("amount_yuan"))
+            units = (
+                adjustment.units
+                if adjustment
+                else amount_units(changes.get("amount_yuan"))
+            )
             if mode != "set" and data["unlimited_quota"]:
                 raise ManagementError("无限额度 KEY 请先设置有限额度。")
             if mode == "set":
@@ -989,10 +1011,42 @@ def _single_action(
             raise Conflict("用户已在目标组，请刷新用户列表。")
     _audit_ready()
     operation_id = uuid.uuid4()
-    safe = _safe_changes(changes)
+    adjustment = None
+    limit = kind == "token" and action in ("create", "quota")
+    priced = limit and explicit_amount(changes)
+    legacy_limit = (
+        limit
+        and not priced
+        and "amount_yuan" in changes
+        and not (changes.get("unlimited_quota") or changes.get("mode") == "unlimited")
+    )
+    if "amount_units" in changes or ("quote" in changes and not priced):
+        raise ManagementError("不能直接指定额度单位或历史汇率。")
     snapshot = {}
-    if target_id:
+    if target_id or priced or legacy_limit:
         with quota.connect() as source:
+            if priced:
+                if changes.get("unlimited_quota") or changes.get("mode") == "unlimited":
+                    raise ManagementError("无限额度无需填写金额。")
+                site, _ = currency_display.read_site(source)
+                if "quote" in changes and not site.matches(
+                    changes["quote"], changes.get("currency")
+                ):
+                    raise Conflict(
+                        "站点换算配置已变化，请刷新 KEY 列表后重新填写金额。"
+                    )
+                adjustment = Adjustment.parse(
+                    changes,
+                    site,
+                    allow_zero=action == "create" or changes.get("mode") == "set",
+                )
+                changes = {
+                    k: v
+                    for k, v in changes.items()
+                    if k not in ("amount", "currency", "quote")
+                }
+            elif legacy_limit:
+                legacy_quote = currency_display.audit_quote(source)
             if kind == "user":
                 snapshot = (
                     source.execute(
@@ -1001,7 +1055,7 @@ def _single_action(
                     ).fetchone()
                     or {}
                 )
-            else:
+            elif target_id:
                 snapshot = (
                     source.execute(
                         'SELECT name,"group",status,remain_quota,unlimited_quota,expired_time FROM tokens WHERE id=%s',
@@ -1009,6 +1063,13 @@ def _single_action(
                     ).fetchone()
                     or {}
                 )
+    safe = _safe_changes(changes)
+    if adjustment is not None:
+        safe.update(adjustment.snapshot())
+    elif legacy_limit:
+        safe.update(
+            quote=legacy_quote, amount_units=amount_units(changes["amount_yuan"])
+        )
     with balance.connect() as conn:
         conn.execute(
             "INSERT INTO user_management_operations(id,operator_id,operator_name,action,parameters,state,expires_at,confirmed_at) VALUES(%s,%s,%s,%s,%s,'running',now()+interval '15 minutes',now())",
@@ -1038,6 +1099,7 @@ def _single_action(
             object_id,
             action,
             changes,
+            **({"adjustment": adjustment} if adjustment is not None else {}),
             **({"credential": credential} if credential is not None else {}),
             **(
                 {"pat_credential": pat_credential} if pat_credential is not None else {}

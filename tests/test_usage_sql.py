@@ -9,7 +9,7 @@ import unittest
 from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
-from new_api_cockpit.report import FAILURE_SQL, SQL
+from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, SQL
 
 
 @unittest.skipUnless(os.environ.get("PGHOST"), "PostgreSQL integration requires PGHOST")
@@ -79,14 +79,16 @@ class UsageSQLTest(unittest.TestCase):
         ]
         fixtures = []
         for model, semantic, p, c, cr, cw, _, _ in cases:
-            for index, ratio in enumerate((3, 3, 3.4), 1):
+            for index, ratio in ((3, 3), (1, 3.4), (2, 3.4)):
                 other = dict(cache_tokens=cr, cache_write_tokens=cw, group_ratio=ratio)
                 if semantic:
                     other["usage_semantic"] = semantic
                 fixtures.append(
                     dict(
                         id=index,
-                        created_at=index,
+                        # Same-second tariffs: the later ID wins even if the
+                        # previous tariff has more calls and a larger ratio.
+                        created_at=1,
                         user_id=1,
                         username="fixture",
                         token_id=10,
@@ -95,7 +97,9 @@ class UsageSQLTest(unittest.TestCase):
                         quota=100,
                         prompt_tokens=p,
                         completion_tokens=c,
-                        other=json.dumps(other),
+                        other=json.dumps(
+                            {**other, "model_ratio": 2 if index == 1 else 4}
+                        ),
                         type=2,
                         group="auto",
                     )
@@ -132,7 +136,14 @@ class UsageSQLTest(unittest.TestCase):
             self.assertEqual(row["raw_input_tokens"], p * 3)
             self.assertEqual(row["output_tokens"], c * 3)
             self.assertEqual(row["total_tokens"], total * 3)
-            self.assertEqual(float(row["group_ratio"]), 3.4)
+            self.assertEqual(float(row["group_ratio"]), 3)
+            self.assertEqual(
+                {
+                    (b["latest_id"], b["price_snapshot"]["model_ratio"])
+                    for b in row["tier_usage"]
+                },
+                {(1, "2"), (2, "4"), (3, "4")},
+            )
             self.assertEqual(
                 {Decimal(b["group_ratio"]) for b in row["tier_usage"]},
                 {Decimal("3"), Decimal("3.4")},
@@ -164,7 +175,7 @@ class UsageSQLTest(unittest.TestCase):
                 quota bigint, prompt_tokens bigint, completion_tokens bigint, other text,
                 type int, "group" text)
         ), source AS MATERIALIZED ("""
-        query = SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
+        query = SITE_USAGE_SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -177,6 +188,7 @@ class UsageSQLTest(unittest.TestCase):
                     start=0,
                     end=10,
                     by_token=True,
+                    quota_per_unit=Decimal("1000000"),
                     token_ids=None,
                     groups=None,
                 ),
@@ -188,6 +200,7 @@ class UsageSQLTest(unittest.TestCase):
                     start=0,
                     end=10,
                     by_token=False,
+                    quota_per_unit=Decimal("1000000"),
                     token_ids=None,
                     groups=None,
                 ),
@@ -197,6 +210,9 @@ class UsageSQLTest(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["token_id"], 0)
         self.assertEqual(merged[0]["total_tokens"], 300)
+        self.assertEqual([row["amount"] for row in split], [Decimal("0.5")] * 2)
+        self.assertEqual(merged[0]["amount"], 1)
+        self.assertEqual(Decimal(merged[0]["tier_usage"][0]["amount"]), 1)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from database import MonitorTestCase
-from new_api_cockpit import balance, notifications
+from new_api_cockpit import balance, notifications, ledger_money
 from new_api_cockpit.notification_channels import (
     feishu_app,
     dingtalk_webhook,
@@ -66,6 +66,19 @@ class NotificationDatabaseTest(MonitorTestCase):
         self.enterContext(
             patch.dict(
                 os.environ, NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode()
+            )
+        )
+        self.ledger = self.enterContext(
+            patch.object(
+                ledger_money,
+                "load",
+                return_value=ledger_money.LedgerMoney.from_options(
+                    {
+                        "USDExchangeRate": "6.8",
+                        "general_setting.quota_display_type": "CNY",
+                        "SystemName": "Fixture gateway",
+                    }
+                ),
             )
         )
         self.enterContext(
@@ -259,6 +272,8 @@ class NotificationDatabaseTest(MonitorTestCase):
             for send in (feishu_send, ding_send, email_send, wecom_send):
                 send.assert_called_once()
                 self.assertIn("余额不足报警", send.call_args.args[2])
+                self.assertIn("剩余额度：¥-13.60", send.call_args.args[2])
+            self.ledger.assert_called_once_with()
         self.assertEqual(
             notifications.snapshot("dingtalk_webhook")["last_error"], "fixture failure"
         )

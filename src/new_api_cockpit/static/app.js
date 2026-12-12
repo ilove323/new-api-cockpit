@@ -2,8 +2,6 @@
 const $ = id => document.getElementById(id);
 let snapshot = null;
 let tokenSnapshot = null;
-let tokenOptions = [];
-let groupOptions = [];
 let filteredSelectionSnapshot = null;
 let detailMode = 'summary';
 let modelMode = 'model';
@@ -25,30 +23,50 @@ function number(n,digits=6){
   return numberFormats.get(digits).format(Number(n));
 }
 // Presentation only: never round the source values used by calculations or tooltips.
-const moneyFormat = new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
-function tableMoney(n){
-  const value=window.CockpitReportCurrency.convert(n);
-  return value===null?'—':moneyFormat.format(value);
+const currency=window.CockpitReportCurrency;
+const tableMoney=value=>currency.format(value,'detail',false);
+const detailAmounts=new Map();
+function updateSummaryAmount(){
+  const card=$('amount');
+  card.textContent=currency.format(card.dataset.usd,'summary');
 }
-function rmbMoney(n){
-  const value=window.CockpitReportCurrency.convert(n,'CNY');
-  return value===null?'—':'¥ '+moneyFormat.format(value);
+function updateRankingAmounts(){
+  for(const node of $('chart').querySelectorAll('[data-usd]')){
+    node.textContent=currency.format(node.dataset.usd,ranking);
+  }
 }
-function updateDetailCurrency(){
-  const currency=window.CockpitReportCurrency;
-  document.querySelectorAll('[data-detail-currency]').forEach(button=>{
-    button.setAttribute('aria-pressed',String(button.dataset.detailCurrency===currency.currency));
-    button.disabled=button.dataset.detailCurrency==='CNY'&&currency.rate===null;
-  });
+const syncSummary=currency.bind('summary',updateSummaryAmount);
+const syncRanking=currency.bind('ranking',updateRankingAmounts,()=>ranking);
+const syncDetail=currency.bind('detail',()=>{
+  hideMoneyTooltip();
+  updateDetailUnit();
+  // Rates and unit prices recur across many rows. Only touch changed text;
+  // retain the original cells, focus, selection and lazy detail bindings.
+  const formatted=new Map();
+  for(const [cell,value] of detailAmounts){
+    let text=formatted.get(value);
+    if(text===undefined){text=tableMoney(value);formatted.set(value,text);}
+    if(cell.firstChild?.nodeType===3){
+      if(cell.firstChild.data!==text)cell.firstChild.data=text;
+    }else cell.textContent=text;
+  }
+});
+function updateDetailUnit(){
   $('usage-price-unit').textContent=`价格：${currency.unit} / 百万 Token；金额：${currency.unit}`;
-  $('usage-exchange-rate').textContent=currency.rate===null?'站点汇率不可用；可查看 USD，RMB 导出不可用':
+}
+function updateCurrencies(settings){
+  currency.configure(settings);
+  syncSummary();syncDetail();updateDetailUnit();
+  $('usage-exchange-rate').textContent=currency.rate===null?'站点汇率不可用，当前显示 USD，无法导出 RMB。':
     `1 USD = ${number(currency.rate,9)} RMB（${currency.source==='new_api_default'?'New API 默认汇率':'站点汇率'}）`;
 }
 
-function priceDisplay(row,key){
-  return !(row.pricing_buckets||row.has_pricing_buckets)&&row.pricing_mode==='expression'&&!(row.price_tiers?.length||row.price_tier_count)?'无法拆分':tableMoney(row[key]);
-}
 const cell = (tr, value, cls='', column='') => {const td=document.createElement('td');td.textContent=value;td.className=cls;if(column)td.dataset.column=column;tr.append(td);return td;};
+function moneyCell(tr,key,value,cls=''){
+  const td=cell(tr,tableMoney(value),cls,key);
+  if(value!=null)detailAmounts.set(td,value);
+  return td;
+}
 const userCell = (tr,row) => {
   const td=cell(tr,row.username,'username','username');
   if(row.display_name){const name=document.createElement('span');name.className='display-name';name.textContent=row.display_name;td.append(name);}
@@ -180,13 +198,13 @@ function populateFilter(id,placeholder,values,label,change=()=>{if(snapshot)rend
   });
   updateFilterSummary(id,placeholder);
 }
-function populateTokenFilter(){
+function populateTokenFilter(tokenOptions){
   const counts=new Map();
   tokenOptions.forEach(row=>counts.set(row.token_name,(counts.get(row.token_name)||0)+1));
   const labels=new Map(tokenOptions.map(row=>[String(row.token_id),counts.get(row.token_name)>1?`${row.token_name}（ID ${row.token_id}）`:row.token_name]));
   populateFilter('token','全部令牌',[...labels.keys()].sort((a,b)=>labels.get(a).localeCompare(labels.get(b))),value=>labels.get(value),refreshSelection);
 }
-function populateGroupFilter(){
+function populateGroupFilter(groupOptions){
   populateFilter('group','全部分组',groupOptions.map(row=>row.group_name),value=>value||'未分组',refreshSelection);
 }
 // Optional table columns never change Excel exports.
@@ -194,7 +212,8 @@ function optionalCells(tr,row){
   const read=Number(row.cache_read_tokens),denominator=Number(row.input_tokens)+read;
   cell(tr,row.cache_read_tokens!==null&&row.input_tokens!==null&&denominator>0?number(read/denominator*100,2)+'%':'—','','cache_hit_rate');
   const tokens=Number(row.total_tokens);
-  cell(tr,tokens>0?tableMoney(Number(row.amount)/tokens*1000000):'—','','amount_per_million');
+  const perMillion=tokens>0?Number(row.amount)/tokens*1000000:null;
+  moneyCell(tr,'amount_per_million',perMillion);
   const lines=Object.entries(row.failure_codes||{}).map(([code,count])=>`${code} ${number(count,0)}次`);
   cell(tr,lines.length?lines.join('\n'):'—','failure-requests','failure_requests');
 }
@@ -209,7 +228,8 @@ function sumRows(data) {
 }
 function renderSummary(data) {
   const total=sumRows(data);
-  $('amount').textContent=rmbMoney(total.amount);
+  $('amount').dataset.usd=String(total.amount);
+  updateSummaryAmount();
   tokenFields.forEach(k=>$(k).textContent=number(total[k],0));
   const seconds=Number(snapshot.totals.duration_seconds);
   $('tpm').textContent=number(total.total_tokens===null?null:total.total_tokens*60/seconds,2);
@@ -218,6 +238,7 @@ function renderSummary(data) {
 }
 function renderDetails(data=selectedRows()) {
   hideMoneyTooltip();
+  detailAmounts.clear();
   const total=sumRows(data);
   const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds();
   rows.replaceChildren();totals.replaceChildren();
@@ -229,10 +250,14 @@ function renderDetails(data=selectedRows()) {
     }
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
     cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name,'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
+    const unsplit=r.pricing_mode==='expression'&&!(r.pricing_buckets||r.has_pricing_buckets||r.price_tiers?.length||r.price_tier_count);
     for(const key of numericDetailColumns){
-      const price=priceFields.includes(key);
-      const td=cell(tr,price?priceDisplay(r,key):key==='amount'?tableMoney(r[key]):number(r[key],tokenFields.includes(key)?0:6),price?'price-breakdown':'',key);
-      if(key==='amount')bindMoneyTooltip(td,()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
+      if(priceFields.includes(key)){
+        if(unsplit)cell(tr,'无法拆分','price-breakdown',key);
+        else moneyCell(tr,key,r[key],'price-breakdown');
+      }else if(key==='amount'){
+        bindMoneyTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
+      }else cell(tr,number(r[key],tokenFields.includes(key)?0:6),'',key);
     }
     optionalCells(tr,r);
     logsCell(tr,r,bounds);
@@ -241,7 +266,8 @@ function renderDetails(data=selectedRows()) {
   if(!data.length){const tr=document.createElement('tr');cell(tr,failureMode()?'该时间范围内暂无消费或失败请求':'该时间范围内暂无消费记录','empty').colSpan=visibleColumnCount();rows.append(tr);}
   const tr=document.createElement('tr');cell(tr,'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.forEach(k=>cell(tr,number(total[k],0),'',k));
   for(const key of modelSummaryColumns)cell(tr,'','',key);
-  bindMoneyTooltip(cell(tr,tableMoney(total.amount),'','amount'),()=>totalMoneyFormula(data,total.amount));
+  const totalCell=moneyCell(tr,'amount',total.amount);
+  bindMoneyTooltip(totalCell,()=>totalMoneyFormula(data,total.amount));
   optionalCells(tr,total);
   cell(tr,'','','logs');
   totals.append(tr);
@@ -290,21 +316,32 @@ async function loadTokenDetails(){
   const result=await response.json();Scope.guard(ticket);
   if(expected===snapshot)tokenSnapshot=result;
 }
-async function loadTokenOptions(){
-  const ticket=Scope.epoch;
-  const expected=snapshot,params=reportParams();
-  const response=await Scope.request('/cockpit/api/statistics/usage/tokens?'+params);
-  if(!response.ok){let msg='令牌列表查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  if(expected===snapshot)tokenOptions=result.rows;
+// Start these reads with the report, using the same immutable query parameters.
+// No option request can reject unobserved if the main report fails first.
+async function fetchOptions(path,params){
+  try{
+    const response=await Scope.request('/cockpit/api/statistics/usage/'+path+'?'+params);
+    if(response.ok){
+      const result=await response.json();
+      if(Array.isArray(result.rows))return result.rows;
+    }
+  }catch{/* Aborted ledgers and failed reads are handled by the owning snapshot. */}
+  return null;
 }
-async function loadGroupOptions(){
-  const ticket=Scope.epoch;
-  const expected=snapshot,params=reportParams();
-  const response=await Scope.request('/cockpit/api/statistics/usage/groups?'+params);
-  if(!response.ok){let msg='分组列表查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  if(expected===snapshot)groupOptions=result.rows;
+function attachOptions(id,promise,populate,report,ticket){
+  const options=$(id+'-options');
+  options.replaceChildren();
+  options.textContent='正在加载…';
+  options.setAttribute('aria-busy','true');
+  promise.then(rows=>{
+    if(ticket!==Scope.epoch||snapshot!==report)return;
+    options.setAttribute('aria-busy','false');
+    if(rows===null){
+      options.textContent='加载失败，请重新查询。';
+      return;
+    }
+    populate(rows);
+  });
 }
 async function loadFilteredSelection(){
   const ticket=Scope.epoch;
@@ -345,12 +382,6 @@ document.querySelectorAll('[data-detail-mode]').forEach(button=>button.addEventL
   catch(error){if(ticket!==Scope.epoch)return;setDetailMode('summary');renderDetails();$('status').className='error';$('status').textContent=error.message;}
   finally{if(ticket===Scope.epoch)document.querySelectorAll('[data-detail-mode]').forEach(item=>item.disabled=false);}
 }));
-document.querySelectorAll('[data-detail-currency]').forEach(button=>button.addEventListener('click',()=>{
-  if(window.CockpitReportCurrency.select(button.dataset.detailCurrency)){
-    updateDetailCurrency();
-    if(snapshot)renderDetails();
-  }
-}));
 document.querySelectorAll('[data-model-mode]').forEach(button=>button.addEventListener('click',()=>{
   const mode=button.dataset.modelMode;
   if(mode===modelMode)return;
@@ -359,6 +390,7 @@ document.querySelectorAll('[data-model-mode]').forEach(button=>button.addEventLi
   else applyColumnVisibility();
 }));
 function render() {
+  updateCurrencies(snapshot.currency_display);
   // Failure-only dimensions belong to the optional detail column, not usage metrics/rankings.
   const data=snapshot.rows.filter(row=>!failureOnly(row));
   renderSummary(data);
@@ -366,6 +398,8 @@ function render() {
   return renderRanking(data);
 }
 function renderRanking(data) {
+  $('ranking-currency').hidden=ranking==='user_tokens';
+  syncRanking();
   if(ranking==='channel_flow')return window.CockpitChannelFlow.show($('chart'),{start:snapshot.start,end:snapshot.end});
   window.CockpitChannelFlow?.hide();
   $('chart').setAttribute('aria-busy','false');
@@ -381,7 +415,10 @@ function renderRanking(data) {
     const row=document.createElement('div');row.className='bar-row';
     const label=document.createElement('span');label.className='bar-label';label.textContent=`${++rank}. ${model}`;label.title=model;
     const track=document.createElement('div');track.className='bar-track';const bar=document.createElement('div');bar.className='bar';bar.style.width=`${(amount||0)/max*100}%`;track.append(bar);
-    const val=document.createElement('span');val.className='bar-value';val.textContent=tokens?number(amount,0)+' Token':rmbMoney(amount);row.append(label,track,val);$('chart').append(row);
+    const val=document.createElement('span');val.className='bar-value';
+    if(!tokens)val.dataset.usd=String(amount);
+    val.textContent=tokens?number(amount,0)+' Token':currency.format(amount,ranking);
+    row.append(label,track,val);$('chart').append(row);
   }
 }
 function rankingsForSelection(data,type){
@@ -398,7 +435,7 @@ tabs.forEach((tab,i)=>{
     if(ranking!=='channel_flow')window.CockpitChannelFlow?.hide();
     if(snapshot){
       if(ranking==='channel_flow'&&$('submit').disabled){$('chart').textContent='正在查询…';return;}
-      return render();
+      return renderRanking(snapshot.rows.filter(row=>!failureOnly(row)));
     }
   });
   tab.addEventListener('keydown',event=>{
@@ -421,20 +458,35 @@ async function query(event,range){
   const params=new URLSearchParams(range||{start:$('start').value,end:$('end').value});
   if(includeFailures)params.set('include_failures','1');
   try{
-    const response=await Scope.request('/cockpit/api/statistics/usage?'+params+'&details=lazy');
+    const report=Scope.request('/cockpit/api/statistics/usage?'+params+'&details=lazy');
+    const tokens=fetchOptions('tokens',params),groups=fetchOptions('groups',params);
+    const response=await report;
     if(!response.ok){let msg='查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-    const result=await response.json();Scope.guard(ticket);snapshot=result;window.CockpitReportCurrency.configure(result.currency_display);updateDetailCurrency();snapshotIncludesFailures=includeFailures;tokenSnapshot=null;filteredSelectionSnapshot=null;tokenOptions=[];groupOptions=[];
+    const result=await response.json();Scope.guard(ticket);
+    // An active filter must be reconciled before displaying a different
+    // interval. Never silently replace a filtered table with unfiltered data.
+    const selected=selectedFilterValues('token').size||selectedFilterValues('group').size;
+    if(selected){
+      const [tokenRows,groupRows]=await Promise.all([tokens,groups]);
+      Scope.guard(ticket);
+      if(!tokenRows||!groupRows)throw new Error('筛选项加载失败，请重新查询。');
+      populateTokenFilter(tokenRows);populateGroupFilter(groupRows);
+    }
+    snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;filteredSelectionSnapshot=null;
+    if(!selected){
+      attachOptions('token',tokens,populateTokenFilter,result,ticket);
+      attachOptions('group',groups,populateGroupFilter,result,ticket);
+    }
     const userNames=[...new Set(snapshot.rows.map(r=>r.username))].sort();
     const displayNames=new Map(snapshot.rows.map(r=>[r.username,r.display_name]));
     populateFilter('user','全部用户',userNames,name=>displayNames.get(name)?`${name}（${displayNames.get(name)}）`:name);
     populateFilter('model','全部模型',[...new Set(snapshot.rows.map(r=>r.model_name))].sort(),name=>name);
-    await Promise.all([loadTokenOptions(),loadGroupOptions()]);Scope.guard(ticket);populateTokenFilter();populateGroupFilter();
     if(selectedFilterValues('token').size||selectedFilterValues('group').size)await loadFilteredSelection();
     else if(detailMode==='token')await loadTokenDetails();
-    Scope.guard(ticket);$('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';render();$('export').disabled=false;
+    Scope.guard(ticket);$('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';render();$('export').disabled=currency.rate===null;
   }catch(error){
     if(ticket!==Scope.epoch)return;
-    if(snapshot){$('column-failure-requests').checked=snapshotIncludesFailures;saveVisibleColumns();renderDetails();if(ranking==='channel_flow')renderRanking(snapshot.rows);$('export').disabled=false;}
+    if(snapshot){$('column-failure-requests').checked=snapshotIncludesFailures;saveVisibleColumns();render();$('export').disabled=currency.rate===null;}
     $('status').className='error';$('status').textContent=error.message;
   }
   finally{if(ticket===Scope.epoch){$('submit').disabled=false;$('column-failure-requests').disabled=false;document.querySelectorAll('[data-preset]').forEach(b=>b.disabled=false);}}
@@ -457,11 +509,12 @@ document.querySelectorAll('[data-column-toggle]').forEach(input=>input.addEventL
 }));
 $('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged();});
 $('export').addEventListener('click',async()=>{if(!snapshot)return;try{await window.CockpitAuth?.ensure();if(snapshot)window.location.assign(Scope.url('/cockpit/api/statistics/export?'+new URLSearchParams({start:snapshot.start,end:snapshot.end})));}catch(error){$('status').className='error';$('status').textContent=error.message;}});
-loadVisibleColumns();applyColumnVisibility();updateDetailCurrency();
+loadVisibleColumns();applyColumnVisibility();
 // Reset every ledger-dependent view before starting requests for the next ledger.
 window.addEventListener('scopechange',()=>{
   hideMoneyTooltip();
-  snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;tokenOptions=[];groupOptions=[];
+  detailAmounts.clear();delete $('amount').dataset.usd;
+  snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;
   for(const key of ['user','model','token','group'])populateFilter(key,{user:'全部用户',model:'全部模型',token:'全部令牌',group:'全部分组'}[key],[],x=>x);
   for(const id of ['rows','totals','chart'])$(id).replaceChildren();
   document.querySelectorAll('.metrics strong').forEach(el=>el.textContent='—');
@@ -470,4 +523,7 @@ window.addEventListener('scopechange',()=>{
   query();
 });
 $('export').disabled=true;
-window.addEventListener('DOMContentLoaded',()=>Scope.init(),{once:true});
+// A deferred script already has a complete DOM. Start the ledger read now;
+// scopechange is dispatched asynchronously after the remaining handlers bind.
+if(document.readyState==='interactive'||document.readyState==='complete')Scope.init();
+else window.addEventListener('DOMContentLoaded',()=>Scope.init(),{once:true});

@@ -48,13 +48,83 @@ def choice(*values):
 BOOL = {"type": "boolean"}
 MONEY = text("元；十进制字符串，API 不按表格的两位小数截断。", examples=["100.00"])
 REPORT_MONEY = text(
-    "原始 USD 账面金额；RMB 展示及导出按 currency_display 的站点汇率换算。",
+    "原始 USD 账面金额；RMB 展示按 currency_display 的站点汇率换算。",
     examples=["1.25"],
 )
+LEGACY_QUOTA = text(
+    "兼容字段：原始额度除以固定值 500000，不是按站点汇率换算的人民币。",
+    examples=["100"],
+)
+CURRENCY_DISPLAY = obj(
+    {
+        "base_currency": {"const": "USD", "type": "string"},
+        "default_currency": choice("USD", "CNY"),
+        "quota_per_unit": text("本站每美元对应的额度数。", examples=["500000"]),
+        "usd_cny_rate": {"type": ["string", "null"]},
+        "rate_source": choice("USDExchangeRate", "new_api_default"),
+    },
+    description="跟随站点显示币种，CNY 对应 RMB，其他展示类型按 USD。网页局部切换不改变 API 返回的 USD 金额。",
+)
 AMOUNT = {
-    **MONEY,
-    "description": "每人金额；0 < 金额 <= 1000000000，须精确换算为整数 quota。",
+    **LEGACY_QUOTA,
+    "description": "旧接口输入，1 对应 500000 额度，须精确换算为整数。不能与 amount/currency 混用。",
 }
+QUOTE = obj(
+    {
+        "quota_per_unit": text("每美元额度。"),
+        "usd_cny_rate": {"type": ["string", "null"]},
+    },
+    ("quota_per_unit", "usd_cny_rate"),
+    description="预览或列表读取时的站点配置，不是执行凭据。服务端核对后按最新配置计算。",
+)
+INPUT_MONEY = {
+    "amount": text(
+        "每人或每个 KEY 的十进制金额；CNY 表示人民币。", examples=["100.00"]
+    ),
+    "currency": choice("USD", "CNY"),
+    "amount_yuan": AMOUNT,
+}
+PREVIEW_QUOTE = {
+    **QUOTE,
+    "properties": {
+        **QUOTE["properties"],
+        "check": text(
+            "原样提交，用于核对本次预览的管理员、名单、方向、金额和换算设置。"
+        ),
+    },
+    "required": [*QUOTE["required"], "check"],
+}
+RESULT_MONEY = {**INPUT_MONEY, "amount_units": integer(), "quote": QUOTE}
+
+
+def money_variants(*, confirm=False):
+    return [
+        {
+            "required": ["amount_yuan"],
+            "not": {
+                "anyOf": [{"required": [k]} for k in ("amount", "currency", "quote")]
+            },
+        },
+        {
+            "required": ["amount", "currency"] + (["quote"] if confirm else []),
+            "not": {"required": ["amount_yuan"]},
+        },
+    ]
+
+
+def quota_request(*, confirm=False):
+    return obj(
+        {
+            "user_ids": ID_LIST,
+            "mode": choice("add", "subtract"),
+            **INPUT_MONEY,
+            **({"quote": PREVIEW_QUOTE} if confirm else {}),
+        },
+        ("user_ids", "mode"),
+        oneOf=money_variants(confirm=confirm),
+    )
+
+
 NULL_MONEY = {**MONEY, "type": ["string", "null"]}
 NULL_COUNT = {"type": ["integer", "null"], "minimum": 0}
 TIME = text("ISO 8601 时间，含时区。", format="date-time")
@@ -119,6 +189,35 @@ USER_MODEL = [
 ]
 
 
+def ledger_amounts(*keys):
+    amounts = obj({key: {"type": ["string", "null"]} for key in keys})
+    return obj(
+        {"USD": amounts, "CNY": amounts},
+        ("USD",),
+        description="按当前配置换算的十进制金额。汇率无效时不提供 CNY。",
+    )
+
+
+LEDGER_INPUT = {
+    "oneOf": [
+        {"type": "null", "description": "保留未编辑的原值。"},
+        obj(
+            {
+                "amount": text("非负，最多两位小数，上限 999999999999。"),
+                "currency": choice("USD", "CNY"),
+            },
+            ("amount", "currency"),
+        ),
+    ]
+}
+LEDGER_SETTINGS = {
+    "enabled": BOOL,
+    "version": integer(1),
+    "start_month": text("1970-01 至本月。", pattern=r"^\d{4}-\d{2}$"),
+}
+LEDGER_KEYS = (*LEDGER_SETTINGS, "budget", "threshold")
+
+
 SCHEMAS = {
     "Error": obj(
         {"error": text(), "code": text(), "login_url": text(), "uncertain": BOOL},
@@ -138,12 +237,12 @@ SCHEMAS = {
             "data": obj(
                 {
                     "site": text(),
-                    "currency": text(examples=["CNY"]),
+                    "currency": choice("CNY", "USD"),
                     "scope": ref("Scope"),
                     **{
                         key: {
                             "type": "number",
-                            "description": "金额，元；保留实际精度。",
+                            "description": "按本次 currency 返回的金额。",
                         }
                         for key in (
                             "total_quota",
@@ -157,6 +256,7 @@ SCHEMAS = {
                 },
                 (
                     "site",
+                    "currency",
                     "total_quota",
                     "used_quota",
                     "remaining_quota",
@@ -172,7 +272,7 @@ SCHEMAS = {
             "has_alert": BOOL,
             "alert": {
                 "type": ["object", "null"],
-                "description": "当前报警；无报警为 null。",
+                "description": "当前报警；无报警为 null。按站点 currency（USD 或 CNY）返回金额。",
             },
         }
     ),
@@ -236,48 +336,85 @@ SCHEMAS = {
                 description="model_amount、user_tokens、user_amount 排名。"
             ),
             "updated_at": TIME,
-            "currency_display": obj(
-                {
-                    "base_currency": {"const": "USD", "type": "string"},
-                    "default_currency": {"const": "CNY", "type": "string"},
-                    "usd_cny_rate": {"type": ["string", "null"]},
-                    "rate_source": choice("USDExchangeRate", "new_api_default"),
-                },
-                description="主用量接口与日志查询在同一源库快照读取汇率；网页默认 RMB、Excel 固定 RMB，原始 API 数值不转换。",
-            ),
+            "currency_display": CURRENCY_DISPLAY,
         }
     ),
-    "Settings": obj(
-        {
-            "enabled": BOOL,
-            "budget": {
-                **MONEY,
-                "description": "非负，最多两位小数，最大 999999999999。",
-            },
-            "threshold": MONEY,
-            "start_month": text("1970-01 至本月。", pattern=r"^\d{4}-\d{2}$"),
-            "version": integer(1),
-        },
-        ("enabled", "budget", "threshold", "start_month", "version"),
-    ),
+    "Settings": {
+        "oneOf": [
+            obj(
+                {
+                    **LEDGER_SETTINGS,
+                    "budget": LEDGER_INPUT,
+                    "threshold": LEDGER_INPUT,
+                    "quote": QUOTE,
+                },
+                (*LEDGER_KEYS, "quote"),
+            ),
+            obj(
+                {**LEDGER_SETTINGS, "budget": LEGACY_QUOTA, "threshold": LEGACY_QUOTA},
+                LEDGER_KEYS,
+                **{"not": {"required": ["quote"]}},
+                description="无 quote 时两项均为原账本单位。",
+            ),
+        ]
+    },
     "BalanceStatus": obj(
         {
             "configured": BOOL,
             "scope": ref("Scope"),
-            "settings": ref("Settings"),
+            "currency_display": CURRENCY_DISPLAY,
+            "settings": obj(
+                {
+                    "enabled": BOOL,
+                    "version": integer(1),
+                    "start_month": text(format="date"),
+                    "budget": LEGACY_QUOTA,
+                    "threshold": LEGACY_QUOTA,
+                    "amounts": ledger_amounts("budget", "threshold"),
+                }
+            ),
             "state": {
                 "type": ["object", "null"],
-                "description": "最近检查的本月、已归档消费、余额、截止时间及错误。",
+                "properties": {
+                    "amounts": ledger_amounts(
+                        "current_amount", "archived_amount", "spent", "remaining"
+                    )
+                },
+                "description": "最近检查的本月、已归档消费、累计消费、余额、截止时间及错误。",
             },
-            "months": array(obj({"month": text(), "amount": MONEY})),
-            "alerts": array(obj()),
+            "months": array(
+                obj(
+                    {
+                        "month": text(),
+                        "amount": LEGACY_QUOTA,
+                        "amounts": ledger_amounts("amount"),
+                    }
+                )
+            ),
+            "alerts": array(
+                obj(
+                    {
+                        "amounts": ledger_amounts(
+                            "budget", "spent", "remaining", "threshold"
+                        )
+                    }
+                )
+            ),
             "valid": BOOL,
             "stale": BOOL,
         },
         ("configured",),
     ),
     "HistoryRow": obj(
-        {"month": text(), "before": MONEY, "after": MONEY}, ("month", "before", "after")
+        {
+            "month": text(),
+            **{
+                k: {**LEGACY_QUOTA, "type": ["string", "null"]}
+                for k in ("before", "after", "difference")
+            },
+            "amounts": ledger_amounts("before", "after", "difference"),
+        },
+        ("month", "before", "after", "difference", "amounts"),
     ),
     "Notification": obj(
         {
@@ -319,10 +456,32 @@ SCHEMAS = {
             "remark": text(),
             "token_count": integer(),
             "quota": {"type": "integer"},
-            "quota_yuan": MONEY,
-            "used_quota_yuan": MONEY,
+            "quota_yuan": LEGACY_QUOTA,
+            "used_quota_yuan": LEGACY_QUOTA,
         }
     ),
+    "UserBalance": {
+        "allOf": [
+            ref("User"),
+            obj(
+                {
+                    "used_quota": {
+                        "type": "integer",
+                        "description": "账户累计已用额度。",
+                    },
+                    "quota_usd": {
+                        **REPORT_MONEY,
+                        "description": "剩余额度（USD），可为负数。",
+                    },
+                    "used_quota_usd": {
+                        **REPORT_MONEY,
+                        "description": "账户累计已用额度（USD）。",
+                    },
+                },
+                ("used_quota", "quota_usd", "used_quota_usd"),
+            ),
+        ]
+    },
     "UserDetail": obj(
         {
             "id": integer(1),
@@ -347,8 +506,11 @@ SCHEMAS = {
             "effective_status": {"type": "integer"},
             "expired_time": {"type": "integer"},
             "remain_quota": {"type": "integer"},
-            "remain_quota_yuan": MONEY,
-            "used_quota_yuan": MONEY,
+            "used_quota": {"type": "integer"},
+            "remain_quota_yuan": LEGACY_QUOTA,
+            "used_quota_yuan": LEGACY_QUOTA,
+            "remain_quota_usd": REPORT_MONEY,
+            "used_quota_usd": REPORT_MONEY,
             "unlimited_quota": BOOL,
             "model_limits_enabled": BOOL,
             "model_limits": text(),
@@ -384,21 +546,43 @@ SCHEMAS = {
             },
         }
     ),
-    "QuotaRequest": obj(
-        {"user_ids": ID_LIST, "mode": choice("add", "subtract"), "amount_yuan": AMOUNT},
-        ("user_ids", "mode", "amount_yuan"),
-    ),
+    "QuotaRequest": quota_request(),
+    "QuotaConfirmation": quota_request(confirm=True),
     "QuotaPreview": obj(
         {
             "mode": choice("add", "subtract"),
-            "amount_yuan": MONEY,
+            **RESULT_MONEY,
+            "quote": PREVIEW_QUOTE,
+            "wave_checks": array(
+                text(),
+                description="超过 5 人时，按原顺序每 5 人一组的校验值。整批提交使用原始 quote。",
+            ),
+            "equivalent_amount": {
+                "type": ["string", "null"],
+                "description": "每人实际额度折算为另一币种的金额，汇率不可用时为 null。",
+            },
+            "equivalent_total_amount": {
+                "type": ["string", "null"],
+                "description": "整批实际增减额度按预览汇率折算的另一币种总额。",
+            },
+            "total_amount": text("所选人数乘每人输入金额。"),
             "users": array(
                 obj(
                     {
                         "id": integer(1),
                         "username": text(),
-                        "before_yuan": MONEY,
-                        "estimated_after_yuan": MONEY,
+                        "before": text("当前余额，按输入币种。"),
+                        "estimated_after": text("按整数增减额度估算，按输入币种。"),
+                        "equivalent_before": {
+                            "type": ["string", "null"],
+                            "description": "另一币种的当前余额。",
+                        },
+                        "equivalent_after": {
+                            "type": ["string", "null"],
+                            "description": "另一币种的预计余额。",
+                        },
+                        "before_yuan": LEGACY_QUOTA,
+                        "estimated_after_yuan": LEGACY_QUOTA,
                     }
                 )
             ),
@@ -408,7 +592,8 @@ SCHEMAS = {
         {
             "operation_id": text(format="uuid"),
             "mode": text(),
-            "amount_yuan": MONEY,
+            **RESULT_MONEY,
+            "stopped_reason": text("批次之间换算设置变化时的停止原因。"),
             "results": array(
                 obj(
                     {
@@ -429,11 +614,12 @@ SCHEMAS = {
             "enabled": BOOL,
             "period": choice("daily", "weekly", "monthly"),
             "operation": choice("add", "subtract"),
-            "amount_yuan": AMOUNT,
+            **INPUT_MONEY,
             "groups": GROUP_LIST,
             "version": integer(1),
         },
-        ("enabled", "period", "operation", "amount_yuan", "groups"),
+        ("enabled", "period", "operation", "groups"),
+        oneOf=money_variants(),
     ),
     "Record": obj(
         {
@@ -862,7 +1048,7 @@ KEY_FIELDS = {
 KEY_ACTION = action_body(
     {
         "create": obj(
-            {**KEY_FIELDS, "amount_yuan": MONEY, "unlimited_quota": BOOL},
+            {**KEY_FIELDS, **INPUT_MONEY, "quote": QUOTE, "unlimited_quota": BOOL},
             ("name",),
             additionalProperties=False,
         ),
@@ -873,7 +1059,8 @@ KEY_ACTION = action_body(
         "quota": obj(
             {
                 "mode": choice("set", "add", "subtract", "unlimited"),
-                "amount_yuan": MONEY,
+                **INPUT_MONEY,
+                "quote": QUOTE,
             },
             ("mode",),
             additionalProperties=False,
@@ -1068,11 +1255,17 @@ def document():
         ("X-Management-Action", "confirm"),
         ("X-Quota-Action", "schedule"),
     )
-    quota_example = {"user_ids": [23], "mode": "add", "amount_yuan": "100.00"}
+    quota_example = {
+        "user_ids": [23],
+        "mode": "add",
+        "amount": "100.00",
+        "currency": "CNY",
+    }
     settings_example = {
         "enabled": True,
-        "budget": "10000.00",
-        "threshold": "2000.00",
+        "budget": {"amount": "6800.00", "currency": "CNY"},
+        "threshold": None,
+        "quote": {"quota_per_unit": "500000", "usd_cny_rate": "6.8"},
         "start_month": "2026-01",
         "version": 1,
     }
@@ -1094,7 +1287,7 @@ def document():
             ref("Balance"),
             params=[SCOPE],
             pat=True,
-            description="每次实时计算，不发送报警；这是上游账本预算，不是个人用户或 KEY 额度。总预算为零时 usage_percent 为 null。",
+            description="每次实时计算，不发送报警；这是上游账本预算，不是个人用户或 KEY 额度。总预算为零时 usage_percent 为 null。金额以返回的 currency 为准，跟随站点。",
         ),
         operation(
             "GET",
@@ -1217,7 +1410,7 @@ def document():
                 }
             ),
             params=DATES,
-            description="仅管理员。按北京时间查询全部 status=1 渠道，不接受账本、用户、模型、令牌或分组筛选。只聚合 type=2 消费日志，金额为 SUM(quota)/500000，不按当前价格重算。用户按 ID 合并，优先显示当前用户名；已删除用户保留日志名。每个用户 percentage 为其消费占所在渠道全部消费的百分比；渠道金额为零时为 null。保留没有消费的启用渠道，不包含已禁用或删除渠道。最多 367 天、10000 条渠道/用户聚合行（含无消费渠道），超过上限返回 503，不返回部分合计。源库只读单次聚合，无额外 New API 调用。",
+            description="仅管理员。按北京时间查询全部 status=1 渠道，不接受账本、用户、模型、令牌或分组筛选。只聚合 type=2 消费日志，USD 金额为 SUM(quota)/QuotaPerUnit，不按当前价格重算。用户按 ID 合并，优先显示当前用户名；已删除用户保留日志名。每个用户 percentage 为其消费占所在渠道全部消费的百分比；渠道金额为零时为 null。保留没有消费的启用渠道，不包含已禁用或删除渠道。最多 367 天、10000 条渠道/用户聚合行（含无消费渠道），超过上限返回 503，不返回部分合计。源库只读单次聚合，无额外 New API 调用。",
         ),
         operation(
             "POST",
@@ -1308,21 +1501,19 @@ def document():
             example=settings_example,
             header=stat,
             effect="write",
-            description="先读取实际 version；可补齐缺失归档。关闭监控会清除本账本报警，不删除费用。",
+            description="从余额状态复制 version 和两项换算配置作为 quote。未编辑的金额传 null。版本或换算配置冲突返回 409。保存可补齐缺失归档。关闭监控会清除本账本报警，不删除费用。",
         ),
         operation(
             "POST",
             "/cockpit/api/statistics/balance/recalculate-history/preview",
-            "预览历史归档重建",
+            "核对历史消费",
             "余额与报警",
             obj(
                 {
                     "rows": array(ref("HistoryRow")),
                     "version": integer(1),
                     "scope_id": integer(1),
-                    "rebuild_scope": text(),
-                    "affects_all_scopes": BOOL,
-                    "warning": text(),
+                    "currency_display": CURRENCY_DISPLAY,
                 }
             ),
             params=[SCOPE],
@@ -1330,28 +1521,20 @@ def document():
             example=settings_example,
             header=stat,
             effect="preview",
-            description="只预览，不覆盖归档；缺日志/低于归档基线返回 409。重建将影响所有账本，必须逐月核对。",
+            description="只读，不保存设置。按当前账本逐月比较，缺失值为 null；全区间缺日志或版本冲突返回 409。",
         ),
         operation(
             "POST",
             "/cockpit/api/statistics/balance/recalculate-history",
-            "确认覆盖历史归档",
+            "覆盖历史归档（暂停）",
             "余额与报警",
-            obj({"recalculated": BOOL, "version": integer(1), "months": integer()}),
-            params=[SCOPE],
-            body=obj(
-                {"settings": ref("Settings"), "preview": array(ref("HistoryRow"))},
-                ("settings", "preview"),
-            ),
-            example={
-                "settings": settings_example,
-                "preview": [
-                    {"month": "2026-01", "before": "120.00", "after": "125.00"}
-                ],
-            },
+            ref("Error"),
+            body=obj(),
+            status=409,
             header=stat,
             effect="write",
-            description="必须使用预览返回的完整 rows 数组。重建所有渠道费用并影响所有账本，会保存设置；版本/数据变化或数据缺失时保留原归档。",
+            testable=False,
+            description="当前仅开放只读核对。写请求返回 409，不修改任何账本或设置。",
         ),
         operation(
             "GET",
@@ -1404,8 +1587,16 @@ def document():
             "/cockpit/api/users",
             "列出用户与配额",
             "用户管理",
-            obj({"rows": array(ref("User"))}),
-            description="所有未删除用户，无分页或服务端状态筛选；status=1 启用、2 禁用。返回不含密码/PAT/KEY。",
+            obj(
+                {
+                    "rows": array(ref("UserBalance")),
+                    "currency_display": CURRENCY_DISPLAY,
+                },
+                ("rows", "currency_display"),
+            ),
+            description="所有未删除用户，无分页或服务端状态筛选；status=1 启用、2 禁用。"
+            "账户余额和累计已用额度按站点每美元额度换算，RMB 展示用 USD 原值乘 usd_cny_rate。"
+            "返回不含密码/PAT/KEY。",
         ),
         operation(
             "GET",
@@ -1454,7 +1645,7 @@ def document():
             example=quota_example,
             header=("X-Quota-Action", "preview"),
             effect="preview",
-            description="不冻结余额、不发起修改，也不进入操作记录；执行前核对用户及每人金额。减少后允许负余额。",
+            description="按本站每美元额度和汇率计算每人整数额度。不冻结余额，不写入。确认时带回 quote；减少后允许负余额。",
         ),
         operation(
             "POST",
@@ -1462,11 +1653,18 @@ def document():
             "执行每人额度增减",
             "用户额度",
             ref("QuotaResult"),
-            body=ref("QuotaRequest"),
-            example=quota_example,
+            body=ref("QuotaConfirmation"),
+            example={
+                **quota_example,
+                "quote": {
+                    "quota_per_unit": "500000",
+                    "usd_cny_rate": "7.3",
+                    "check": "使用本次预览返回的校验值",
+                },
+            },
             header=("X-Quota-Action", "confirm"),
             effect="write",
-            description="通过官方原子增减接口；每组最多 5 人并发，失败/不明确停止后续组。无需提交预览响应，无幂等键，重复执行会重复增减。",
+            description="按每人金额增减，使用预览原样返回的 quote。换算配置变化时返回 409，已部分执行则列出未发起用户。旧 amount_yuan 仍按固定单位执行。每组最多 5 人，禁止重复提交。",
         ),
         operation(
             "GET",
@@ -1476,11 +1674,18 @@ def document():
             obj(
                 {
                     "configured": BOOL,
+                    "currency_display": {
+                        **CURRENCY_DISPLAY,
+                        "type": ["object", "null"],
+                    },
                     "rows": array(
                         obj(
                             {
                                 "id": integer(1),
                                 **SCHEMAS["Schedule"]["properties"],
+                                "amount_units": integer(
+                                    1, description="仅旧规则：每次固定执行的额度。"
+                                ),
                                 "next_run_at": TIME,
                                 "can_edit": BOOL,
                                 "executor_user_id": integer(1),
@@ -1506,7 +1711,8 @@ def document():
                 "enabled": True,
                 "period": "monthly",
                 "operation": "add",
-                "amount_yuan": "100.00",
+                "amount": "100.00",
+                "currency": "CNY",
                 "groups": ["default"],
             },
             header=quota,
@@ -1525,7 +1731,8 @@ def document():
                 "enabled": True,
                 "period": "monthly",
                 "operation": "add",
-                "amount_yuan": "100.00",
+                "amount": "100.00",
+                "currency": "CNY",
                 "groups": ["default"],
                 "version": 1,
             },
@@ -1581,6 +1788,10 @@ def document():
                     "rows": array(
                         {"allOf": [ref("User"), obj({"tokens": array(ref("Key"))})]}
                     ),
+                    "currency_display": {
+                        **CURRENCY_DISPLAY,
+                        "type": ["object", "null"],
+                    },
                     "total": integer(),
                     "total_keys": integer(),
                     "page": integer(1),
@@ -1709,6 +1920,7 @@ def document():
             obj(
                 {
                     "rows": array(ref("Record")),
+                    "default_currency": choice("USD", "CNY"),
                     "next_before": {"type": ["string", "null"]},
                 }
             ),
@@ -1740,6 +1952,7 @@ def document():
                             }
                         )
                     ),
+                    "quote": {**QUOTE, "type": ["object", "null"]},
                     "next_after": {"type": ["integer", "null"]},
                 }
             ),
@@ -1790,6 +2003,9 @@ def document():
             "status": integer(),
             "expired_time": {"type": "integer"},
             "remain_quota": {"type": "integer"},
+            "remain_quota_usd": text(
+                "有限令牌的剩余额度（USD）。不限额或无法换算时不返回。"
+            ),
             "unlimited_quota": BOOL,
             "usable": BOOL,
             "unavailable_reason": text(),
@@ -1800,8 +2016,14 @@ def document():
             "GET",
             "tokens",
             "列出本人令牌选项",
-            obj({"tokens": array(manual_token), "token_manager_path": text()}),
-            "普通用户会话可用；仅本人令牌，最多 2000 个，只返回脱敏 KEY。不读取全站令牌或补建 PAT。",
+            obj(
+                {
+                    "tokens": array(manual_token),
+                    "token_manager_path": text(),
+                    "currency_display": {"oneOf": [CURRENCY_DISPLAY, {"type": "null"}]},
+                }
+            ),
+            "普通用户会话可用；仅本人令牌，最多 2000 个，只返回脱敏 KEY。有限令牌按本站配置显示额度；无有限令牌或换算配置不可用时 currency_display 为 null。",
         ),
         (
             "POST",
@@ -1946,7 +2168,7 @@ def document():
             },
             "sample_insufficient": BOOL,
             "sample_request_ids": array(text()),
-            "amount": MONEY,
+            "amount": REPORT_MONEY,
             "failure_codes": obj(additionalProperties=integer()),
             "pricing_buckets": array(
                 obj(
@@ -1955,11 +2177,15 @@ def document():
                         "group_ratio": {"type": ["string", "null"]},
                         "tier": text(),
                         "request_count": integer(),
-                        "amount": MONEY,
+                        "amount": REPORT_MONEY,
                         "prices": {
                             "type": ["object", "null"],
                             "properties": {
-                                key: NULL_MONEY
+                                key: {
+                                    **REPORT_MONEY,
+                                    "type": ["string", "null"],
+                                    "description": "历史单价（USD / 百万 Token），无法还原时为 null。",
+                                }
                                 for key in (
                                     "input_price",
                                     "output_price",
@@ -1985,6 +2211,7 @@ def document():
             "channel_status": choice("enabled", "all"),
             "rows": array(ref("QualityRow")),
             "totals": ref("QualityRow"),
+            "currency_display": CURRENCY_DISPLAY,
             "top_models": array(
                 obj(
                     {

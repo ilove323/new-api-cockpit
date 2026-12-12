@@ -4,6 +4,7 @@ The reporting application's PostgreSQL connection remains read-only.  Quota
 changes are never implemented by overwriting users.quota in this process.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 import psycopg
 from psycopg.rows import dict_row
 
-from new_api_cockpit import user_pat, operation_records
+from new_api_cockpit import currency_display, user_pat, operation_records
+from new_api_cockpit.money import Adjustment, explicit_amount
 from new_api_cockpit.integrations.new_api.account import NoRedirect
 
 
@@ -32,6 +34,13 @@ class QuotaRequestUncertain(QuotaError):
     """A sent mutation may have committed; never automatically retry it."""
 
 
+class QuoteChanged(QuotaError):
+    """No changes in this batch were dispatched."""
+
+
+QUOTE_CHANGED = "站点汇率或每美元额度已变更或无效，请重新预览未执行的用户。"
+
+
 def connect():
     return psycopg.connect(
         connect_timeout=8,
@@ -41,7 +50,10 @@ def connect():
 
 
 def list_users():
+    """Return account counters and display settings from one read-only snapshot."""
     with connect() as conn:
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        site, display = currency_display.read_site(conn)
         rows = conn.execute(
             """SELECT id,username,COALESCE(display_name,'') AS display_name,
                       COALESCE("group",'') AS user_group,
@@ -49,25 +61,34 @@ def list_users():
                       (SELECT count(*) FROM tokens WHERE user_id=users.id AND deleted_at IS NULL) AS token_count
                FROM users WHERE deleted_at IS NULL ORDER BY id"""
         ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "username": row["username"],
-            "display_name": row["display_name"],
-            "user_group": row["user_group"],
-            "role": row["role"],
-            "status": row["status"],
-            "remark": row.get("remark", ""),
-            "token_count": row.get("token_count", 0),
-            "quota": row["quota"],
-            "quota_yuan": str(Decimal(row["quota"]) / QUOTA_PER_YUAN),
-            "used_quota_yuan": str(Decimal(row["used_quota"]) / QUOTA_PER_YUAN),
-        }
-        for row in rows
-    ]
+    # Keep the public fields explicit even if the query later needs more columns.
+    return {
+        "currency_display": display,
+        "rows": [
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "display_name": row["display_name"],
+                "user_group": row["user_group"],
+                "role": row["role"],
+                "status": row["status"],
+                "remark": row.get("remark", ""),
+                "token_count": row.get("token_count", 0),
+                "quota": row["quota"],
+                "used_quota": row["used_quota"],
+                "quota_usd": str(site.from_quota(row["quota"], "USD")),
+                "used_quota_usd": str(site.from_quota(row["used_quota"], "USD")),
+                # Legacy clients expect the fixed scale, not a site FX conversion.
+                "quota_yuan": str(Decimal(row["quota"]) / QUOTA_PER_YUAN),
+                "used_quota_yuan": str(Decimal(row["used_quota"]) / QUOTA_PER_YUAN),
+            }
+            for row in rows
+        ],
+    }
 
 
 def validate_request(body):
+    """Only the legacy form has a fixed unit count before the site read."""
     if not isinstance(body, dict):
         raise QuotaError("请求体必须是对象。")
     ids = body.get("user_ids")
@@ -80,8 +101,19 @@ def validate_request(body):
     mode = body.get("mode")
     if mode not in ("add", "subtract"):
         raise QuotaError("只允许增加或减少额度，不允许覆盖。")
+    if "amount_units" in body:
+        raise QuotaError("请提交金额和币种，由服务端换算额度。")
+    if explicit_amount(body):
+        if body.get("currency") not in ("USD", "CNY") or "amount" not in body:
+            raise QuotaError("请输入金额并选择 USD 或 CNY。")
+        return ids, mode, None, None
+    return ids, mode, *legacy_amount(body.get("amount_yuan"))
+
+
+def legacy_amount(value):
+    """Compatibility only: old amount_yuan always meant 500000 units per 1."""
     try:
-        raw = str(body.get("amount_yuan", ""))
+        raw = str(value)
         if len(raw) > 128:
             raise ValueError()
         amount = Decimal(raw)
@@ -98,7 +130,38 @@ def validate_request(body):
                 raise ValueError()
     except (DecimalException, ValueError):
         raise QuotaError("请输入有效金额。") from None
-    return ids, mode, int(units), amount
+    return int(units), amount
+
+
+def _preview_check(operator_id, ids, mode, adjustment):
+    """Detect stale form data. Not an authorization token or an idempotency key."""
+    site = adjustment.site
+    # Integer ratios distinguish exact input changes, but not 7.3 versus 7.30.
+    fields = (
+        operator_id,
+        ids,
+        mode,
+        adjustment.amount.as_integer_ratio(),
+        adjustment.currency,
+        adjustment.units,
+        site.quota_per_unit.as_integer_ratio(),
+        site.usd_cny_rate.as_integer_ratio() if adjustment.currency == "CNY" else None,
+    )
+    return hashlib.sha256(
+        json.dumps(fields, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _confirmed_amount(conn, body):
+    if not isinstance(body.get("quote"), dict):
+        raise QuotaError("请先预览并提交预览返回的 quote。")
+    try:
+        site, _ = currency_display.read_site(conn)
+    except ValueError:
+        raise QuoteChanged(QUOTE_CHANGED) from None
+    if not site.matches(body["quote"], body["currency"]):
+        raise QuoteChanged(QUOTE_CHANGED)
+    return Adjustment.parse(body, site)
 
 
 def _operator(conn, username, *, pat_credential=None, require_pat=True):
@@ -149,12 +212,61 @@ def _targets(conn, ids, operator):
 
 def preview(username, body, *, pat_credential=None):
     ids, mode, units, amount = validate_request(body)
+    explicit = units is None
     with connect() as conn:
+        if explicit:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            site, _ = currency_display.read_site(conn)
+            adjustment = Adjustment.parse(body, site)
+            units = adjustment.units
         operator = _operator(
             conn, username, pat_credential=pat_credential, require_pat=False
         )
         targets = _targets(conn, ids, operator)
     delta = units if mode == "add" else -units
+    if explicit:
+        with localcontext(prec=150):
+            total = adjustment.amount * len(ids)
+        price = adjustment.snapshot()
+        price["quote"]["check"] = _preview_check(operator["id"], ids, mode, adjustment)
+        if len(ids) > CONCURRENT_REQUESTS:
+            # The browser posts one wave at a time. Direct API clients may
+            # still confirm the whole list with the original quote.
+            price["wave_checks"] = [
+                _preview_check(
+                    operator["id"], ids[i : i + CONCURRENT_REQUESTS], mode, adjustment
+                )
+                for i in range(0, len(ids), CONCURRENT_REQUESTS)
+            ]
+        other = "CNY" if adjustment.currency == "USD" else "USD"
+
+        def equivalent(quota):
+            return str(site.from_quota(quota, other)) if site.usd_cny_rate else None
+
+        return {
+            **price,
+            "mode": mode,
+            "total_amount": str(total),
+            "equivalent_amount": equivalent(units),
+            "equivalent_total_amount": equivalent(units * len(ids)),
+            "users": [
+                {
+                    "id": uid,
+                    "username": targets[uid]["username"],
+                    "before": str(
+                        site.from_quota(targets[uid]["quota"], adjustment.currency)
+                    ),
+                    "estimated_after": str(
+                        site.from_quota(
+                            targets[uid]["quota"] + delta, adjustment.currency
+                        )
+                    ),
+                    "equivalent_before": equivalent(targets[uid]["quota"]),
+                    "equivalent_after": equivalent(targets[uid]["quota"] + delta),
+                }
+                for uid in ids
+            ],
+        }
     return {
         "mode": mode,
         "amount_yuan": str(amount),
@@ -212,11 +324,31 @@ def _call_manage(operator, user_id, mode, units):
 
 def apply(username, body, *, pat_credential=None):
     ids, mode, units, amount = validate_request(body)
+    explicit = units is None
     with connect() as conn:
+        if explicit:
+            adjustment = _confirmed_amount(conn, body)
+            units = adjustment.units
+            pricing = adjustment.snapshot()
+        else:
+            pricing = {
+                "amount_yuan": str(amount),
+                "quote": currency_display.audit_quote(conn),
+            }
         operator = _operator(conn, username, pat_credential=pat_credential)
+        if explicit and body["quote"].get("check") != _preview_check(
+            operator["id"], ids, mode, adjustment
+        ):
+            raise QuoteChanged("管理员、名单、操作或金额与预览不符，请重新预览。")
         targets = _targets(conn, ids, operator)
     operation_id = operation_records.begin_quota(
-        operator, username, targets, ids, mode, units
+        operator,
+        username,
+        targets,
+        ids,
+        mode,
+        units,
+        pricing=pricing,
     )
 
     def attempt(user_id):
@@ -253,8 +385,18 @@ def apply(username, body, *, pat_credential=None):
         }
 
     results = []
+    stopped = None
     with ThreadPoolExecutor(max_workers=CONCURRENT_REQUESTS) as pool:
         for offset in range(0, len(ids), CONCURRENT_REQUESTS):
+            # The UI submits one wave per request. Direct API callers can also
+            # submit a larger list. Recheck before each subsequent wave.
+            if explicit and offset:
+                try:
+                    with connect() as conn:
+                        _confirmed_amount(conn, body)
+                except (ValueError, psycopg.Error):
+                    stopped = "无法确认原换算配置，请重新预览未执行的用户。"
+                    break
             wave_ids = ids[offset : offset + CONCURRENT_REQUESTS]
             operation_records.start_quota_wave(operation_id, wave_ids)
             wave = list(pool.map(attempt, wave_ids))
@@ -266,7 +408,8 @@ def apply(username, body, *, pat_credential=None):
     return {
         "operation_id": str(operation_id),
         "mode": mode,
-        "amount_yuan": str(amount),
+        **(pricing if explicit else {"amount_yuan": str(amount)}),
+        **({"stopped_reason": stopped} if stopped else {}),
         "results": results,
         "completed": len(results) == len(ids) and all(row["ok"] for row in results),
         "remaining_user_ids": ids[len(results) :],

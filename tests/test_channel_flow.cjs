@@ -1,7 +1,10 @@
 /* Synthetic DOM/API fixtures: no browser account, database or provider calls. */
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
 const create=require('../src/new_api_cockpit/static/channel-flow.js');
+const currencyScript=new vm.Script(fs.readFileSync(require.resolve('../src/new_api_cockpit/static/report-currency.js'),'utf8'));
 
 class Element{
   constructor(tag='div'){this.tag=tag;this.children=[];this.ownText='';this.events={};this.dataset={};this.style={};this.attrs={};}
@@ -28,7 +31,11 @@ const fixture=(bounds=range)=>({...bounds,rows:[
 const find=(parent,cls)=>parent.children.flatMap(el=>[(el.className||'').split(' ').includes(cls)?el:null,...find(el,cls)]).filter(Boolean);
 function harness(){
   const pending=[],calls=[],container=new Element();
-  const flow=create({document,request:(url,options)=>{calls.push({url,options});return new Promise(resolve=>pending.push(resolve));}});
+  const window={};
+  currencyScript.runInNewContext({window});
+  window.CockpitReportCurrency.configure({default_currency:'CNY',usd_cny_rate:'1'});
+  const flow=create({document,formatMoney:value=>window.CockpitReportCurrency.format(value,'channel_flow'),
+    request:(url,options)=>{calls.push({url,options});return new Promise(resolve=>pending.push(resolve));}});
   return {flow,calls,pending,container,respond:(index,data=fixture())=>pending[index]({ok:true,json:async()=>data})};
 }
 
@@ -44,7 +51,8 @@ test('all channel/user amounts and within-channel shares render safely, includin
   assert.deepEqual(users.map(row=>row.dataset.userId),['12','28','36']);
   assert.deepEqual(find(h.container,'bar').map(bar=>bar.style.width),['75%','25%','0%']);
   assert.deepEqual(find(h.container,'channel-flow-percentage').map(el=>el.textContent),['75.00%','25.00%','—']);
-  assert.match(h.container.textContent,/合计 ¥ 2\.00/);
+  assert.equal(find(h.container,'channel-flow-total')[0].textContent,'合计 ¥ 2 · 2 位用户 · 4 次消费请求');
+  assert.deepEqual(find(h.container,'channel-flow-value').map(el=>el.children[0].textContent),['¥ 1.5','¥ 0.5','¥ 0']);
   assert.match(h.container.textContent,/所选时间内暂无消费/);
   assert.match(h.container.textContent,/<script>bad\(\)<\/script>/);
   assert.equal(find(h.container,'bar-label')[0].title,'same-name（#12） · <b>不执行</b>');
@@ -58,7 +66,7 @@ test('pending requests deduplicate and hidden results never replace another rank
   assert.equal(first,second);assert.equal(h.calls.length,1);
   h.flow.hide();h.container.textContent='模型消费';h.respond(0);await first;
   assert.equal(h.container.textContent,'模型消费');
-  await h.flow.show(h.container,range);assert.match(h.container.textContent,/合计 ¥ 2\.00/);
+  await h.flow.show(h.container,range);assert.equal(find(h.container,'channel-flow-channel').length,3);
   assert.equal(h.calls.length,1);
 });
 

@@ -1,44 +1,76 @@
 """Presentation-only USD/RMB conversion; never reprice or write source charges."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
-# New API v1.0.0-rc.47 setting/operation_setting/payment_setting_old.go.
-# Persisted USDExchangeRate always wins; an invalid saved value is not replaced.
-NEW_API_DEFAULT_USD_CNY_RATE = Decimal("7.3")
+from .money import NEW_API_DEFAULT_USD_CNY_RATE, SiteMoney, rate_value
+
+__all__ = [
+    "NEW_API_DEFAULT_USD_CNY_RATE",
+    "rate_value",
+    "site_and_settings",
+    "read_site",
+    "audit_quote",
+    "settings",
+    "rmb_rows",
+]
+
+DISPLAY_OPTIONS = (
+    "general_setting.quota_display_type",
+    "USDExchangeRate",
+    "QuotaPerUnit",
+)
 
 
-def rate_value(raw):
-    try:
-        rate = Decimal(str(raw))
-        if rate.is_finite() and 0 < rate <= 1000000 and float(rate) > 0:
-            return rate
-    except (InvalidOperation, ValueError):
-        pass
-    return None
+def site_and_settings(options):
+    """Use one validated site quote for both conversion and UI metadata."""
+    site = SiteMoney.from_options(options)
+    # New API defaults to USD. Neither TOKENS nor a custom currency is RMB.
+    display = options.get("general_setting.quota_display_type")
+    return site, {
+        "base_currency": "USD",
+        "default_currency": "CNY" if display == "CNY" else "USD",
+        "quota_per_unit": site.quota_per_unit,
+        "usd_cny_rate": site.usd_cny_rate,
+        "rate_source": site.rate_source,
+    }
 
 
 def settings(options):
-    supplied = "USDExchangeRate" in options
-    raw = options.get("USDExchangeRate", NEW_API_DEFAULT_USD_CNY_RATE)
-    rate = rate_value(raw)
-    return {
-        "base_currency": "USD",
-        "default_currency": "CNY",
-        "usd_cny_rate": rate,
-        "rate_source": "USDExchangeRate" if supplied else "new_api_default",
-    }
+    return site_and_settings(options)[1]
+
+
+def read_site(conn):
+    """Read only currency options, on the caller's source connection."""
+    rows = conn.execute(
+        "SELECT key, value FROM options WHERE key = ANY(%s)",
+        (list(DISPLAY_OPTIONS),),
+    ).fetchall()
+    return site_and_settings({row["key"]: row["value"] for row in rows})
+
+
+def audit_quote(conn):
+    """Fixed-unit instructions never depend on an exchange rate."""
+    try:
+        site, _ = read_site(conn)
+    except ValueError:
+        return None
+    return site.quote()
 
 
 def rmb_rows(rows, rate):
     """Copy only exported money fields; tokens, ratios and original DTOs survive."""
-    rate = rate_value(rate)
-    if rate is None:
+    site = SiteMoney(rate_value(rate))
+    if site.usd_cny_rate is None:
         raise ValueError(
             "站点 USDExchangeRate 无效，无法导出 RMB，请先修正汇率。"
         ) from None
 
     def convert(value):
-        return Decimal(str(value)) * rate if value is not None else None
+        if value is None:
+            return None
+        return site.usd_to_cny(
+            value if isinstance(value, Decimal) else Decimal(str(value))
+        )
 
     prices = ("input_price", "output_price", "cache_price", "write_price")
     result = []

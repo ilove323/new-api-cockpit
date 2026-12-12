@@ -57,6 +57,24 @@ def options(model="gpt"):
 
 
 class UsageRowsTest(unittest.TestCase):
+    def test_custom_quota_unit_applies_to_price_buckets_and_broken_metadata_once(self):
+        logs = [record(i, 1) for i in range(1, 5)]
+        for item in logs:
+            item["quota"] = 250000
+        for item in logs[2:]:
+            item["other"] = "broken"
+        rows = decorate(
+            aggregate(logs, True, quota_per_unit=Decimal("1000000")), options()
+        )
+        self.assertEqual(totals(rows)["amount"], 1)
+        self.assertEqual(totals(rows)["request_count"], 4)
+        by_mode = {r["cost_formula"]["mode"]: r for r in rows}
+        good, unknown = by_mode["historical"], by_mode["unknown"]
+        self.assertEqual(good["cost_formula"]["buckets"][0]["actual"], Decimal("0.50"))
+        self.assertEqual(unknown["amount"], Decimal("0.50"))
+        self.assertEqual(unknown["metadata_error_count"], 2)
+        self.assertEqual(good["input_price"], 2)
+
     def test_price_ratio_rows_preserve_log_counters_for_both_model_conventions(self):
         for model in ("gpt", "claude-test"):
             with self.subTest(model=model):

@@ -16,10 +16,12 @@
 .metrics strong { font-size: 24px; font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .metrics > div:first-child { background: var(--ui-accent); border-color: transparent; }
 .metrics > div:first-child strong { color: var(--ui-primary-text); }
-.ranking-tabs, .detail-mode { display: flex; align-items: center; gap: 2px; width: fit-content; padding: 3px; border-radius: 16px; background: var(--ui-muted); }
-.ranking-tabs { margin-bottom: 16px; flex-wrap: wrap; }
-.ranking-tabs button, .detail-mode button { background: transparent; border-color: transparent; color: var(--ui-muted-text); height: 28px; min-height: 28px; padding: 0 10px; border-radius: 13px; font-size: 12px; }
-.ranking-tabs button[aria-selected=true], .detail-mode button[aria-pressed=true] { color: var(--ui-foreground); background: var(--ui-background); box-shadow: 0 1px 3px #00000014; }
+.ranking-heading,.amount-card { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.amount-card > strong { width: 100%; }
+.metrics .amount-card > span { margin: 0; }
+.ranking-heading { margin-bottom: 16px; }
+.ranking-tabs { flex-wrap: wrap; }
+.amount-card .currency-switch { margin-block: -6px; }
 #chart { display: grid; gap: 12px; max-height: 420px; overflow: auto; padding-right: 8px; }
 .bar-row { display: grid; grid-template-columns: minmax(120px,220px) minmax(0,1fr) 200px; align-items: center; gap: 16px; font-size: 14px; }
 .bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -63,6 +65,9 @@
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
   .metrics > div { padding: 12px; }
   .metrics strong { font-size: 20px; }
+  .metrics .amount-card { grid-column: 1 / -1; }
+  .ranking-tabs button { padding-inline: 6px; }
+  .ranking-heading .currency-switch { margin-left: auto; }
   .bar-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 8px; }
   .bar-track { grid-column: 1/-1; grid-row: 2; }
   .bar-value { overflow-wrap: anywhere; }

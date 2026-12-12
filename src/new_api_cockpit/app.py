@@ -28,6 +28,7 @@ from werkzeug.exceptions import HTTPException
 from new_api_cockpit import user_pat, balance
 from new_api_cockpit import pat_permissions
 from new_api_cockpit import scopes as scope_backend
+from new_api_cockpit.statistics_assets import asset_url, statistics_asset
 from new_api_cockpit import notifications
 from new_api_cockpit import quota as quota_backend
 from new_api_cockpit import (
@@ -43,6 +44,7 @@ from new_api_cockpit import (
     manual,
     client_downloads,
     currency_display,
+    ledger_money,
     image_studio,
     image_receipts,
 )
@@ -76,6 +78,10 @@ from new_api_cockpit.auth import (
 )
 
 app = Flask(__name__, static_url_path="/cockpit/static")
+app.add_url_rule(
+    "/cockpit/static/statistics.<any(css,js):ext>", view_func=statistics_asset
+)
+app.jinja_env.globals["statistics_asset_url"] = asset_url
 PAT_ONLY_ENDPOINTS = {"balance_api", "balance_alert_api"}
 # Every other route keeps its administrator requirement, including new routes.
 USER_ENDPOINTS = {
@@ -292,6 +298,7 @@ def authenticate():
             ), 503
     if request.endpoint is None or request.endpoint in {
         "static",
+        "statistics_asset",
         "health",
         "login_page",
     }:
@@ -413,13 +420,14 @@ def headers(response):
         if isinstance(body, dict):
             body["scope"] = scope_context()
             response.set_data(app.json.dumps(body))
-    # Static sources contain no user data. Their names are not fingerprinted,
-    # so require revalidation rather than leaving an old client after upgrades.
-    response.headers["Cache-Control"] = (
-        "public, max-age=0, must-revalidate"
-        if request.endpoint == "static" and response.status_code in {200, 304}
-        else "no-store"
-    )
+    # Only the fingerprinted statistics assets can opt into long caching.
+    if request.endpoint == "static" and response.status_code in {200, 304}:
+        response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    elif request.endpoint != "statistics_asset" or response.status_code not in {
+        200,
+        304,
+    }:
+        response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     if request.endpoint == account_mcp_http.ENDPOINT and response.status_code == 401:
         response.headers["WWW-Authenticate"] = 'Bearer realm="cockpit-account-mcp"'
@@ -548,7 +556,25 @@ def vscode_download():
 
 @app.get("/cockpit/api/manual/tokens")
 def manual_tokens():
-    return jsonify(manual.list_tokens(g.current_user, new_api_credential()))
+    data = manual.list_tokens(g.current_user, new_api_credential())
+    finite = [row for row in data["tokens"] if not row["unlimited_quota"]]
+    data["currency_display"] = None
+    if finite:
+        # Keep ownership and masking in the personal-token provider. One options
+        # query covers the whole list; the tutorial must still work without it.
+        try:
+            with quota_backend.connect() as conn:
+                site, display = currency_display.read_site(conn)
+            amounts = [
+                str(site.from_quota(row["remain_quota"], "USD")) for row in finite
+            ]
+        except (ValueError, psycopg.Error):
+            pass
+        else:
+            data["currency_display"] = display
+            for row, amount in zip(finite, amounts, strict=True):
+                row["remain_quota_usd"] = amount
+    return jsonify(data)
 
 
 def manual_body():
@@ -816,7 +842,7 @@ def users_page():
 
 @app.get("/cockpit/api/users")
 def quota_users():
-    return jsonify(rows=quota_backend.list_users())
+    return jsonify(quota_backend.list_users())
 
 
 @app.post("/cockpit/api/users/quota/preview")
@@ -1248,7 +1274,9 @@ def monitor_write_allowed():
 @app.get("/cockpit/api/statistics/balance/status")
 def balance_status():
     return jsonify(
-        balance.snapshot(live=request.args.get("live") == "1", **scope_kwargs())
+        ledger_money.status(
+            balance.snapshot(live=request.args.get("live") == "1", **scope_kwargs())
+        )
     )
 
 
@@ -1261,16 +1289,27 @@ def balance_api():
     used = state["archived_amount"] + state["current_amount"]
     budget = settings["budget"]
     percent = float((used * 100 / budget).quantize(Decimal("0.01"))) if budget else None
+    ledger = ledger_money.load()
+    values = ledger.amounts(
+        dict(
+            budget=budget,
+            spent=used,
+            remaining=state["remaining"],
+            threshold=settings["threshold"],
+        ),
+        ledger_money.ALERT_FIELDS,
+        ledger.currency,
+    )
     return jsonify(
         code=0,
         data={
-            "site": load_site_name(),
+            "site": ledger.name,
             **({"scope": scope_context()} if "scope_id" in request.args else {}),
-            "currency": "CNY",
-            "total_quota": float(budget),
-            "used_quota": float(used),
-            "remaining_quota": float(state["remaining"]),
-            "alert_threshold": float(settings["threshold"]),
+            "currency": ledger.currency,
+            "total_quota": float(values["budget"]),
+            "used_quota": float(values["spent"]),
+            "remaining_quota": float(values["remaining"]),
+            "alert_threshold": float(values["threshold"]),
             "usage_percent": percent,
             "checked_at": state["checked_at"]
             .astimezone(TZ)
@@ -1326,29 +1365,8 @@ def balance_recalculate_history_preview():
 def balance_recalculate_history():
     if not monitor_write_allowed():
         return jsonify(error="不允许的追溯请求。"), 403
-    payload = request.get_json()
-    if not isinstance(payload, dict):
-        return jsonify(error="历史计费预览无效，请重新预览。"), 400
-    try:
-        result = balance.recalculate_history(
-            payload.get("settings"),
-            payload.get("preview"),
-            g.current_user["username"],
-            **scope_kwargs(),
-        )
-    except balance.SettingsConflict:
-        return jsonify(error="设置已被其他管理员修改，请重新打开设置。"), 409
-    except balance.ArchiveDataMissing:
-        return (
-            jsonify(error="New API 未返回历史消费数据，已取消追溯，原归档保持不变。"),
-            409,
-        )
-    except balance.HistoryPreviewChanged:
-        return (
-            jsonify(error="历史计费数据在预览后发生变化，未写入新费用，请重新预览。"),
-            409,
-        )
-    return jsonify(recalculated=True, **result)
+    # A single-ledger preview cannot authorize replacing every ledger's archive.
+    return jsonify(error="历史计费目前仅供核对，未修改归档或设置。"), 409
 
 
 @app.get("/cockpit/api/statistics/balance/usage-channels")
@@ -1367,7 +1385,14 @@ def balance_check():
         checked = balance.check_once(daily=False, **scope_kwargs())
     except balance.CheckBusy:
         return jsonify(error="其他检查或设置保存正在进行，请稍后再次点击铃铛。"), 409
-    return jsonify(balance.snapshot(live=not checked, **scope_kwargs()))
+    return jsonify(
+        ledger_money.status(balance.snapshot(live=not checked, **scope_kwargs()))
+    )
+
+
+@app.errorhandler(ledger_money.QuoteChanged)
+def balance_quote_changed(exc):
+    return jsonify(error=str(exc), code="BALANCE_QUOTE_CHANGED"), 409
 
 
 @app.errorhandler(ValueError)
@@ -1440,6 +1465,11 @@ def database_error(exc):
             return jsonify(error="查询超过 30 秒，请缩小时间范围后重试。"), 504
         return jsonify(error="查询超过 60 秒，请缩小时间范围后重试。"), 504
     return jsonify(error="数据库查询失败，请检查连接配置与数据库日志。"), 503
+
+
+@app.errorhandler(quota_backend.QuoteChanged)
+def quota_quote_changed(exc):
+    return jsonify(error=str(exc), code="QUOTA_QUOTE_CHANGED"), 409
 
 
 @app.errorhandler(quota_backend.QuotaError)

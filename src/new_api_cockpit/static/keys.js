@@ -2,13 +2,12 @@
   'use strict';
   const states={preview:'待确认',running:'执行中',completed:'全部成功',partial:'部分完成',cancelled:'已取消',sending:'请求中（中断需核对）',success:'成功',failed:'失败',unknown:'结果不明确',conflict:'配置冲突'};
   const tokenStates={1:'启用',2:'禁用',3:'已过期',4:'额度耗尽'};
-  function money(value){if(value===null||value===undefined||value==='')return '—';const n=Number(value);return Number.isFinite(n)?n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}):'—';}
   function groupName(value){return value===''?'跟随用户组':value==='auto'?'自动分组':value||'—';}
   function keywordMatch(label,term){return String(label).toLowerCase().includes(String(term).toLowerCase());}
   function groupChange(group){return {group};}
   function groupChoices(groups){return [...new Set(['','auto',...groups])];}
   function safeHistory(value){const copy={...value};for(const key of ['password','password_confirm','key','access_token'])delete copy[key];return copy;}
-  const helpers={money,groupName,keywordMatch,groupChange,groupChoices,safeHistory};
+  const helpers={groupName,keywordMatch,groupChange,groupChoices,safeHistory};
   if(typeof module!=='undefined'&&module.exports)module.exports=helpers;
   if(typeof document==='undefined')return;
   const $=id=>document.getElementById(id);
@@ -29,7 +28,21 @@
     n.addEventListener('click',()=>Promise.resolve(callback()).catch(e=>status(e.message,true)));return n;
   }
   function cell(tr,value,className){const n=el('td',value,className);tr.append(n);return n;}
-  async function query(){const seq=++queryVersion;try{status('正在读取…');const data=await api('query/grouped',filters());if(seq!==queryVersion)return;rows=data.rows;total=data.total;totalKeys=data.total_keys;render();$('page-info').textContent=`第 ${page} 页 / ${Math.max(1,Math.ceil(total/50))} 页，共 ${total} 个用户 / ${totalKeys} 个 KEY（按用户分页）`;$('page-prev').disabled=page===1;$('page-next').disabled=page*50>=total;selectionLabel();status('列表已更新；KEY 只显示脱敏信息。');}catch(e){if(seq===queryVersion)status(e.message,true);}}
+  const currency=window.CockpitReportCurrency;
+  let settings=null;
+  const keyAmounts=new Map();
+  const syncCurrency=currency.bind('detail',updateAmounts);
+  function updateAmounts(){
+    const suffix=settings?`（${currency.unit}）`:'';
+    const headers=$('management-head').firstChild.children;
+    headers[7].textContent='KEY 剩余额度'+suffix;
+    headers[8].textContent='KEY 已用额度'+suffix;
+    for(const [node,usd] of keyAmounts)node.textContent=settings?currency.format(usd,'detail',false):'—';
+  }
+  async function query(){const seq=++queryVersion;try{status('正在读取…');const data=await api('query/grouped',filters());if(seq!==queryVersion)return;rows=data.rows;total=data.total;totalKeys=data.total_keys;
+    settings=data.currency_display;
+    currency.configure(settings);syncCurrency();$('key-list-currency').hidden=!settings;
+    render();$('page-info').textContent=`第 ${page} 页 / ${Math.max(1,Math.ceil(total/50))} 页，共 ${total} 个用户 / ${totalKeys} 个 KEY（按用户分页）`;$('page-prev').disabled=page===1;$('page-next').disabled=page*50>=total;selectionLabel();status(!settings?'站点每美元额度无效，无法换算 KEY 限额。':currency.rate===null?'站点汇率无效，KEY 限额仅显示 USD。':'列表已更新；KEY 只显示脱敏信息。',!settings);}catch(e){if(seq===queryVersion)status(e.message,true);}}
   const visibleTokens=()=>rows.flatMap(user=>user.tokens);
   function keyGroupPicker(row,user){
     const picker=el('details',undefined,'key-group-picker');
@@ -87,7 +100,8 @@
     owner.append(actions);return owner;
   }
   function render(){
-    const columns=['用户','选择','KEY ID','KEY 名称','KEY','分组','KEY 状态','KEY 剩余额度（元）','KEY 已用额度（元）','到期时间（北京时间）','KEY 操作'];
+    keyAmounts.clear();
+    const columns=['用户','选择','KEY ID','KEY 名称','KEY','分组','KEY 状态','KEY 剩余额度','KEY 已用额度','到期时间（北京时间）','KEY 操作'];
     const head=el('tr');for(const text of columns)head.append(el('th',text));
     const pageKeys=visibleTokens();const checkbox=el('input');checkbox.type='checkbox';checkbox.setAttribute('aria-label','选择本页用户下的 KEY');checkbox.disabled=pageKeys.length===0;checkbox.checked=pageKeys.length>0&&(allFiltered||pageKeys.every(r=>selected.has(r.id)));
     checkbox.addEventListener('change',()=>{allFiltered=false;for(const row of pageKeys){if(checkbox.checked)selected.add(row.id);else selected.delete(row.id);}preview=null;render();selectionLabel();});head.children[1].replaceChildren(checkbox);
@@ -101,20 +115,47 @@
         const n=el('input');n.type='checkbox';n.checked=allFiltered||selected.has(row.id);n.setAttribute('aria-label',`选择 ${user.username} 的 KEY ${row.id}`);
         n.addEventListener('change',()=>{if(allFiltered){allFiltered=false;selected=new Set(visibleTokens().map(r=>r.id));}if(n.checked)selected.add(row.id);else selected.delete(row.id);preview=null;selectionLabel();});cell(tr,'').append(n);
         cell(tr,row.id);cell(tr,row.name);cell(tr,row.masked_key);cell(tr,'','user-group').append(keyGroupPicker(row,user));cell(tr,tokenStates[row.effective_status]||'未知状态',row.effective_status===1?'status-enabled':'status-disabled');
-        cell(tr,row.unlimited_quota?'无限额度':money(row.remain_quota_yuan),'money');cell(tr,money(row.used_quota_yuan),'money');cell(tr,time(row.expired_time,true));
+        if(row.unlimited_quota)cell(tr,'无限额度','money');
+        else keyAmounts.set(cell(tr,'','money'),row.remain_quota_usd);
+        keyAmounts.set(cell(tr,'','money'),row.used_quota_usd);
+        cell(tr,time(row.expired_time,true));
         const actions=cell(tr,'','row-actions');actions.append(actionButton('详情',()=>showTokenInfo(row)),actionButton('编辑',()=>openEdit('token',row.id,'edit')),actionButton('额度',()=>openEdit('token',row.id,'quota')),actionButton('查看 / 复制',()=>reveal(row.id)),actionButton(row.status===2?'启用':'禁用',()=>simpleAction('token',row.id,row.status===2?'enable':'disable')),actionButton('删除',()=>simpleAction('token',row.id,'delete'),true));
         fragment.append(tr);
       });
     }
     if(!rows.length){const tr=el('tr');const empty=cell(tr,'没有符合筛选条件的用户或 KEY。','empty-key');empty.colSpan=columns.length;fragment.append(tr);}
-    $('management-rows').replaceChildren(fragment);
+    $('management-rows').replaceChildren(fragment);updateAmounts();
   }
   function showTokenInfo(row){$('token-info').replaceChildren();for(const [label,value] of [['KEY ID',row.id],['名称',row.name],['所属用户',row.username+'（ID '+row.user_id+'）'],['KEY 分组',groupName(row.token_group)],['创建时间',time(row.created_time,true)],['最近访问时间',time(row.accessed_time,true)],['到期时间',time(row.expired_time,true)],['模型限制',row.model_limits_enabled?row.model_limits||'空列表':'未启用'],['IP 限制',row.allow_ips||'不限制'],['跨组重试',row.cross_group_retry?'开启':'关闭']])$('token-info').append(el('dt',label),el('dd',value));$('token-info-dialog').showModal();}
   function groupPicker(id,groups){const wrap=$(id);wrap.replaceChildren();const search=el('input');search.type='search';search.placeholder='输入关键词筛选选项';search.setAttribute('aria-label','筛选分组选项');wrap.append(search);const labels=[];for(const group of groups){const label=el('label');const input=el('input');input.type='checkbox';input.value=group;label.append(input,el('span',groupName(group)));input.addEventListener('change',()=>{page=1;invalidate();query();});wrap.append(label);labels.push([label,groupName(group)]);}search.addEventListener('input',()=>{for(const [label,name] of labels)label.hidden=!keywordMatch(name,search.value);});}
   function selectOptions(node,values,value,includeInherited=true){node.replaceChildren();for(const name of [...(includeInherited?['','auto']:[]),...values.filter(v=>v!==''&&v!=='auto')]){const option=el('option',groupName(name));option.value=name;node.append(option);}if(value!==undefined){if(!Array.from(node.options).some(o=>o.value===value)){const option=el('option',value+'（当前配置）');option.value=value;node.append(option);}node.value=value;}}
-  function field(name,label,value,type='text',full=false){const wrap=el('label',label,full?'full':'');const input=el(type==='textarea'?'textarea':type==='select'?'select':'input');input.name=name;if(type!=='textarea'&&type!=='select')input.type=type;if(type==='checkbox'){input.checked=Boolean(value);wrap.classList.add('check');}else input.value=value??'';if(type==='number'){input.step=name==='amount_yuan'?'any':'1';input.min=name==='amount_yuan'?'0':'1';}input.autocomplete='off';wrap.append(input);$('edit-fields').append(wrap);return input;}
-  async function openEdit(kind,id,action){const data=action==='create'?{group:'',expired_time:-1,available_groups:window.managementGroups||[]}:action==='password'?{}:await api(id);edit={kind,id,action,data};$('edit-title').textContent=action==='create'?'新增 KEY':action==='quota'?'修改 KEY 剩余额度':'编辑 KEY';$('edit-fields').replaceChildren();$('edit-error').textContent='';if(action==='quota'){const mode=field('mode','操作','','select');for(const [v,label] of [['set','设置有限剩余额度'],['add','增加剩余额度（非原子）'],['subtract','减少剩余额度（非原子）'],['unlimited','设为无限额度']]){const o=el('option',label);o.value=v;mode.append(o);}field('amount_yuan','金额（元）',data.remain_quota_yuan||'0','number');}else{if(action==='create')field('user_id','所属用户 ID',id||userId||'','number');field('name','KEY 名称',data.name||'');const group=field('group','KEY 分组','','select');selectOptions(group,data.available_groups||[],data.group);const date=field('expired_time','到期时间（北京时间，留空永不过期）','','datetime-local');if(data.expired_time!==-1&&data.expired_time){const d=new Date((data.expired_time+8*3600)*1000);date.value=d.toISOString().slice(0,16);}field('model_limits_enabled','启用模型限制',data.model_limits_enabled,'checkbox');field('model_limits','允许模型（英文逗号分隔）',data.model_limits||'','textarea',true);field('allow_ips','允许 IP（每行一个，留空不限制）',data.allow_ips||'','textarea',true);field('cross_group_retry','自动分组跨组重试',data.cross_group_retry,'checkbox');field('auto_groups','自动分组范围（英文逗号分隔，留空跟随全局）',(data.auto_groups||[]).join(','),'text',true);if(action==='create'){field('unlimited_quota','无限额度',false,'checkbox');field('amount_yuan','有限剩余额度（元）','0','number');}}$('edit-warning').textContent=kind==='token'?'改组、编辑或额度调整前请暂停该 KEY 的并发调用。New API 为覆盖更新，不保证与并发消费原子执行；不会给用户账户充值。':'所有修改通过 New API 接口完成。密码不会保存到操作记录。';$('edit-dialog').showModal();}
-  $('edit-form').addEventListener('submit',async event=>{event.preventDefault();if(!edit)return;const changes={};for(const n of $('edit-fields').querySelectorAll('[name]'))changes[n.name]=n.type==='checkbox'?n.checked:n.value;if(edit.kind==='token'&&edit.action!=='quota'){changes.expired_time=changes.expired_time?Math.floor(new Date(changes.expired_time+':00+08:00').getTime()/1000):-1;changes.auto_groups=changes.auto_groups.split(',').map(v=>v.trim()).filter(Boolean);}let id=edit.id;if(edit.kind==='token'&&edit.action==='create'){id=Number(changes.user_id);delete changes.user_id;}$('edit-save').disabled=true;try{await api(id+'/action',{action:edit.action,changes});$('edit-dialog').close();invalidate();await query();status('修改已提交，请以刷新后的实际数据为准。');}catch(e){$('edit-error').textContent=e.message;}finally{$('edit-save').disabled=false;}});
+  function field(name,label,value,type='text',full=false){const wrap=el('label',label,full?'full':'');const input=el(type==='textarea'?'textarea':type==='select'?'select':'input');input.name=name;if(type!=='textarea'&&type!=='select')input.type=type;if(type==='checkbox'){input.checked=Boolean(value);wrap.classList.add('check');}else input.value=value??'';if(type==='number'){input.step=name==='amount'?'any':'1';input.min=name==='amount'?'0':'1';}input.autocomplete='off';wrap.append(input);$('edit-fields').append(wrap);return input;}
+  function amountFields(mode,creating){
+    const amount=field('amount',creating?'有限剩余额度':'金额',creating?'0':'','number');
+    const unit=field('currency','限额币种','','select');
+    currency.inputUnits(unit,edit.settings);
+    function sync(){
+      const unlimited=creating?mode.checked:mode.value==='unlimited';
+      amount.disabled=unlimited;
+      amount.required=!unlimited;
+      unit.disabled=unlimited||!edit.settings;
+    }
+    unit.addEventListener('change',()=>{amount.value='';});
+    mode.addEventListener('change',()=>{amount.value='';sync();});
+    sync();
+  }
+  async function openEdit(kind,id,action){const data=action==='create'?{group:'',expired_time:-1,available_groups:window.managementGroups||[]}:action==='password'?{}:await api(id);edit={kind,id,action,data,settings};$('edit-title').textContent=action==='create'?'新增 KEY':action==='quota'?'修改 KEY 剩余额度':'编辑 KEY';$('edit-fields').replaceChildren();$('edit-error').textContent='';if(action==='quota'){const mode=field('mode','操作','','select');for(const [v,label] of [['set','设置有限剩余额度'],['add','增加剩余额度（非原子）'],['subtract','减少剩余额度（非原子）'],['unlimited','设为无限额度']]){const o=el('option',label);o.value=v;mode.append(o);}mode.value='set';amountFields(mode,false);}else{if(action==='create')field('user_id','所属用户 ID',id||userId||'','number');field('name','KEY 名称',data.name||'');const group=field('group','KEY 分组','','select');selectOptions(group,data.available_groups||[],data.group);const date=field('expired_time','到期时间（北京时间，留空永不过期）','','datetime-local');if(data.expired_time!==-1&&data.expired_time){const d=new Date((data.expired_time+8*3600)*1000);date.value=d.toISOString().slice(0,16);}field('model_limits_enabled','启用模型限制',data.model_limits_enabled,'checkbox');field('model_limits','允许模型（英文逗号分隔）',data.model_limits||'','textarea',true);field('allow_ips','允许 IP（每行一个，留空不限制）',data.allow_ips||'','textarea',true);field('cross_group_retry','自动分组跨组重试',data.cross_group_retry,'checkbox');field('auto_groups','自动分组范围（英文逗号分隔，留空跟随全局）',(data.auto_groups||[]).join(','),'text',true);if(action==='create'){amountFields(field('unlimited_quota','无限额度',false,'checkbox'),true);}}$('edit-warning').textContent=kind==='token'?'改组、编辑或额度调整前请暂停该 KEY 的并发调用。New API 为覆盖更新，不保证与并发消费原子执行；不会给用户账户充值。':'所有修改通过 New API 接口完成。密码不会保存到操作记录。';$('edit-dialog').showModal();}
+  $('edit-form').addEventListener('submit',async event=>{event.preventDefault();if(!edit||$('edit-save').disabled)return;
+    const changes={};
+    for(const n of $('edit-fields').querySelectorAll('[name]'))if(!n.disabled)changes[n.name]=n.type==='checkbox'?n.checked:n.value;
+    if('amount' in changes){
+      if(!edit.settings||!changes.currency||changes.amount===''){
+        $('edit-error').textContent='请检查站点额度设置并填写金额。';return;
+      }
+      const {quota_per_unit,usd_cny_rate}=edit.settings;
+      changes.quote={quota_per_unit,usd_cny_rate};
+    }
+    if(edit.kind==='token'&&edit.action!=='quota'){changes.expired_time=changes.expired_time?Math.floor(new Date(changes.expired_time+':00+08:00').getTime()/1000):-1;changes.auto_groups=changes.auto_groups.split(',').map(v=>v.trim()).filter(Boolean);}let id=edit.id;if(edit.kind==='token'&&edit.action==='create'){id=Number(changes.user_id);delete changes.user_id;}$('edit-save').disabled=true;try{await api(id+'/action',{action:edit.action,changes});$('edit-dialog').close();invalidate();await query();status('修改已提交，请以刷新后的实际数据为准。');}catch(e){$('edit-error').textContent=e.message;}finally{$('edit-save').disabled=false;}});
   $('key-group-form').addEventListener('submit',async event=>{
     event.preventDefault();if(!pendingGroupChange||pendingGroupChange.submitted||groupSaving)return;
     const change=pendingGroupChange;change.submitted=true;groupSaving=true;$('key-group-save').disabled=true;$('key-group-cancel').disabled=true;

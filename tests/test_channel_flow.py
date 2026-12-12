@@ -75,6 +75,20 @@ class ChannelFlowTest(unittest.TestCase):
         with patch.object(flow, "MAX_ROWS", 1), self.assertRaises(flow.FlowUnavailable):
             flow.summarize(records)
 
+    def test_site_quota_unit_changes_dollars_but_not_user_shares(self):
+        records = [record(user=1, quota=750000), record(user=2, quota=250000)]
+        with patch.object(flow, "source_connection") as connect:
+            conn = connect.return_value.__enter__.return_value
+            conn.execute.return_value.fetchall.return_value = [
+                dict(row, quota_per_unit="1000000") for row in records
+            ]
+            channel = flow.load(START, END)["rows"][0]
+        self.assertEqual(channel["amount"], 1)
+        self.assertEqual(
+            [u["amount"] for u in channel["users"]], [Decimal("0.75"), Decimal("0.25")]
+        )
+        self.assertEqual([u["percentage"] for u in channel["users"]], [75, 25])
+
     def test_parameters_reject_foreign_scopes_filters_duplicates_and_invalid_dates(
         self,
     ):
@@ -191,6 +205,7 @@ class ChannelFlowSQLTest(unittest.TestCase):
             first, _ = period(START, END)
             with connect() as conn:
                 conn.execute("CREATE TABLE channels(id bigint,name text,status int)")
+                conn.execute("CREATE TABLE options(key text, value text)")
                 conn.execute(
                     "CREATE TABLE users(id bigint,username text,display_name text)"
                 )
@@ -230,3 +245,8 @@ class ChannelFlowSQLTest(unittest.TestCase):
             self.assertEqual([u["percentage"] for u in rows[0]["users"]], [75, 25])
             self.assertEqual(rows[1]["users"], [])
             self.assertIsNone(rows[2]["users"][0]["percentage"])
+            with connect() as conn:
+                conn.execute("INSERT INTO options VALUES('QuotaPerUnit','1000000')")
+            updated = flow.load(START, END)["rows"][0]
+            self.assertEqual(updated["amount"], 1)
+            self.assertEqual([u["percentage"] for u in updated["users"]], [75, 25])

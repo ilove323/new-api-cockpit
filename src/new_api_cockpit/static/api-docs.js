@@ -73,7 +73,7 @@
   function checkPreview(url, init, consume = false) {
     const path = new URL(url).pathname;
     if (path === steps['quota-apply'][1]) {
-      if (!quotaPreview || quotaPreview.epoch !== authEpoch || quotaPreview.body !== init.body) throw new Error('请先在本页预览完全一致的用户、操作和金额，再执行。');
+      if (!quotaPreview || quotaPreview.epoch !== authEpoch || quotaPreview.confirmBody !== init.body) throw new Error('请先在本页预览完全一致的用户、操作、金额和币种，再执行。');
       if (consume) quotaPreview = null;
     }
     if (/^\/cockpit\/api\/keys\/operations\/[^/]+\/apply$/.test(path)) {
@@ -110,8 +110,14 @@
     }
     const savedBody = step === 'quota-preview' && current()?.path === steps['quota-apply'][1] ? body.value : null;
     setOperation(...steps[step]);
-    if (step === 'quota-apply') body.value = JSON.stringify(JSON.parse(quotaPreview.body), null, 2);
-    if (savedBody) body.value = savedBody;
+    if (step === 'quota-apply') body.value = JSON.stringify(JSON.parse(quotaPreview.confirmBody), null, 2);
+    if (savedBody) {
+      try {
+        const input = JSON.parse(savedBody);
+        delete input.quote;
+        body.value = JSON.stringify(input, null, 2);
+      } catch { body.value = savedBody; }
+    }
     if (step === 'keys-apply') parameterInputs.find(([name]) => name === 'path:operation_id')[1].value = keyPreview.id;
     updateExample(); status('已填写这一步，请核对参数后点击“发送请求”。');
     form.scrollIntoView({block: 'nearest', behavior: 'smooth'});
@@ -140,10 +146,15 @@
       const raw = await response.text();
       let data; try { data = JSON.parse(raw); } catch { /* Display a non-JSON error as text, never HTML. */ }
       byId('docs-response').textContent = data ? JSON.stringify(data, null, 2) : raw;
-      const partial = Array.isArray(data?.results) && data.results.some(item => item.ok === false || (item.state && item.state !== 'success'));
+      const partial = data?.completed === false || (Array.isArray(data?.results) && data.results.some(item => item.ok === false || (item.state && item.state !== 'success')));
       status('HTTP ' + response.status + (partial ? ' · 存在失败或待核对项，停止后续操作。' : response.ok ? ' · 响应已返回，请核对内容。' : ' · 请求失败；未自动重发。'));
       const path = new URL(outgoing.url).pathname;
-      if (response.ok && path === steps['quota-preview'][1] && Array.isArray(data?.users)) quotaPreview = {body: outgoing.init.body, epoch: authEpoch};
+      if (response.ok && path === steps['quota-preview'][1] && Array.isArray(data?.users)) {
+        const input = JSON.parse(outgoing.init.body);
+        if (input.currency && !data.quote?.check) throw new Error('预览缺少站点换算配置，请重新预览。');
+        if (input.currency) input.quote = data.quote;
+        quotaPreview = {body: outgoing.init.body, confirmBody: JSON.stringify(input), epoch: authEpoch};
+      }
       if (response.ok && path === steps['keys-preview'][1] && typeof data?.operation_id === 'string') keyPreview = {id: data.operation_id, count: data.count, body: outgoing.init.body, epoch: authEpoch};
       if (response.ok && previousKeyPreview && path.endsWith('/' + previousKeyPreview.id + '/apply') && !partial && data?.done === false && Array.isArray(data.results) && data.results.length > 0 && data.results.every(item => item.state === 'success')) keyPreview = previousKeyPreview;
     } catch (error) {

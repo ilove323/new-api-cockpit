@@ -10,6 +10,7 @@
   {% include "partials/auth.html" %}
   <script defer src="/cockpit/static/navigation.js"></script>
   <script defer src="/cockpit/static/dropdowns.js"></script>
+  <script defer src="/cockpit/static/report-currency.js"></script>
   <script defer src="/cockpit/static/keys.js"></script>
 </head>
 <body class="app-layout">
@@ -30,7 +31,12 @@
         <details class="management-picker"><summary>KEY 状态</summary><div id="token-status-options"><label><input type="checkbox" value="1" checked>启用</label><label><input type="checkbox" value="2" checked>禁用</label><label><input type="checkbox" value="3" checked>已过期</label><label><input type="checkbox" value="4" checked>额度耗尽</label></div></details>
         <button id="clear-user-filter" type="button" hidden>取消指定用户筛选</button>
       </div>
-        <button id="management-refresh" class="toolbar-end icon-button button-ghost" type="button" title="刷新" aria-label="刷新">{{ icon('refresh-cw') }}</button>
+        <div class="toolbar-end page-actions">
+          <div id="key-list-currency" class="detail-mode currency-switch" role="group" aria-label="KEY 列表币种" hidden>
+            <button type="button" data-detail-currency="CNY" disabled>RMB</button><button type="button" data-detail-currency="USD" disabled>USD</button>
+          </div>
+          <button id="management-refresh" class="icon-button button-ghost" type="button" title="刷新" aria-label="刷新">{{ icon('refresh-cw') }}</button>
+        </div>
       </form>
       <div class="batch-toolbar">
         <button id="select-filtered" type="button">选择全部筛选结果</button><button id="clear-token-selection" type="button">清空已选 KEY</button>

@@ -22,9 +22,9 @@ const settle=async()=>{for(let i=0;i<35;i++)await Promise.resolve();};
 function environment(html){const elements=new Map([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],new Element()]));const listeners={};const ctx={console,URLSearchParams,Date,Number,Promise,innerWidth:1280,innerHeight:800,addEventListener(name,fn){(listeners[name]??=[]).push(fn);},confirm:()=>true,document:{getElementById:id=>elements.get(id),createElement:tag=>new Element(tag),createTextNode:text=>({textContent:text}),querySelectorAll:()=>[...elements.values()].flatMap(n=>n.querySelectorAll('*')).filter(n=>n.className==='user-group-picker'&&n.open)}};ctx.window=ctx;vm.createContext(ctx);return {elements,ctx,listeners,run:file=>vm.runInContext(fs.readFileSync(path.join(root,'static/'+file),'utf8'),ctx)};}
 async function users(){
   const h=environment(fs.readFileSync(path.join(root,'templates/users.html'),'utf8')+fs.readFileSync(path.join(root,'templates/partials/user-profile.html'),'utf8'));
-  h.calls=[];h.handle=()=>undefined;const user=h.user={id:2,username:'alice',display_name:'Alice',user_group:'a',status:1,quota_yuan:'1.234567',used_quota_yuan:'2',token_count:2,remark:'fixture'};
-  h.ctx.fetch=async(url,init={})=>{const c={url,init,body:init.body?JSON.parse(init.body):undefined};h.calls.push(c);let data=await h.handle(c);if(data===undefined)data=url.endsWith('/options')?{groups:['a','b'],persistence:true}:url==='/cockpit/api/users'?{rows:[user]}:url.endsWith('/users/2/groups')?{id:2,username:user.username,group:user.user_group,available_groups:['a','b'],persistence:true}:url.endsWith('/users/2')?{...user,group:user.user_group}:{ok:true};return {ok:true,json:async()=>data};};
-  h.run('user-profile.js');h.run('quota.js');await settle();return h;
+  h.calls=[];h.handle=()=>undefined;const user=h.user={id:2,username:'alice',display_name:'Alice',user_group:'a',status:1,quota_usd:'1.234567',used_quota_usd:'2',token_count:2,remark:'fixture'};
+  h.ctx.fetch=async(url,init={})=>{const c={url,init,body:init.body?JSON.parse(init.body):undefined};h.calls.push(c);let data=await h.handle(c);if(data===undefined)data=url.endsWith('/options')?{groups:['a','b'],persistence:true}:url==='/cockpit/api/users'?{rows:[user],currency_display:{default_currency:'USD',quota_per_unit:'1000000',usd_cny_rate:'7.3'}}:url.endsWith('/users/2/groups')?{id:2,username:user.username,group:user.user_group,available_groups:['a','b'],persistence:true}:url.endsWith('/users/2')?{...user,group:user.user_group}:{ok:true};return {ok:true,json:async()=>data};};
+  h.run('user-profile.js');h.run('report-currency.js');h.run('quota.js');await settle();return h;
 }
 test('user list includes quota, KEY link, remark and user-only actions in final column',async()=>{
   const h=await users(),cells=h.elements.get('users').firstChild.children;
@@ -110,11 +110,11 @@ test('quota execution blocks inline user group changes; disabled users stay disa
   vm.runInContext('executing=false',h.ctx);h.user.status=2;
   const disabledUser=h.ctx.UserProfiles.groupPicker(h.user,false);disabledUser.open=true;await disabledUser.fire('toggle');assert.ok(groupButtons(disabledUser).some(n=>n.dataset.group==='b'));assert.equal(h.user.status,2);
 });
-test('unified records list/details are paginated, read-only, two-decimal and safely rendered',async()=>{
+test('unified records without a saved rate retain raw units across pages and safely render identities',async()=>{
   const h=environment(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'));const calls=[];
   h.ctx.fetch=async(url,init)=>{calls.push({url,init});const detail=url.includes('/operations/schedule/7'),user={id:2,username:'<img src=x>'};return {ok:true,json:async()=>detail?{rows:[{target_type:'user',target_id:2,user_id:2,target_user:user,before_data:{username:user.username},after_data:{amount_units:617283945,operation:'add'},state:'unknown',message:'请核对'}],next_after:2}:{rows:[{source:'schedule',id:'7',occurred_at:'2026-10-01T00:00:00+08:00',operator_name:'admin',action:'schedule.execute',parameters:{amount_units:617283945},target_users:[user],target_user_count:1,state:'unknown',counts:{success:4,uncertain:1,pending:5}}],next_before:'fixture-cursor'} };};
-  h.run('operations.js');await settle();const row=h.elements.get('records-rows').firstChild;assert.match(row.children[3].textContent,/1,234\.57/);assert.equal(row.children[4].textContent,'结果不明确');assert.equal(row.children[5].textContent,'4 / 0 / 1');assert.doesNotMatch(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'),/未发起/);
-  await row.lastChild.firstChild.fire('click');const item=h.elements.get('records-items').firstChild;assert.match(item.children[3].textContent,/1,234\.57/);assert.match(item.children[2].textContent,/<img src=x>/);assert.equal(item.children[1].textContent,'<img src=x>（ID 2）');
+  h.run('report-currency.js');h.run('operations.js');await settle();const row=h.elements.get('records-rows').firstChild;assert.match(row.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.equal(row.children[4].textContent,'结果不明确');assert.equal(row.children[5].textContent,'4 / 0 / 1');assert.doesNotMatch(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'),/未发起/);
+  await row.lastChild.firstChild.fire('click');const item=h.elements.get('records-items').firstChild;assert.match(item.children[3].textContent,/617,283,945 额度（未记录换算配置）/);assert.match(item.children[2].textContent,/<img src=x>/);assert.equal(item.children[1].textContent,'<img src=x>（ID 2）');
   await h.elements.get('records-items-more').fire('click');assert.ok(calls.some(c=>c.url.endsWith('?after=2')));
   h.elements.get('records-dialog').close();await h.elements.get('records-next').fire('click');assert.ok(calls.some(c=>c.url.includes('before=fixture-cursor')));
   await h.elements.get('records-prev').fire('click');assert.equal(h.elements.get('records-page').textContent,'第 1 页');
@@ -130,7 +130,7 @@ test('all user, KEY and quota operation labels identify their targets in the lis
     {source:'management',id:'fixture-new',operator_name:'admin',action:'user.create',state:'completed',parameters:{},target_users:[{id:null,username:'new-user'}],target_user_count:1,counts:{success:1}}
   );
   h.ctx.fetch=async(url,init)=>{calls.push({url,init});const record=fixtures.find(r=>url.endsWith('/management/'+r.id));return {ok:true,json:async()=>record?{rows:[{target_type:record.action.startsWith('token.')?'token':'user',target_id:record.action.endsWith('.create')?0:record.action.startsWith('token.')?10:record.target_users[0].id,user_id:record.target_users[0].id,target_user:record.target_users[0],before_data:{},after_data:{target_user:record.target_users[0]},state:'success',message:''}],next_after:null}:{rows:fixtures,next_before:null}};};
-  h.run('operations.js');await settle();const rows=h.elements.get('records-rows').children;
+  h.run('report-currency.js');h.run('operations.js');await settle();const rows=h.elements.get('records-rows').children;
   for(const [i,[,label]] of actions.entries()){assert.equal(rows[i].children[1].textContent,'admin');assert.equal(rows[i].children[2].textContent,label+' · alice（ID 2）');await rows[i].lastChild.firstChild.fire('click');assert.equal(h.elements.get('records-title').textContent,label+' · alice（ID 2）');const item=h.elements.get('records-items').firstChild;assert.equal(item.children[1].textContent,'alice（ID 2）');assert.equal(item.children[3].textContent,'—');h.elements.get('records-dialog').close();}
   assert.equal(rows[actions.length].children[2].textContent,'KEY 改组 · 用户 ID 7');
   assert.equal(rows[actions.length+1].children[2].textContent,'新增用户 · new-user（ID 未返回）');
@@ -143,8 +143,31 @@ test('batch targets are summarized; rule operations name their groups rather tha
     {source:'management',id:'batch',operator_name:'admin',action:'quota.add',target_users:[{id:2,username:'alice'},{id:3,username:'bob'},{id:4,username:'carol'}],target_user_count:8,parameters:{}},
     ...rules.map(([action],i)=>({source:'management',id:'rule-'+i,operator_name:'admin',action,target_users:[],target_user_count:0,target_rule:targetRule,parameters:{}}))
   ],next_before:null}});
-  h.run('operations.js');await settle();const rows=h.elements.get('records-rows').children;
+  h.run('report-currency.js');h.run('operations.js');await settle();const rows=h.elements.get('records-rows').children;
   assert.equal(rows[0].children[2].textContent,'增加用户额度 · alice（ID 2）、bob（ID 3）、carol（ID 4）等 8 位用户');
   for(const [i,[,label]] of rules.entries())assert.equal(rows[i+1].children[2].textContent,label+' · 规则 ID 9（用户组 team-a、team-b）');
   await rows[1].lastChild.firstChild.fire('click');const item=h.elements.get('records-items').firstChild;assert.equal(item.children[0].textContent,'定时规则 / ID 9');assert.equal(item.children[1].textContent,'规则 ID 9（用户组 team-a、team-b）');
+});
+
+test('history uses each operation’s own rate and unit even when viewing two operations on the same page',async()=>{
+  const h=environment(fs.readFileSync(path.join(root,'templates/operations.html'),'utf8'));
+  const buttons=['CNY','USD'].map(c=>{const b=new Element('button');b.dataset.recordCurrency=c;return b;});
+  h.ctx.document.querySelectorAll=()=>buttons;
+  const rows=['7.3','7.1'].map((rate,index)=>({occurred_at:'2026-10-01T00:00:00+08:00',operator_name:'admin',
+    action:'quota.add',source:'management',id:String(index),state:'completed',
+    parameters:{mode:'add',amount:'100',currency:'USD',amount_units:index?100000000:50000000,quote:{quota_per_unit:index?'1000000':'500000',usd_cny_rate:rate}}}));
+  let calls=0;
+  h.ctx.fetch=async url=>{calls++;return {ok:true,json:async()=>url.includes('/management/')?
+    {rows:[{target_type:'user',target_id:2,before_data:{quota:25000000},after_data:rows[0].parameters,state:'success'}]}:
+    {default_currency:'CNY',rows}};};
+  h.run('report-currency.js');h.run('operations.js');await settle();
+  const list=h.elements.get('records-rows').children;
+  assert.deepEqual(list.map(row=>row.children[3].textContent),['+¥ 730','+¥ 710']);
+  await list[0].lastChild.firstChild.fire('click');
+  assert.match(h.elements.get('records-quote').textContent,/100 USD.*7.3 RMB/);
+  const before=h.elements.get('records-items').children[0].children[2];
+  assert.equal(before.textContent,'余额 ¥ 365');
+  await buttons[1].fire('click');assert.equal(before.textContent,'余额 $ 50');
+  assert.deepEqual(list.map(row=>row.children[3].textContent),['+$ 100','+$ 100']);
+  assert.equal(calls,2);
 });

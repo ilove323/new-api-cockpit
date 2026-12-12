@@ -8,6 +8,8 @@ No source DDL/functions, guessed cache counts or current-price substitutions.
 import json
 from decimal import Decimal, DecimalException
 
+from .money import QUOTA_PER_USD
+
 TOKENS = (
     "raw_input_tokens",
     "input_tokens",
@@ -76,7 +78,7 @@ def numeric(value, default, integer=False):
     return number
 
 
-def aggregate(records, by_token, *, failures=False):
+def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD):
     groups, unknown = {}, {}
     for r in records:
         token_id = r["token_id"] if by_token else 0
@@ -113,7 +115,7 @@ def aggregate(records, by_token, *, failures=False):
             continue
         p, c = r["prompt_tokens"] or 0, r["completion_tokens"] or 0
         separate = r["model_name"].lower().startswith("claude")
-        amount = Decimal(r["quota"]) / 500000
+        quota = Decimal(r["quota"])
         try:
             o = metadata(r["other"])
             cr = numeric(o.get("cache_tokens"), 0, True)
@@ -137,11 +139,11 @@ def aggregate(records, by_token, *, failures=False):
                     )
                 ),
             )
-            if "amount" not in row:
+            if "quota" not in row:
                 row.update(
                     request_count=0,
                     metadata_error_count=0,
-                    amount=Decimal(0),
+                    quota=Decimal(0),
                     group_ratio=None,
                     total_tokens=None if separate else 0,
                     raw_input_tokens=0,
@@ -151,7 +153,7 @@ def aggregate(records, by_token, *, failures=False):
                     cache_write_tokens=None,
                     pricing_input_tokens=0 if separate else None,
                 )
-            row["amount"] += amount
+            row["quota"] += quota
             row["request_count"] += 1
             row["metadata_error_count"] += 1
             row["raw_input_tokens"] += p
@@ -174,7 +176,7 @@ def aggregate(records, by_token, *, failures=False):
                 group_ratio=str(ratio),
                 price_snapshot=snapshot,
                 request_count=0,
-                amount=Decimal(0),
+                quota=Decimal(0),
                 latest_at=0,
                 latest_id=0,
                 **dict.fromkeys(TOKENS, 0),
@@ -185,7 +187,7 @@ def aggregate(records, by_token, *, failures=False):
         for field, value in zip(TOKENS, values):
             bucket[field] += value
         bucket["request_count"] += 1
-        bucket["amount"] += amount
+        bucket["quota"] += quota
         if latest > (bucket["latest_at"], bucket["latest_id"]):
             bucket.update(latest_at=latest[0], latest_id=latest[1])
         if latest > entry["latest"]:
@@ -202,6 +204,9 @@ def aggregate(records, by_token, *, failures=False):
                 Decimal(b["group_ratio"]),
             ),
         )
+        # Match the source SQL: aggregate integer quota before dividing.
+        for bucket in buckets:
+            bucket["amount"] = bucket.pop("quota") / quota_per_unit
         rows.append(
             dict(
                 zip(
@@ -217,7 +222,9 @@ def aggregate(records, by_token, *, failures=False):
                 **{field: sum(b[field] for b in buckets) for field in TOKENS},
             )
         )
-    rows.extend(unknown.values())
+    for row in unknown.values():
+        row["amount"] = row.pop("quota") / quota_per_unit
+        rows.append(row)
     return sorted(
         rows,
         key=lambda r: (
@@ -237,4 +244,9 @@ def load(conn, params, scope_sql, *, failures=False):
     with conn.cursor(name="metadata_fallback") as cursor:
         cursor.itersize = 1000
         cursor.execute(query, dict(params, kind=5 if failures else 2))
-        return aggregate(cursor, params["by_token"], failures=failures)
+        return aggregate(
+            cursor,
+            params["by_token"],
+            failures=failures,
+            quota_per_unit=params["quota_per_unit"],
+        )

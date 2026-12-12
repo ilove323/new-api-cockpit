@@ -2,25 +2,38 @@
 
 import logging
 import os
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+from functools import cache
 
 from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import balance, scopes
+from new_api_cockpit import balance, ledger_money, scopes
 from new_api_cockpit.locks import NOTIFICATION_LOCK
 from new_api_cockpit.notification_channels import CHANNELS
 from new_api_cockpit.notification_channels.base import DeliveryError
 from new_api_cockpit.report import load_site_name
 
 
-def format_alert_message(alert, site_name):
-    """One canonical text representation shared by channels and the read-only API."""
+def format_alert_message(alert, ledger):
+    """Render the same unrounded ledger values as the alert API."""
+    values = ledger.amounts(alert, ledger_money.ALERT_FIELDS, ledger.currency)
+    symbol = "¥" if ledger.currency == "CNY" else "$"
+
+    def money(key):
+        amount = values[key]
+        with localcontext(rounding=ROUND_HALF_UP):
+            if amount and abs(amount) < 1:
+                places = 12 if abs(amount) < Decimal("0.0001") else 4
+                return symbol + f"{amount:.{places}f}".rstrip("0").rstrip(".")
+            return f"{symbol}{amount:,.2f}"
+
     return (
         "【余额不足报警】\n"
-        f"站点：{site_name}\n"
+        f"站点：{ledger.name}\n"
         f"账本：{alert.get('scope_name', '全部')}\n"
-        f"总额度：¥{alert['budget']:,.2f}\n累计消费：¥{alert['spent']:,.2f}\n"
-        f"剩余额度：¥{alert['remaining']:,.2f}\n报警阈值：¥{alert['threshold']:,.2f}\n"
+        f"总额度：{money('budget')}\n累计消费：{money('spent')}\n"
+        f"剩余额度：{money('remaining')}\n报警阈值：{money('threshold')}\n"
         f"检查时间：{alert['updated_at'].astimezone(balance.TZ):%Y-%m-%d %H:%M:%S}（北京时间）"
     )
 
@@ -38,16 +51,15 @@ def current_alert_record(scope_id=1):
             alert["scope_name"] = scopes.scope_name(scope)
     if not alert:
         return None
+    ledger = ledger_money.load()
+    values = ledger.amounts(alert, ledger_money.ALERT_FIELDS, ledger.currency)
     return {
         "title": "余额不足报警",
         "scope_id": scope["id"],
         "scope_name": scopes.scope_name(scope),
-        "site_name": load_site_name(),
-        "budget": float(alert["budget"]),
-        "spent": float(alert["spent"]),
-        "remaining": float(alert["remaining"]),
-        "threshold": float(alert["threshold"]),
-        "currency": "CNY",
+        "site_name": ledger.name,
+        **{key: float(value) for key, value in values.items()},
+        "currency": ledger.currency,
         "checked_at": alert["updated_at"]
         .astimezone(balance.TZ)
         .isoformat(timespec="seconds"),
@@ -348,15 +360,18 @@ def deliver(test=False, expected_version=None, scope_id=1, channel=None):
                 (list(CHANNELS),),
             )
         ]
+    # Lazy and local to this delivery: no lookup for an empty alert, one quote
+    # for all the enabled channels, never inherited by the next check.
+    quote = cache(ledger_money.load)
     for name in selected:
         try:
-            deliver_channel(name, scope_id=scope_id)
+            deliver_channel(name, scope_id=scope_id, quote=quote)
         except Exception as exc:
             # A database/decryption/provider failure must not skip other channels.
             logging.error("Notification %s failed (%s)", name, type(exc).__name__)
 
 
-def deliver_channel(name, *, test=False, expected_version=None, scope_id=1):
+def deliver_channel(name, *, test=False, expected_version=None, scope_id=1, quote=None):
     """Own transaction/status per provider, separate from committed billing data."""
     with balance.connect() as conn:
         # Serialize deliveries/settings; no job or minute polling is introduced.
@@ -391,7 +406,7 @@ def deliver_channel(name, *, test=False, expected_version=None, scope_id=1):
                 channel = CHANNELS[config["channel"]]
                 text = f"【余额监控测试】\n站点：{site_name}\n{channel.DISPLAY_NAME}连接成功。"
             else:
-                text = format_alert_message(alert, load_site_name())
+                text = format_alert_message(alert, (quote or ledger_money.load)())
             channel = CHANNELS[config["channel"]]
             if config["channel"] in ("dingtalk_webhook", "wecom_webhook"):
                 config["webhook_url"] = decrypt(config["webhook_encrypted"])

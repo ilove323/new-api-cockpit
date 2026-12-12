@@ -63,6 +63,14 @@ class ManualTest(unittest.TestCase):
             self.assertEqual(client.get("/cockpit").location, "/cockpit/manual")
             # Enumerate all real endpoints, not only a selected list of pages.
             for rule in app.url_map.iter_rules():
+                if rule.endpoint == "statistics_asset":
+                    for ext, mime in (("css", "text/css"), ("js", "text/javascript")):
+                        asset = client.get("/cockpit/static/statistics." + ext)
+                        self.assertEqual(
+                            (asset.status_code, asset.mimetype), (200, mime)
+                        )
+                        self.assertNotIn("Set-Cookie", asset.headers)
+                    continue
                 if not rule.rule.startswith(
                     "/cockpit"
                 ) or rule.endpoint in USER_ENDPOINTS | {"static", "login_page"}:
@@ -129,6 +137,78 @@ class ManualTest(unittest.TestCase):
                 manual.reveal_key(OWNER, "session-fixture", {"token_id": 7})
         self.assertEqual(caught.exception.status, 403)
         api.assert_called_once_with("/api/token/7", "session-fixture", 12)
+
+    def test_token_details_use_one_readonly_quote_for_all_pages_without_reading_keys(
+        self,
+    ):
+        client = app.test_client()
+        pages = [
+            {"data": {"items": [own_token(remain_quota=350000)], "total": 3}},
+            {
+                "data": {
+                    "items": [
+                        own_token(id=8, remain_quota=0),
+                        own_token(id=9, unlimited_quota=True),
+                    ],
+                    "total": 3,
+                }
+            },
+        ]
+        with (
+            patch("new_api_cockpit.app.request_identity", return_value=OWNER),
+            patch.object(manual, "upstream", side_effect=pages) as api,
+            patch("new_api_cockpit.app.quota_backend.connect") as connect,
+        ):
+            conn = connect.return_value.__enter__.return_value
+            conn.execute.return_value.fetchall.return_value = [
+                {"key": "QuotaPerUnit", "value": "1000000"},
+                {"key": "USDExchangeRate", "value": "7.3"},
+                {"key": "general_setting.quota_display_type", "value": "CNY"},
+            ]
+            response = client.get("/cockpit/api/manual/tokens")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["currency_display"]["default_currency"], "CNY")
+        self.assertEqual(response.json["currency_display"]["usd_cny_rate"], "7.3")
+        a, b, c = response.json["tokens"]
+        self.assertEqual(a["remain_quota_usd"], "0.35")
+        self.assertEqual(b["remain_quota_usd"], "0")
+        self.assertFalse(b["usable"])
+        self.assertNotIn("remain_quota_usd", c)
+        self.assertNotIn(RAW_KEY, response.text)
+        self.assertEqual(
+            [call.args[0] for call in api.call_args_list],
+            ["/api/token/?p=1&page_size=100", "/api/token/?p=2&page_size=100"],
+        )
+        conn.execute.assert_called_once()
+
+    def test_no_optional_currency_snapshot_must_not_block_config_copy(self):
+        with (
+            patch("new_api_cockpit.app.request_identity", return_value=OWNER),
+            patch.object(
+                manual,
+                "upstream",
+                side_effect=[
+                    {"data": {"total": 1, "items": [own_token(unlimited_quota=True)]}},
+                    {"data": {"total": 1, "items": [own_token()]}},
+                ],
+            ),
+            patch("new_api_cockpit.app.quota_backend.connect") as connect,
+        ):
+            client = app.test_client()
+            self.assertTrue(
+                client.get("/cockpit/api/manual/tokens").json["tokens"][0][
+                    "unlimited_quota"
+                ]
+            )
+            connect.assert_not_called()
+            connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [
+                {"key": "QuotaPerUnit", "value": "0"}
+            ]
+            data = client.get("/cockpit/api/manual/tokens").json
+            self.assertIsNone(data["currency_display"])
+            self.assertTrue(data["tokens"][0]["usable"])
+            self.assertEqual(data["tokens"][0]["remain_quota"], 20000)
+            self.assertNotIn("remain_quota_usd", data["tokens"][0])
 
     def test_invalid_ids_never_reach_upstream(self):
         for body in (
