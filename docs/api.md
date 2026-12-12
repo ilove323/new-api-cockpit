@@ -281,10 +281,10 @@ curl --fail-with-body "$BASE_URL/cockpit/api/statistics/alert?scope_id=3" \
 
 - `GET /cockpit/api/statistics/usage`：按用户、模型及请求发生时价格聚合，返回 `scope`、`start`、`end`、`rows`、`totals`、`rankings`、`updated_at`、`currency_display`。
 - `GET /cockpit/api/statistics/usage/by-token`：额外按令牌 ID 分行，返回 `scope`、`start`、`end`、`rows`。
-- 上面两个接口可额外传单个 `user`、`model`，分别精确匹配用户名和模型名，不是模糊搜索或数组。
+- 用户、模型筛选在读取日志时生效。`user` 精确匹配单个日志用户名，用户改名后要覆盖所有历史名称时，改传 `user_id`；两种条件不能混用。`user_id`、`model` 各可多选，重复参数取并集，用户与模型之间取交集。缺失维度参数见下方 Excel。
 - `GET /cockpit/api/statistics/usage/tokens`：返回该区间用到的 `token_id`、最近 `token_name` 选项；不是完整 KEY 或密钥列表。
 - `GET /cockpit/api/statistics/usage/groups`：返回该区间日志中的 `group_name`；不是渠道标签账本。
-- 两个选项接口都返回 `scope`、`start`、`end`、`rows`，支持 `include_failures=1`，不接受用户/模型二次筛选。
+- 两个选项接口都返回 `scope`、`start`、`end`、`rows`，支持 `include_failures=1`，也支持上述用户和模型条件。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
@@ -315,7 +315,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 
 `totals` 含 Token 各项、金额、消费请求数、用户数、模型数、区间秒数、平均 TPM/RPM；
 `rankings` 含 `model_amount`、`user_tokens`、`user_amount`。用量不可确认的合计可能为 null。
-前端的模型汇总及多选用户/模型是展示行为，不是这个接口的多值参数。
+页面本地的用户和模型选择不重查顶部消费和排行榜；API 显式指定条件时，汇总和排行只含匹配数据。
 
 ### 按令牌、日志分组筛选
 
@@ -325,7 +325,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 - `group`：可重复，精确匹配日志分组，单值最长 128 字符，最多 500 个值；空值匹配空分组。
 - 至少传一种筛选；两种同时传时取交集，各自多值之间取并集。
 - `by_token=1` 按令牌拆行；省略仍按令牌过滤，只是不拆分令牌列。
-- 支持 `include_failures=1`、`details=lazy`。不额外按 `user`、`model` 筛选。
+- 支持 `include_failures=1`、`details=lazy`。可同时使用上述用户、模型条件。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage/by-selection" \
@@ -372,7 +372,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
   --data-urlencode 'by_token=1' -o details.xlsx
 ```
 
-多选名单较长时，`usage/by-selection` 与 `export` 均可改用同路径的 `POST`。日期、账本、开关与导出方式保留在 URL。所有多选参数改放在 JSON 对象中，不可同时留在 URL。设置 `Content-Type: application/json` 和 `X-Statistics-Request: 1`。例如筛选导出的请求体：`{"user_id":["12","35"],"group":["default"]}`。仅查询明细的 `usage/by-selection` 只接收 `token_id`、`group` 列表。
+多选名单较长时，`usage/by-selection` 与 `export` 均可改用同路径的 `POST`。日期、账本、开关与导出方式保留在 URL。所有多选参数改放在 JSON 对象中，不可同时留在 URL。设置 `Content-Type: application/json` 和 `X-Statistics-Request: 1`。例如筛选导出的请求体：`{"user_id":["12","35"],"group":["default"]}`。查询明细的 `usage/by-selection` 仍需指定令牌或日志分组。
 
 导出独立实时查询，不复用页面快照；金额精度和工作表口径见[统计口径](calculation.md)。
 失败时是 JSON 错误，`--fail-with-body` 可避免把错误当作成功下载。

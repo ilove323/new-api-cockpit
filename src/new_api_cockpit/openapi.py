@@ -183,10 +183,7 @@ DIAGNOSTICS = [
         "配置监控库时将公式保存为 15 分钟快照；省略返回完整详情。",
     ),
 ]
-USER_MODEL = [
-    query("user", text(), "精确匹配一个用户名。"),
-    query("model", text(), "精确匹配一个模型名。"),
-]
+USER_NAME = query("user", text(), "精确匹配单个日志用户名，与按 ID 筛选二选一。")
 
 
 DETAIL_MODE = [
@@ -208,12 +205,14 @@ EXPORT_MODE = [
         choice("summary", "model"),
         "筛选明细按模型汇总或分模型，默认分模型。",
     ),
+]
+MISSING_DIMENSIONS = [
     query(
         "missing_user", choice("1"), "同时选择无用户 ID 且用户名为 NULL 的历史记录。"
     ),
     query("missing_model", choice("1"), "同时选择模型名为 NULL 的历史记录。"),
 ]
-EXPORT_FILTERS = [
+DIMENSION_LISTS = [
     query("user_id", array(integer(), maxItems=500), "重复参数，按用户 ID 筛选。"),
     query(
         "unowned_user",
@@ -223,10 +222,10 @@ EXPORT_FILTERS = [
     query(
         "model",
         array(text(maxLength=512), maxItems=500),
-        "筛选明细可多选；不指定范围时只接受单一模型。",
+        "可重复；旧版不指定范围的导出只接受单个模型。",
     ),
-    *TOKEN_FILTERS,
 ]
+USER_MODEL = [USER_NAME, *MISSING_DIMENSIONS, *DIMENSION_LISTS]
 
 
 def ledger_amounts(*keys):
@@ -1381,7 +1380,7 @@ def document():
                     "end": text(),
                 }
             ),
-            [],
+            USER_MODEL,
             DIAGNOSTICS[:1],
         ),
         (
@@ -1395,14 +1394,14 @@ def document():
                     "end": text(),
                 }
             ),
-            [],
+            USER_MODEL,
             DIAGNOSTICS[:1],
         ),
         (
             "/by-selection",
             "按令牌或日志分组筛选",
             ref("Usage"),
-            [*TOKEN_FILTERS, *DETAIL_MODE],
+            [*TOKEN_FILTERS, *DETAIL_MODE, *USER_MODEL],
             DIAGNOSTICS,
         ),
     ):
@@ -1490,9 +1489,9 @@ def document():
             params=[
                 *DATES,
                 SCOPE,
-                USER_MODEL[0],
+                *USER_MODEL,
                 *EXPORT_MODE,
-                *EXPORT_FILTERS,
+                *TOKEN_FILTERS,
                 *DETAIL_MODE,
             ],
             description="返回仅 RMB 的 XLSX 附件；独立实时查询，四类单价和所有金额按本次站点 USDExchangeRate 换算并注明汇率，不跟随网页 USD 切换。无效汇率返回 400。ledger 不带筛选；filtered 可按用户 ID、模型、令牌和分组取交集，同类多选取并集。省略范围保留原单用户/模型查询。均不导出失败记录。",
@@ -2540,19 +2539,17 @@ def document():
                     },
                 }
             }
-    for path, title, schema, filters, extra in (
+    for path, title, schema, extra in (
         (
             "usage/by-selection",
             "按令牌或分组筛选（长名单）",
             ref("Usage"),
-            TOKEN_FILTERS,
-            DIAGNOSTICS,
+            [*DIAGNOSTICS, USER_NAME],
         ),
         (
             "export",
             "下载筛选明细 Excel（长名单）",
             text(format="binary"),
-            EXPORT_FILTERS,
             EXPORT_MODE,
         ),
     ):
@@ -2563,11 +2560,11 @@ def document():
                 title,
                 "用量统计",
                 schema,
-                params=[*DATES, SCOPE, *DETAIL_MODE, *extra],
+                params=[*DATES, SCOPE, *DETAIL_MODE, *MISSING_DIMENSIONS, *extra],
                 body=obj(
                     {
                         item["name"]: array(text(), minItems=1, maxItems=500)
-                        for item in filters
+                        for item in [*TOKEN_FILTERS, *DIMENSION_LISTS]
                     }
                 ),
                 description="与同路径 GET 含义相同；多选项全部放在 JSON 请求体中，ID 也用字符串。导出需指定 export_scope=filtered。至少传一个非空列表。",

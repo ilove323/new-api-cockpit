@@ -1105,18 +1105,16 @@ def failure_diagnostics():
 
 def selected(*, by_token=False, include_failures=False, display_currency=None):
     start, end = request.args.get("start", ""), request.args.get("end", "")
-    kwargs = {"by_token": by_token, **report_scope_kwargs()}
+    kwargs = {
+        "by_token": by_token,
+        **report_scope_kwargs(),
+        **usage_selection.dimensions(request.args),
+    }
     if include_failures:
         kwargs["include_failures"] = True
     if display_currency is not None:
         kwargs["currency_display"] = display_currency
     rows = load_report(start, end, **kwargs)
-    user = request.args.get("user", "").strip()
-    if user:
-        rows = [r for r in rows if r["username"] == user]
-    model = request.args.get("model", "").strip()
-    if model:
-        rows = [r for r in rows if r["model_name"] == model]
     return start, end, rows
 
 
@@ -1181,7 +1179,7 @@ def usage_by_token():
 @app.get("/cockpit/api/statistics/usage/tokens")
 def usage_tokens():
     start, end = request.args.get("start", ""), request.args.get("end", "")
-    kwargs = report_scope_kwargs()
+    kwargs = {**report_scope_kwargs(), **usage_selection.dimensions(request.args)}
     if failure_diagnostics():
         kwargs["include_failures"] = True
     return jsonify(
@@ -1195,7 +1193,7 @@ def usage_tokens():
 @app.get("/cockpit/api/statistics/usage/groups")
 def usage_groups():
     start, end = request.args.get("start", ""), request.args.get("end", "")
-    kwargs = report_scope_kwargs()
+    kwargs = {**report_scope_kwargs(), **usage_selection.dimensions(request.args)}
     if failure_diagnostics():
         kwargs["include_failures"] = True
     return jsonify(
@@ -1211,10 +1209,12 @@ def usage_by_selection():
     if request.method == "POST" and not monitor_write_allowed():
         return jsonify(error="不允许的筛选请求。"), 403
     start, end = request.args.get("start", ""), request.args.get("end", "")
-    kwargs = usage_selection.detail_filters(usage_selection.selection_args(request))
+    args = usage_selection.selection_args(request)
+    kwargs = usage_selection.detail_filters(args)
     if kwargs["token_ids"] is None and kwargs["groups"] is None:
         raise ValueError("请选择令牌或分组。")
     kwargs.update(report_scope_kwargs())
+    kwargs.update(usage_selection.dimensions(args))
     if failure_diagnostics():
         kwargs["include_failures"] = True
     rows = load_report(start, end, **kwargs)
@@ -1225,7 +1225,7 @@ def usage_by_selection():
 def export():
     if request.method == "POST" and not monitor_write_allowed():
         return jsonify(error="不允许的导出请求。"), 403
-    args = usage_selection.selection_args(request, export=True)
+    args = usage_selection.selection_args(request)
     mode = args.get("export_scope")
     if len(args.getlist("export_scope")) > 1 or mode not in (
         None,
@@ -1247,7 +1247,6 @@ def export():
             **selection.query,
             **report_scope_kwargs(),
         )
-        rows = [row for row in rows if selection.matches(row)]
         options.update(
             filtered=True,
             by_token=selection.query["by_token"],

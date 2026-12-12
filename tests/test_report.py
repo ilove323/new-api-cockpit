@@ -730,7 +730,7 @@ class ReportTest(unittest.TestCase):
                         )
                         response.close()
 
-    def test_auth_and_user_model_filters(self):
+    def test_unauthenticated_and_authenticated_usage(self):
         with patch(
             "new_api_cockpit.app.request_identity",
             side_effect=lambda: (
@@ -753,26 +753,6 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json["totals"]["amount"], "11")
                 self.assertEqual(response.json["totals"]["request_count"], 6)
-                response = client.get(
-                    "/cockpit/api/statistics/usage?user=absent&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                self.assertEqual(response.json["rows"], [])
-                self.assertEqual(response.json["totals"]["rpm"], "0")
-                response = client.get(
-                    "/cockpit/api/statistics/usage?model=gpt-b&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                self.assertEqual(len(response.json["rows"]), 1)
-                self.assertEqual(response.json["rows"][0]["model_name"], "gpt-b")
-                self.assertEqual(response.json["totals"]["amount"], "1")
-                response = client.get(
-                    "/cockpit/api/statistics/export?user=%3Ddanger&model=claude-a&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                workbook = load_workbook(BytesIO(response.data))
-                self.assertEqual(workbook.active["D3"].value, "claude-a")
-                self.assertEqual(workbook.active.max_row, 4)
             self.assertEqual(
                 client.get(
                     "/cockpit/statistics/", auth=session_auth("admin")

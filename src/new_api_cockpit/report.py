@@ -3,6 +3,7 @@
 import json
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import partial
 from io import BytesIO
 from itertools import groupby
 from pathlib import Path
@@ -169,6 +170,28 @@ def price_details(model, options):
     return {**prices, "pricing_mode": "expression", "price_tiers": tiers or []}
 
 
+def group_usage(buckets):
+    """Group compact SQL buckets once, without a nested JSON round trip.
+
+    Read the counters as integers (PostgreSQL SUM(bigint) returns numeric).
+    The order of hash aggregation is unspecified: break time ties by log ID.
+    """
+    dimensions = ("user_id", "username", "token_id", "token_name", "model_name")
+    grouped = {}
+    for raw in buckets:
+        dimension = tuple(raw.pop(k) for k in dimensions)
+        for field in metadata_fallback.TOKENS:
+            raw[field] = int(raw[field])
+        grouped.setdefault(dimension, []).append(raw)
+    result = []
+    for key, items in grouped.items():
+        latest = max(items, key=lambda b: (b["latest_at"], b["latest_id"]))
+        result.append(
+            bucket_row(dict(zip(dimensions, key)), items, latest["group_ratio"])
+        )
+    return result
+
+
 def bucket_row(source, buckets, ratio):
     """Sum logged counters for one price/ratio row, never deriving them from fees."""
     row = dict(source, tier_usage=buckets, group_ratio=ratio)
@@ -189,6 +212,8 @@ def bucket_row(source, buckets, ratio):
 def expand_price_rows(rows, options):
     """Group observed prices and ratios; matching prices retain current tier names."""
     expanded = []
+    current = {}
+    historical = {}
     for source in rows:
         if source.get("metadata_error_count") or not source.get("tier_usage"):
             expanded.append(
@@ -201,12 +226,14 @@ def expand_price_rows(rows, options):
                 )
             )
             continue
-        details = price_details(source["model_name"], options)
-        expanded.extend(expand_historical_rows(source, details))
+        model = source["model_name"]
+        if model not in current:
+            current[model] = price_details(model, options)
+        expanded.extend(expand_historical_rows(source, current[model], historical))
     return expanded
 
 
-def expand_historical_rows(source, details):
+def expand_historical_rows(source, details, prices_by_snapshot):
     """Keep each observed price/ratio pair separate, regardless of request date."""
     candidates = (
         details["price_tiers"] if details["pricing_mode"] == "expression" else []
@@ -216,9 +243,30 @@ def expand_historical_rows(source, details):
             {"name": "-", **{field: details[field] for field in PRICE_FIELDS}}
         ]
     grouped = {}
-    for raw in source["tier_usage"]:
+    usage = source["tier_usage"]
+    if len(usage) > 1:
+        usage = sorted(
+            usage,
+            key=lambda item: (
+                item.get("matched_tier") or "",
+                item.get("group_name") or "",
+                item.get("latest_at", 0),
+                item.get("latest_id", 0),
+            ),
+        )
+    for raw in usage:
         bucket = dict(raw)
-        historical = request_prices(bucket.get("price_snapshot"))
+        snapshot = bucket.get("price_snapshot") or {}
+        signature = tuple(
+            snapshot.get(field) for field in metadata_fallback.SNAPSHOT_KEYS
+        )
+        if signature in prices_by_snapshot:
+            historical = prices_by_snapshot[signature]
+        else:
+            historical = request_prices(snapshot)
+            # Per report, not a shared cache of deployment pricing/expressions.
+            if len(prices_by_snapshot) < 1024:
+                prices_by_snapshot[signature] = historical
         match = matching_current_price(historical, candidates, bucket)
         if match:
             key = ("current", match["name"])
@@ -442,6 +490,7 @@ def _combine_aliases(rows, failures, by_token):
                 key = _key(row, by_token)
                 if key in grouped:
                     grouped[key]["tier_usage"].extend(row["tier_usage"])
+                    grouped[key]["total_tokens"] += row["total_tokens"]
                 else:
                     grouped[key] = row
     if grouped:
@@ -518,7 +567,7 @@ def merge_failures(rows, failures, by_token):
     return rows
 
 
-def scoped_sql(query, channel_ids, excluded_channel_ids=None):
+def scoped_sql(query, channel_ids, excluded_channel_ids=None, *, predicates=""):
     """Restrict logs by channel IDs, never by the unrelated logs.group field.
 
     None means all channels; an empty array deliberately returns no records.
@@ -532,7 +581,7 @@ def scoped_sql(query, channel_ids, excluded_channel_ids=None):
     )
     if excluded_channel_ids is not None:
         clause += " AND (channel_id IS NULL OR NOT (channel_id = ANY(%(excluded_channel_ids)s::bigint[])))"
-    return query.replace("/* scope_channels */", clause)
+    return query.replace("/* scope_channels */", clause + predicates)
 
 
 def load_report(
@@ -546,6 +595,7 @@ def load_report(
     channel_ids=None,
     excluded_channel_ids=None,
     currency_display=None,
+    dimensions=None,
 ):
     """Load either user-model totals or user-token-model totals read-only."""
     first, last = period(start, end)
@@ -584,12 +634,15 @@ def load_report(
             channel_ids=channel_ids,
             excluded_channel_ids=excluded_channel_ids,
         )
+        scope = partial(
+            scoped_sql, predicates=dimensions.bind(params) if dimensions else ""
+        )
         # Savepoints retain the SAME read-only repeatable-read snapshot on a
         # cast failure. Fallback is exceptional, streamed and never skips fees.
         try:
             with conn.transaction():
                 rows = conn.execute(
-                    scoped_sql(SITE_USAGE_SQL, channel_ids, excluded_channel_ids),
+                    scope(SITE_USAGE_SQL, channel_ids, excluded_channel_ids),
                     params,
                 ).fetchall()
             invalid = any(
@@ -603,13 +656,15 @@ def load_report(
         ):
             invalid = True
         if invalid:
-            rows = metadata_fallback.load(conn, params, scoped_sql)
+            rows = metadata_fallback.load(conn, params, scope)
+        else:
+            rows = group_usage(rows)
         failures = []
         if include_failures:
             try:
                 with conn.transaction():
                     failures = conn.execute(
-                        scoped_sql(FAILURE_SQL, channel_ids, excluded_channel_ids),
+                        scope(FAILURE_SQL, channel_ids, excluded_channel_ids),
                         params,
                     ).fetchall()
             except (
@@ -617,9 +672,7 @@ def load_report(
                 psycopg.errors.NumericValueOutOfRange,
                 psycopg.errors.UntranslatableCharacter,
             ):
-                failures = metadata_fallback.load(
-                    conn, params, scoped_sql, failures=True
-                )
+                failures = metadata_fallback.load(conn, params, scope, failures=True)
         merge_failures(rows, failures, by_token)
         user_ids = list({row["user_id"] for row in rows})
         names = {}
@@ -649,6 +702,7 @@ def _load_usage_options(
     include_failures=False,
     channel_ids=None,
     excluded_channel_ids=None,
+    dimensions=None,
 ):
     """Use the report's time, log types and channel rules for filter options."""
     first, last = period(start, end)
@@ -665,12 +719,24 @@ def _load_usage_options(
         options="-c default_transaction_read_only=on -c statement_timeout=60000",
     ) as conn:
         return conn.execute(
-            scoped_sql(query, channel_ids, excluded_channel_ids), params
+            scoped_sql(
+                query,
+                channel_ids,
+                excluded_channel_ids,
+                predicates=dimensions.bind(params) if dimensions else "",
+            ),
+            params,
         ).fetchall()
 
 
 def load_token_options(
-    start, end, *, include_failures=False, channel_ids=None, excluded_channel_ids=None
+    start,
+    end,
+    *,
+    include_failures=False,
+    channel_ids=None,
+    excluded_channel_ids=None,
+    dimensions=None,
 ):
     """Return the latest name of each token used in the selected interval."""
     return _load_usage_options(
@@ -685,11 +751,18 @@ def load_token_options(
         include_failures=include_failures,
         channel_ids=channel_ids,
         excluded_channel_ids=excluded_channel_ids,
+        dimensions=dimensions,
     )
 
 
 def load_group_options(
-    start, end, *, include_failures=False, channel_ids=None, excluded_channel_ids=None
+    start,
+    end,
+    *,
+    include_failures=False,
+    channel_ids=None,
+    excluded_channel_ids=None,
+    dimensions=None,
 ):
     """Return groups used in the selected interval."""
     return _load_usage_options(
@@ -703,6 +776,7 @@ def load_group_options(
         include_failures=include_failures,
         channel_ids=channel_ids,
         excluded_channel_ids=excluded_channel_ids,
+        dimensions=dimensions,
     )
 
 

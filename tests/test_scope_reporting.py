@@ -306,7 +306,7 @@ class ScopeSQLTest(unittest.TestCase):
         prefix = """WITH logs AS (SELECT * FROM jsonb_to_recordset(%(fixtures)s::jsonb) AS r(
             id bigint, created_at bigint, user_id bigint, username text, token_id bigint,
             token_name text, model_name text, quota numeric, prompt_tokens bigint,
-            completion_tokens bigint, other text, type integer, "group" text, channel_id bigint)), """
+            completion_tokens bigint, other text, type integer, "group" text, channel_id bigint)) """
         with psycopg.connect(
             row_factory=dict_row, options="-c default_transaction_read_only=on"
         ) as conn:
@@ -326,9 +326,9 @@ class ScopeSQLTest(unittest.TestCase):
                     with self.subTest(channels=channel_ids, field=field):
                         sql = (
                             prefix
-                            + report.scoped_sql(base, channel_ids, excluded_ids).split(
-                                "WITH ", 1
-                            )[1]
+                            + " SELECT * FROM ("
+                            + report.scoped_sql(base, channel_ids, excluded_ids)
+                            + ") AS result"
                         )
                         rows = conn.execute(
                             sql,
@@ -367,7 +367,7 @@ class ScopeSQLTest(unittest.TestCase):
                             )
                             query, params = mocked.execute.call_args.args
                             rows = conn.execute(
-                                prefix.removesuffix(", ") + " " + query,
+                                prefix + query,
                                 dict(params, fixtures=json.dumps(fixtures)),
                             ).fetchall()
                             expected = (

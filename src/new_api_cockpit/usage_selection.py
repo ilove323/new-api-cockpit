@@ -6,21 +6,20 @@ from werkzeug.datastructures import MultiDict
 REPEATED = {"user_id", "unowned_user", "model", "token_id", "group"}
 
 
-def selection_args(request, *, export=False):
+def selection_args(request):
     """Large selections use JSON arrays; never take the ledger or period from JSON."""
     args = request.args
     if any(len(args.getlist(field)) > 1 for field in ("scope_id", "start", "end")):
         raise ValueError("账本和查询时间不能重复。")
     if request.method == "GET":
         return args
-    allowed = REPEATED if export else {"token_id", "group"}
     if (request.content_length or 0) > 2 * 1024 * 1024:
         raise ValueError("筛选项过多。")
     body = request.get_json(silent=True)
     if (
         not isinstance(body, dict)
         or not body
-        or set(body) - allowed
+        or set(body) - REPEATED
         or set(args) & REPEATED
     ):
         raise ValueError("请将多选项放入 JSON 对象，查询范围放在网址中。")
@@ -70,12 +69,62 @@ def detail_filters(args):
     )
 
 
+def dimensions(args):
+    """Explicit API filters. An empty list of choices means no detail filter."""
+    owners = _ids(args, "user_id")
+    user = args.get("user", "").strip()
+    if len(args.getlist("user")) > 1 or len(user) > 256 or "\x00" in user:
+        raise ValueError("用户名筛选无效。")
+    unowned = sorted(_values(args, "unowned_user", 256))
+    if _flag(args, "missing_user"):
+        unowned.append(None)
+    if user and (owners or unowned):
+        raise ValueError("请按用户名或用户 ID 选择一种方式筛选。")
+    models = sorted(_values(args, "model", 512))
+    if _flag(args, "missing_model"):
+        models.append(None)
+    if not (owners or unowned or user or models):
+        return {}
+    return {"dimensions": Dimensions(owners, unowned, models, user)}
+
+
+@dataclass(frozen=True)
+class Dimensions:
+    owners: list[int]
+    unowned: list[str | None]
+    models: list[str | None]
+    username: str
+
+    def bind(self, params):
+        """Return only static predicates. All user values stay in driver parameters."""
+        clauses = []
+        if self.username:
+            params["match_username"] = self.username
+            clauses.append("username=%(match_username)s")
+        identity = []
+        if self.owners:
+            params["match_owners"] = self.owners
+            identity.append("user_id=ANY(%(match_owners)s::bigint[])")
+        if self.unowned:
+            params["match_unowned"] = self.unowned
+            name = "username=ANY(%(match_unowned)s::text[])"
+            if None in self.unowned:
+                name += " OR username IS NULL"
+            identity.append(f"(user_id IS NULL AND ({name}))")
+        if identity:
+            clauses.append("(" + " OR ".join(identity) + ")")
+        if self.models:
+            params["match_models"] = self.models
+            expr = "model_name=ANY(%(match_models)s::text[])"
+            if None in self.models:
+                expr += " OR model_name IS NULL"
+            clauses.append("(" + expr + ")")
+        return "".join(" AND " + clause for clause in clauses)
+
+
 @dataclass(frozen=True)
 class ExportSelection:
     query: dict
-    users: set
-    unowned: set
-    models: set
     summarize_models: bool
 
     @classmethod
@@ -86,25 +135,7 @@ class ExportSelection:
             or "user" in args
         ):
             raise ValueError("筛选导出请使用 user_id 和有效的模型展示方式。")
-        unowned = _values(args, "unowned_user", 256)
-        if _flag(args, "missing_user"):
-            unowned.add(None)
-        models = _values(args, "model", 512)
-        if _flag(args, "missing_model"):
-            models.add(None)
         return cls(
-            detail_filters(args),
-            set(_ids(args, "user_id")),
-            unowned,
-            models,
+            {**detail_filters(args), **dimensions(args)},
             args.get("model_mode") == "summary",
         )
-
-    def matches(self, row):
-        if self.models and row["model_name"] not in self.models:
-            return False
-        if not self.users and not self.unowned:
-            return True
-        if row["user_id"] is None:
-            return row["username"] in self.unowned
-        return row["user_id"] in self.users

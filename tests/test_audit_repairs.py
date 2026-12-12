@@ -492,7 +492,7 @@ class PerformanceDatabaseTest(unittest.TestCase):
             baseline = conn.execute(report.SQL, params).fetchall()
             for row in baseline:
                 row.pop("metadata_invalid", None)
-            expected = report.decorate(baseline, {})
+            expected = report.decorate(report.group_usage(baseline), {})
             actual = report.decorate(fallback.aggregate(records, True), {})
             # Nested snapshots are deliberately text in SQL; numeric comparisons
             # focus on all displayed totals, grouping and formula amounts.

@@ -358,3 +358,140 @@ class ReconcileTest(unittest.TestCase):
                 ).status_code,
                 400,
             )
+
+    def test_filters_apply_before_decoding_even_on_fallback_and_filter_option_routes(
+        self,
+    ):
+        from io import BytesIO
+
+        self.add(1, model="gpt-b", username="=danger", token=10)
+        self.add(2, model="claude-a", username="=danger", token=20)
+        self.add(
+            3,
+            model="claude-a",
+            user=2,
+            username="elsewhere",
+            token=30,
+            other="{corrupt",
+        )
+        self.add(
+            4,
+            model="claude-a",
+            user=2,
+            username="elsewhere",
+            kind=5,
+            token=40,
+            other="{corrupt",
+        )
+        self.add(
+            5,
+            model="claude-a",
+            username="=danger",
+            kind=5,
+            token=20,
+            other=dict(status_code=429),
+        )
+        self.add(6, model="claude-a", username="older", token=21)
+        with self.connect() as conn:
+            conn.execute("""UPDATE logs SET "group"='other' WHERE user_id=2""")
+        client = app.test_client()
+
+        def query(suffix, **params):
+            r = client.get(
+                "/cockpit/api/statistics/" + suffix,
+                auth=session_auth("admin"),
+                query_string={"start": DAY, "end": DAY, **params},
+            )
+            self.assertEqual(r.status_code, 200)
+            return r
+
+        with patch.object(
+            report.metadata_fallback,
+            "load",
+            side_effect=AssertionError("read unrelated user's invalid log"),
+        ):
+            empty = query("usage", user="absent").json
+            self.assertEqual(empty["rows"], [])
+            self.assertEqual(empty["totals"]["rpm"], "0")
+            only = query("usage", model="gpt-b").json
+            self.assertEqual([r["model_name"] for r in only["rows"]], ["gpt-b"])
+            self.assertEqual(Decimal(only["totals"]["amount"]), 1)
+            res = query("export", user="=danger", model="claude-a")
+            workbook = load_workbook(BytesIO(res.data))
+            res.close()
+            self.assertEqual(workbook.active["D3"].value, "claude-a")
+            self.assertEqual(workbook.active.max_row, 4)
+            self.assertEqual(workbook.active["C3"].value, 1)
+            args = {"user_id": 1, "model": "claude-a", "include_failures": "1"}
+            rows = query("usage/by-token", **args).json["rows"]
+            self.assertEqual(sum(r["request_count"] for r in rows), 2)
+            self.assertEqual(sum(r["failure_count"] for r in rows), 1)
+            tokens = query("usage/tokens", **args).json["rows"]
+            self.assertEqual({r["token_id"] for r in tokens}, {20, 21})
+            self.assertEqual(
+                query("usage/groups", **args).json["rows"], [{"group_name": "group"}]
+            )
+            self.assertEqual(
+                query("usage/by-selection", **args, token_id=20).json["rows"][0][
+                    "request_count"
+                ],
+                1,
+            )
+        broken = query("usage", user_id=2, model="claude-a", include_failures="1").json
+        self.assertEqual(broken["totals"]["request_count"], 1)
+        self.assertEqual(broken["rows"][0]["failure_count"], 1)
+        self.assertEqual(broken["rows"][0]["metadata_error_count"], 1)
+
+    def test_nullable_ids_zero_values_and_expression_buckets_survive_both_paths(self):
+        import base64
+
+        expr = 'len <= 10 ? tier("a", p * 2 + cr * 0.2 + cc * 2.5 + c * 10) : tier("b", p * 4 + cr * 0.4 + cc * 5 + c * 20)'
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO options VALUES('billing_setting.billing_mode',%s),('billing_setting.billing_expr',%s)",
+                (json.dumps({"model": "tiered_expr"}), json.dumps({"model": expr})),
+            )
+        self.add(1, token=0, name="", model="", user=0, username="")
+        self.add(2, token=None, name="", model=None, user=None, username="")
+        self.add(3, token=7, other=dict(RATE, cache_creation_ratio_5m=1.25))
+        self.add(
+            4,
+            token=7,
+            other=dict(
+                RATE,
+                expr_b64=base64.b64encode(expr.encode()).decode(),
+                matched_tier="a",
+            ),
+        )
+        self.add(
+            5,
+            token=7,
+            other=dict(
+                RATE,
+                expr_b64=base64.b64encode(expr.encode()).decode(),
+                matched_tier="b",
+            ),
+        )
+        for fallback in (False, True):
+            if fallback:
+                self.add(6, token=11, other="not valid")
+            rows = report.load_report(DAY, DAY, by_token=True)
+            priced = [
+                r for r in rows if r["model_name"] == "model" and r["token_id"] == 7
+            ]
+            self.assertEqual(
+                [(r["tier_name"], r["request_count"], r["amount"]) for r in priced],
+                [("a", 2, 2), ("b", 1, 1)],
+            )
+            self.assertEqual(
+                [r["write_price"] for r in priced], [Decimal("2.5"), Decimal(5)]
+            )
+            self.assertEqual({r["model_name"] for r in rows}, {"model", None, ""})
+            self.assertEqual(report.totals(rows)["request_count"], 5 + int(fallback))
+            for ident in (None, 0):
+                selected = report.load_report(
+                    DAY, DAY, by_token=True, token_ids=[ident]
+                )
+                self.assertEqual(
+                    [(r["user_id"], r["token_id"]) for r in selected], [(ident, ident)]
+                )

@@ -9,7 +9,7 @@ import unittest
 from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
-from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, SQL
+from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, SQL, group_usage
 
 
 @unittest.skipUnless(os.environ.get("PGHOST"), "PostgreSQL integration requires PGHOST")
@@ -41,8 +41,8 @@ class UsageSQLTest(unittest.TestCase):
                 id bigint, created_at bigint, user_id bigint, username text,
                 token_id bigint, token_name text, model_name text, other text,
                 type int, "group" text)
-        ), errors AS MATERIALIZED ("""
-        query = FAILURE_SQL.replace("WITH errors AS MATERIALIZED (", prefix, 1)
+        ) SELECT * FROM ("""
+        query = prefix + FAILURE_SQL + ") AS result"
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -110,8 +110,8 @@ class UsageSQLTest(unittest.TestCase):
                 token_id bigint, token_name text, model_name text,
                 quota bigint, prompt_tokens bigint, completion_tokens bigint, other text,
                 type int, "group" text)
-        ), source AS MATERIALIZED ("""
-        query = SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
+        ) SELECT * FROM ("""
+        query = prefix + SQL + ") AS result"
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -128,7 +128,7 @@ class UsageSQLTest(unittest.TestCase):
                     groups=None,
                 ),
             ).fetchall()
-        by_model = {row["model_name"]: row for row in rows}
+        by_model = {row["model_name"]: row for row in group_usage(rows)}
         for model, _, p, c, cr, cw, clean, total in cases:
             row = by_model[model]
             self.assertEqual(row["input_tokens"], clean * 3)
@@ -174,8 +174,8 @@ class UsageSQLTest(unittest.TestCase):
                 token_id bigint, token_name text, model_name text,
                 quota bigint, prompt_tokens bigint, completion_tokens bigint, other text,
                 type int, "group" text)
-        ), source AS MATERIALIZED ("""
-        query = SITE_USAGE_SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
+        ) SELECT * FROM ("""
+        query = prefix + SITE_USAGE_SQL + ") AS result"
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -205,6 +205,8 @@ class UsageSQLTest(unittest.TestCase):
                     groups=None,
                 ),
             ).fetchall()
+        split = sorted(group_usage(split), key=lambda r: r["token_id"])
+        merged = group_usage(merged)
         self.assertEqual([row["token_id"] for row in split], [1, 2])
         self.assertEqual([row["token_name"] for row in split], ["same-name"] * 2)
         self.assertEqual(len(merged), 1)
