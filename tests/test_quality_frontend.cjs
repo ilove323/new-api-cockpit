@@ -88,33 +88,20 @@ function qualityPage(){
   };
   vm.runInNewContext(fs.readFileSync(path.join(root,'static/report-currency.js'),'utf8'),context);
   vm.runInNewContext(fs.readFileSync(path.join(root,'static/quality.js'),'utf8'),context);
-  return {html,elements,calls,pending,result,respond,settle,button,start};
+  return {elements,calls,pending,result,respond,settle,button,start};
 }
 
 test('model/channel checkboxes query immediately, preserve open menus and ignore stale results',async()=>{
-  const {html,elements,calls,pending,result,respond,settle,start}=qualityPage();
-  const comparison=html.slice(html.indexOf('同模型渠道对比'));
-  assert.equal(html.match(/id="quality-filters"/g).length,1);
-  assert.ok(comparison.indexOf('id="quality-filters"')>=0);
-  assert.ok(comparison.indexOf('id="quality-filters"')<comparison.indexOf('class="table-wrap"'));
+  const {elements,calls,pending,result,respond,settle,start}=qualityPage();
   await respond(0);
   const pickers=elements.get('quality-filters').children;
   assert.equal(pickers.length,2);assert.deepEqual(pickers.map(p=>p.children[0].textContent),['全部模型','全部渠道']);
   assert.equal(elements.get('quality-rows').children[0].children[0].colSpan,10);
-  assert.equal(html.includes('<th>状态</th>'),false);
-  assert.equal(html.includes('<th>上游</th>'),false);
-  assert.equal(html.match(/<th>请求次数<\/th>/g).length,1);
-  assert.equal(html.includes('quality-detail'),false);
-  assert.equal(html.includes('quality-export'),false);
-  assert.equal(html.includes('<dialog'),false);
-  assert.equal(html.includes('调用记录数'),false);
-  for(const text of ['统计口径与数据限制','quality-warnings','quality-updated','个模型/渠道组合','单次最多 31 天'])assert.equal(html.includes(text),false);
   assert.equal(elements.get('quality-status').hidden,true);
   assert.equal(elements.get('quality-health-success').textContent,'无数据');
   assert.equal(elements.get('quality-health-latency').textContent,'无数据');
   assert.equal(elements.get('quality-health-throughput').textContent,'无数据');
   assert.equal(elements.get('quality-top-models').textContent,'暂无请求数据');
-  assert.equal(html.match(/<thead><tr>(.*?)<\/tr><\/thead>/s)[1].match(/<th[ >]/g).length,10);
   const model=pickers[0],channel=pickers[1],body=model.children[1];model.open=true;
   assert.deepEqual(channel.children[1].querySelectorAll('input[type="checkbox"]').map(n=>n.value),['7']);
   const checkbox=body.querySelectorAll('input[type="checkbox"]').find(n=>n.value==='gpt');

@@ -86,11 +86,16 @@ test('batch confirmation sends the frozen ID once per wave, even on a double cli
     }
   });
   await batch(h,'b');
+  const sent=h.calls.find(c=>c.url.endsWith('/groups/preview')).body;
+  assert.equal(sent.target_group,'b');assert.equal(sent.all_filtered,true);
+  assert.deepEqual(sent.filters.user_statuses,[1]);assert.deepEqual(sent.filters.token_statuses,[1,2,3,4]);
   assert.deepEqual(writes(h),[]);assert.equal(h.elements.get('batch-dialog').open,true);
   const apply=h.elements.get('batch-apply');
   await Promise.all([apply.fire('click'),apply.fire('click')]);
   assert.deepEqual(writes(h).map(c=>c.url),Array(2).fill('/cockpit/api/keys/operations/fixture-op/apply'));
   assert.equal(h.elements.get('batch-dialog').open,true);
+  assert.deepEqual(writes(h).map(c=>c.body),[{},{}]);
+  assert.deepEqual(h.elements.get('batch-rows').children.map(r=>Number(r.dataset.id)),ids);
   assert.deepEqual(h.elements.get('batch-rows').children.map(r=>r.lastChild.textContent),Array(6).fill('成功'));
   assert.match(h.elements.get('batch-progress').textContent,/6 个结果/);
 });
@@ -173,8 +178,65 @@ test('an interrupted or inconsistent wave cannot trigger the next group or a sec
     assert.equal(e('batch-cancel').disabled,false);
   }
 });
-test('first user column spans only its own KEY rows, zero-KEY users retain a placeholder',async()=>{const h=await harness();const two={...h.user,token_count:2,tokens:[h.row,{...h.row,id:11}]};const none={...h.user,id:3,username:'empty-user',tokens:[],token_count:0};h.setHandler(c=>c.url.includes('/query/')?{rows:[two,none],total:2,total_keys:2}:undefined);await h.elements.get('management-refresh').fire('click');await settle();const rows=h.elements.get('management-rows').children;assert.equal(rows.length,3);assert.equal(rows[0].firstChild.rowSpan,2);assert.equal(rows[0].children.length,11);assert.equal(rows[1].children.length,10);assert.equal(rows[2].firstChild.rowSpan,1);assert.equal(rows[2].children[1].colSpan,10);assert.equal(rows[2].children[1].textContent,'暂无 KEY');assert.deepEqual(rows.map(n=>n.dataset.userId),[2,2,3]);});
-test('KEY selection selects child IDs, ignores no-KEY rows and keeps total KEY count separate',async()=>{const h=await harness();h.setHandler(c=>c.url.includes('/query/')?{rows:[{...h.user,token_count:2,tokens:[h.row,{...h.row,id:11}]},{...h.user,id:3,tokens:[],token_count:0}],total:25,total_keys:70}:c.url.endsWith('/groups/preview')?frozen('fixture-op','',[10,11],false):undefined);await h.elements.get('management-refresh').fire('click');await settle();await h.elements.get('management-head').firstChild.children[1].firstChild.fire('change');assert.equal(h.elements.get('token-selection-count').textContent,'已选 0 个 KEY');const check=h.elements.get('management-head').firstChild.children[1].firstChild;check.checked=true;await check.fire('change');assert.equal(h.elements.get('token-selection-count').textContent,'已选 2 个 KEY');await h.elements.get('batch-preview').fire('click');const payload=h.calls.filter(c=>c.url.endsWith('/groups/preview')).at(-1).body;assert.deepEqual(payload.token_ids,[10,11]);assert.equal(payload.all_filtered,false);await h.elements.get('select-filtered').fire('click');assert.equal(h.elements.get('token-selection-count').textContent,'已选全部筛选结果（70 个 KEY）');});
+// Public projection from list_grouped on the isolated SQL fixture. The
+// database test checks these same owner/child IDs against the live query.
+const grouped=require('./fixtures/key-groups.json');
+test('selecting a page targets its matched children, and a new empty result clears the selection',async()=>{
+  const h=await harness(),el=id=>h.elements.get(id);
+  let result=grouped.matched;
+  h.setHandler(c=>c.url.includes('/query/')?result:c.url.endsWith('/groups/preview')?frozen('fixture-op','b',[10,11],false):undefined);
+  await el('management-refresh').fire('click');await settle();
+  const rows=el('management-rows').children;
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].firstChild.rowSpan,2);
+  const selectAll=el('management-head').firstChild.children[1].firstChild;
+  selectAll.checked=true;await selectAll.fire('change');
+  assert.equal(el('token-selection-count').textContent,'已选 2 个 KEY');
+  await batch(h,'b');
+  const preview=h.calls.find(c=>c.url.endsWith('/groups/preview')).body;
+  assert.deepEqual([...preview.token_ids].sort(),[10,11]);
+  assert.equal(preview.all_filtered,false);
+  await el('batch-cancel').fire('click');
+  result=grouped.empty;
+  el('management-keyword').value='no-match';await el('management-search').fire('submit');await settle();
+  assert.match(el('management-rows').firstChild.firstChild.textContent,/没有符合筛选条件/);
+  assert.equal(el('management-head').firstChild.children[1].firstChild.disabled,true);
+  assert.equal(el('token-selection-count').textContent,'已选 0 个 KEY');
+  assert.deepEqual(writes(h),[]);
+});
+test('page selection and all filtered KEYs use different counts',async()=>{
+  const h=await harness(),el=id=>h.elements.get(id);
+  // 18 two-KEY owners plus 32 one-KEY owners on p1, one owner with 2 KEYs on p2.
+  const owners=Array.from({length:50},(_,i)=>{
+    const id=52-i,username='user-'+id,token_count=i<18?2:1;
+    const tokens=Array.from({length:token_count},(_,j)=>({...h.row,id:200-i*2-j,user_id:id,username}));
+    return {...h.user,id,username,tokens,token_count};
+  }).concat(grouped.matched.rows);
+  h.setHandler(c=>{
+    if(!c.url.includes('/query/'))return;
+    const {page,page_size}=c.body;
+    return {rows:owners.slice((page-1)*page_size,page*page_size),total:owners.length,total_keys:70,page};
+  });
+  await el('management-refresh').fire('click');await settle();
+  assert.equal(el('management-rows').children.length,68);
+  assert.equal(el('page-next').disabled,false);
+  await el('page-next').fire('click');await settle();
+  assert.equal(h.calls.at(-1).body.page,2);
+  assert.equal(el('management-rows').children.length,2);
+  const box=el('management-head').firstChild.children[1].firstChild;
+  box.checked=true;await box.fire('change');
+  assert.equal(el('token-selection-count').textContent,'已选 2 个 KEY');
+  await el('select-filtered').fire('click');
+  assert.equal(el('token-selection-count').textContent,'已选全部筛选结果（70 个 KEY）');
+});
+test('defensive rendering: a legacy empty child list never invents a selectable KEY',async()=>{
+  const h=await harness();
+  h.setHandler(c=>c.url.includes('/query/')?{rows:[{...h.user,tokens:[],token_count:0}],total:1,total_keys:0}:undefined);
+  await h.elements.get('management-refresh').fire('click');await settle();
+  const rows=h.elements.get('management-rows');
+  assert.equal(rows.firstChild.children[1].textContent,'暂无 KEY');
+  assert.equal(rows.querySelectorAll('input').length,0);
+});
 test('token page has only KEY actions; new KEY binds owner and edit binds KEY ID',async()=>{
   const h=await harness();const owner=h.elements.get('management-rows').firstChild.firstChild;
   const actions=owner.children.find(n=>n.className==='user-actions');

@@ -1,0 +1,9 @@
+[
+  {"reply":"ok","read":"removed","outcome":"applied","verified":true,"applied":true},
+  {"reply":"lost","read":"removed","outcome":"applied","verified":true,"applied":true},
+  {"reply":"ok","read":"present","outcome":"not_applied","verified":false,"applied":false},
+  {"reply":"lost","read":"present","outcome":"unknown","verified":false,"applied":false},
+  {"reply":"ok","read":429,"outcome":"acknowledged","verified":null,"applied":true},
+  {"reply":"lost","read":429,"outcome":"unknown","verified":null,"applied":false},
+  {"reply":"ok","read":503,"outcome":"acknowledged","verified":null,"applied":true}
+]

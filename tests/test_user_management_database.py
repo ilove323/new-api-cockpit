@@ -1,6 +1,7 @@
 """Disposable PostgreSQL fixture only; all New API mutation calls are mocked."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import threading
@@ -1037,6 +1038,28 @@ class UserManagementDatabaseTest(unittest.TestCase):
                 self.assertNotIn("fixture-complete-key", str(item))
                 self.assertNotIn("access_token", item["before_data"])
                 self.assertEqual(item["state"], "success")
+
+    def test_grouped_frontend_sample_uses_matched_owners_not_the_users_directory(self):
+        # Only the public fields used by the two frontend fixtures are pinned.
+        # Adding another field is harmless. A zero-key owner has no match.
+        cases = json.loads(
+            Path(__file__).with_name("fixtures").joinpath("key-groups.json").read_text()
+        )
+        for name, filters in (("matched", {}), ("empty", {"user_id": 3})):
+            actual = app.json.loads(
+                app.json.dumps(manage.list_grouped("admin", filters))
+            )
+            expected = cases[name]
+            self.assertEqual(actual["total"], expected["total"])
+            self.assertEqual(actual["total_keys"], expected["total_keys"])
+            self.assertEqual(len(actual["rows"]), len(expected["rows"]))
+            for row, user in zip(actual["rows"], expected["rows"], strict=True):
+                for key in user.keys() - {"tokens"}:
+                    self.assertEqual(row[key], user[key])
+                self.assertTrue(user["tokens"])
+                for item, child in zip(row["tokens"], user["tokens"], strict=True):
+                    self.assertEqual({k: item[k] for k in child}, child)
+                    self.assertNotIn("key", item)
 
     def test_key_only_grouped_list_pages_owners_without_splitting_children(self):
         result = manage.list_grouped("admin", {"page_size": 1})

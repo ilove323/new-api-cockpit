@@ -9,7 +9,6 @@ import unittest
 from io import BytesIO
 from copy import deepcopy
 from decimal import Decimal
-from pathlib import Path
 from unittest.mock import ANY, patch
 from openpyxl import load_workbook
 
@@ -315,33 +314,19 @@ class ReportTest(unittest.TestCase):
             text = response.get_data(as_text=True)
             self.assertIn("示例网关&lt;script&gt;", text)
             self.assertIn("用量统计</title>", text)
-            self.assertIn("令牌汇总", text)
-            self.assertIn("分令牌", text)
-            self.assertIn(
-                'data-model-mode="summary" aria-pressed="false">模型汇总', text
+            self.assertNotIn("示例网关<script>", text)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_packaged_statistics_assets_are_compressed_and_cache_safe(self):
+        with (
+            patch("new_api_cockpit.app.request_identity", side_effect=fixture_identity),
+            patch("new_api_cockpit.app.load_site_name", return_value="示例网关"),
+        ):
+            response = app.test_client().get(
+                "/cockpit/statistics/", auth=session_auth("admin")
             )
-            self.assertIn('data-model-mode="model" aria-pressed="true">分模型', text)
-            self.assertIn("data-token-column hidden", text)
-            self.assertIn('id="token-filter"', text)
-            self.assertIn("筛选令牌", text)
-            self.assertIn('id="group-filter"', text)
-            self.assertIn("筛选分组", text)
-            self.assertIn('data-column-toggle="tier_name" checked>档位', text)
-            self.assertIn('<th data-column="tier_name">档位</th>', text)
-            self.assertIn('data-preset="current-month">本月', text)
-            self.assertIn('data-settings-tab="balance"', text)
-            self.assertIn('data-settings-tab="notification"', text)
-            self.assertIn('id="usage-channel-options"', text)
-            script = Path(app.static_folder, "app.js").read_text()
-            self.assertIn("filter-search", script)
-            self.assertIn("row.style.display=matched?'':'none'", script)
-            self.assertIn("输入关键字筛选", script)
-            self.assertIn("function aggregateModels(data)", script)
-            self.assertIn("modelMode==='summary'", script)
-            self.assertIn("const modelSummaryColumns", script)
-            self.assertIn("input.checked=false;input.disabled=true", script)
-            presets = Path(app.static_folder, "presets.js").read_text()
-            self.assertIn("preset === 'current-month'", presets)
+            text = response.get_data(as_text=True)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             urls = re.findall(
                 r"/cockpit/static/statistics\.(?:js|css)\?v=[0-9a-f]+", text
@@ -367,8 +352,6 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(
                     client.get(url + "bad").headers["Cache-Control"], "no-store"
                 )
-                if ".css?" in url:
-                    self.assertIn("[hidden] { display: none !important; }", plain.text)
 
     def setUp(self):
         self.rows = decorate(

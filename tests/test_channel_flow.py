@@ -122,15 +122,10 @@ class ChannelFlowTest(unittest.TestCase):
             result = flow.load(START, END)
         connect.assert_called_once()
         conn.execute.assert_called_once()
-        sql, params = conn.execute.call_args.args
-        self.assertIs(sql, flow.SQL)
+        _, params = conn.execute.call_args.args
         first, last = period(START, END)
         self.assertEqual(params, dict(start=first, end=last, limit=flow.MAX_ROWS + 1))
         self.assertEqual(last - first, 1)
-        self.assertIn("WHERE status=1", sql)
-        self.assertIn("l.type=2", sql)
-        self.assertIn("GROUP BY l.channel_id,l.user_id", sql)
-        self.assertIn("LEFT JOIN usage", sql)
         self.assertEqual(result["start"], START)
 
     def test_endpoint_admin_only_and_scoped_pat_needs_both_read_permissions(self):

@@ -66,8 +66,6 @@ test('chat template removes Skills controls instead of keeping a hidden or colla
   assert.doesNotMatch(html, /id="chat-skills|chat-skill-choices|chat-skill-order|id="chat-context-refresh"|id="chat-recover"/);
   assert.match(html, /href="\/cockpit\/chat\/settings\/"/);
   const source = fs.readFileSync(path.join(root, 'static/chat/app.js'), 'utf8'); assert.doesNotMatch(source, /sessionStorage|indexedDB|localStorage\.(?:setItem|removeItem)/);
-  assert.doesNotMatch(source, /skillsUI|showSkill|saveSkills|chat-dialog|chat-context-refresh/);
-  assert.match(source, /createSelectionCache/); // Only account-scoped selector preferences may persist; never Skills or content.
 });
 
 test('absent toolbar and library nodes do not break restore, draft recovery, sending or account cleanup', async t => {

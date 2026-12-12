@@ -586,3 +586,26 @@ test('a 7.3 exchange-rate half-cent across many charges rounds once in cards, de
   await switchButton(h,'detail','USD').fire('click');
   assert.equal(amount('rows'),'0.35');assert.equal(amount('totals'),'0.35');
 });
+test('same-named owners and model filters intersect in both rows and footer without changing the ledger',async()=>{
+  const h=harness({site:'USD',usageRows:[
+    {...row,user_id:1,model_name:'main',amount:'50'},
+    {...row,user_id:2,model_name:'main',amount:'3'},
+    {...row,user_id:2,model_name:'second',amount:'70'},
+    {...row,user_id:1,model_name:'second',amount:'1000'}
+  ]});
+  await h.run('query()');
+  const el=id=>h.elements.get(id);
+  const total=()=>el('totals').children[0].children.find(c=>c.dataset.column==='amount').textContent;
+  assert.equal(el('amount').textContent,'$ 1,123');
+  h.select('user','2');
+  await el('user-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(total(),'73');
+  h.select('model','model:main');
+  await el('model-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(el('rows').children.length,1);
+  const match=el('rows').children[0].children;
+  assert.equal(match.find(c=>c.dataset.column==='amount').textContent,'3');
+  assert.equal(match.find(c=>c.dataset.column==='model_name').textContent,'main');
+  assert.equal(total(),'3');assert.equal(el('amount').textContent,'$ 1,123');
+  assert.equal(h.requests.length,1);
+});

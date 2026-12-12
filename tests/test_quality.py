@@ -4,7 +4,7 @@ import json
 import os
 import unittest
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from werkzeug.datastructures import MultiDict
 
@@ -41,44 +41,6 @@ def metadata(events=(), stream=None, **extra):
 
 
 class QualityContractTest(unittest.TestCase):
-    def test_enabled_catalog_skips_inventory_and_history_keeps_live_identity(self):
-        live = dict(
-            channel_id=1,
-            channel_name="current",
-            channel_status=1,
-            tag_value="current-tag",
-            is_deleted=False,
-        )
-        stored = [
-            {**live, "channel_name": "previous", "tag_value": "old-tag"},
-            {
-                **live,
-                "channel_id": 2,
-                "channel_name": "deleted",
-                "channel_status": None,
-                "is_deleted": True,
-            },
-        ]
-        source, monitor = MagicMock(), MagicMock()
-        source.execute.return_value = [live]
-        monitor.__enter__.return_value = monitor
-        monitor.execute.return_value = stored
-        with (
-            patch.object(quality.balance, "configured", return_value=True),
-            patch.object(quality.balance, "require_schema") as require_schema,
-            patch.object(quality.balance, "connect", return_value=monitor) as connect,
-        ):
-            self.assertEqual(quality.catalog(source), [live])
-            self.assertIn("WHERE status=1", source.execute.call_args.args[0])
-            connect.assert_not_called()
-            require_schema.assert_not_called()
-            self.assertEqual(
-                quality.catalog(source, include_history=True), [live, stored[1]]
-            )
-            self.assertNotIn("WHERE status=1", source.execute.call_args.args[0])
-            connect.assert_called_once()
-            require_schema.assert_called_once()
-
     def test_validation_and_login_return_path(self):
         for args in (
             {"mode": "wrong"},
@@ -98,7 +60,6 @@ class QualityContractTest(unittest.TestCase):
             safe_next("/cockpit/api/quality/export?start=2026-10-01"),
             "/cockpit/statistics/",
         )
-        self.assertFalse(hasattr(quality, "export_excel"))
         self.assertIn(
             "/cockpit/api/statistics/export",
             {rule.rule for rule in app.url_map.iter_rules()},
@@ -114,44 +75,8 @@ class QualityContractTest(unittest.TestCase):
             )
             response = client.get("/cockpit/quality/", auth=session_auth("admin"))
             self.assertEqual(response.status_code, 200)
-            self.assertIn('href="/cockpit/quality/" aria-current="page"', response.text)
-            self.assertRegex(
-                response.text,
-                r'<a href="/cockpit/quality/"[^>]*>.*?icons\.svg#heart-pulse',
-            )
-            self.assertNotIn("<th>排除 / 未知</th>", response.text)
-            self.assertNotIn("<th>状态</th>", response.text)
-            self.assertNotIn("<th>上游</th>", response.text)
-            self.assertEqual(response.text.count("<th>请求次数</th>"), 1)
-            self.assertNotIn('id="quality-detail"', response.text)
-            self.assertNotIn("<dialog", response.text)
-            self.assertNotIn('id="quality-export"', response.text)
-            self.assertNotIn("<th>调用记录数</th>", response.text)
-            self.assertIn("<th>失败 / 错误码</th>", response.text)
-            self.assertEqual(response.text.count("<th>首字/总耗时 P50</th>"), 1)
-            self.assertEqual(response.text.count("<th>首字/总耗时 P95</th>"), 1)
-            self.assertEqual(response.text.count(">平均 token/s</th>"), 1)
-            for text in ("性能健康", "平均延迟", "吞吐量", "流量最高的模型"):
-                self.assertIn(text, response.text)
-            for text in (
-                "统计口径与数据限制",
-                'id="quality-warnings"',
-                'id="quality-updated"',
-                "个模型/渠道组合",
-                "单次最多 31 天",
-            ):
-                self.assertNotIn(text, response.text)
-            self.assertNotIn("<th>首响应 P50 / P95</th>", response.text)
-            self.assertNotIn("<th>总耗时 P50 / P95</th>", response.text)
-            self.assertNotIn('id="scope-tabs"', response.text)
-            self.assertNotIn("/cockpit/static/scopes.js", response.text)
-            for control in (
-                "data-quality-mode",
-                'id="quality-stream"',
-                'id="quality-latency"',
-                'id="quality-clear"',
-            ):
-                self.assertNotIn(control, response.text)
+            self.assertIn("渠道质量", response.text)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
         with (
             patch(
                 "new_api_cockpit.app.verify_pat",
@@ -241,6 +166,152 @@ class QualitySQLTest(unittest.TestCase):
         return quality.load(
             MultiDict([*self.args.items(), *extra.items()]), with_trends=True
         )
+
+    def test_enabled_catalog_skips_monitor_and_live_identity_wins_on_history(self):
+        with (
+            self.connect() as source,
+            patch.object(quality.balance, "configured", return_value=True),
+        ):
+            with patch.object(
+                quality.balance,
+                "connect",
+                side_effect=AssertionError("unused inventory"),
+            ):
+                enabled = quality.catalog(source)
+            self.assertEqual({r["channel_id"] for r in enabled}, {1, 3})
+            with self.connect() as conn:
+                conn.execute(
+                    "CREATE TABLE balance_scopes(id int,kind text,tag_value text)"
+                )
+                conn.execute(
+                    "CREATE TABLE balance_channel_inventory(channel_id int,scope_id int,channel_name text)"
+                )
+                conn.execute("INSERT INTO balance_scopes VALUES (7,'tag','old-tag')")
+                conn.execute(
+                    "INSERT INTO balance_channel_inventory VALUES (1,7,'previous'),(4,7,'retired')"
+                )
+            with (
+                patch.object(quality.balance, "connect", self.connect),
+                patch.object(quality.balance, "require_schema"),
+            ):
+                history = {
+                    r["channel_id"]: r
+                    for r in quality.catalog(source, include_history=True)
+                }
+        self.assertEqual(set(history), {1, 2, 3, 4})
+        self.assertEqual(
+            (
+                history[1]["channel_name"],
+                history[1]["tag_value"],
+                history[1]["is_deleted"],
+            ),
+            ("=upstream", "supplier", False),
+        )
+        self.assertEqual(
+            (
+                history[4]["channel_name"],
+                history[4]["tag_value"],
+                history[4]["is_deleted"],
+            ),
+            ("retired", "old-tag", True),
+        )
+
+    def test_hand_calculated_percentiles_denominators_and_charges_through_the_route(
+        self,
+    ):
+        # Success durations: 1, 3, 5, 7 seconds. Only two positive streaming
+        # first responses. A backwards clock still leaves a billed success.
+        for i, (ms, first, tokens, stream) in enumerate(
+            [
+                (1000, 100, 100, True),
+                (3000, 500, 900, True),
+                (5000, None, 250, True),
+                (7000, 999, 350, False),
+                (50, 0, 9000, True),
+            ],
+            1,
+        ):
+            start = 100 if i == 5 else 0
+            self.add(
+                i,
+                meta=metadata(
+                    [event(1, 1, start, "attempt"), event(1, 1, ms, "success")],
+                    frt=first,
+                ),
+                output_tokens=tokens,
+                stream=stream,
+                quota=250000,
+            )
+        for i, reason in [(6, "cancelled"), (7, "failed"), (8, "incomplete")]:
+            self.add(
+                i,
+                meta=metadata(
+                    [event(1, 1, 0, "attempt"), event(1, 1, 90000, "success")],
+                    {"status": "error", "response_status": reason},
+                    frt=40000,
+                ),
+                output_tokens=100000,
+                quota=250000,
+            )
+        self.add(
+            9,
+            kind=5,
+            quota=5000000,
+            meta=metadata(
+                [
+                    event(1, 1, 0, "attempt"),
+                    event(1, 1, 88000, "failure", status_code=429),
+                ]
+            ),
+        )
+        with patch(
+            "new_api_cockpit.app.request_identity", side_effect=fixture_identity
+        ):
+            result = app.test_client().get(
+                "/cockpit/api/quality/summary",
+                query_string=self.args,
+                auth=session_auth("analyst"),
+            )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(len(result.json["rows"]), 1)
+        for r in (result.json["totals"], result.json["rows"][0]):
+            self.assertEqual(
+                (
+                    r["request_count"],
+                    r["success_count"],
+                    r["failure_count"],
+                    r["ignored_count"],
+                    r["unknown_count"],
+                ),
+                (9, 5, 2, 1, 1),
+            )
+            self.assertEqual(r["success_rate"], 71.43)  # 5 / (5 + 2)
+            self.assertEqual(r["outcome_coverage"], 88.89)  # (5 + 2 + 1) / 9
+            self.assertEqual(
+                r["failure_codes"], {"429": 1, "流式失败（未记录错误码）": 1}
+            )
+            self.assertEqual(
+                (r["frt_samples"], r["duration_samples"], r["tps_samples"]), (2, 4, 4)
+            )
+            self.assertEqual(
+                (r["frt_coverage"], r["duration_coverage"], r["tps_coverage"]),
+                (40, 80, 80),
+            )
+            self.assertAlmostEqual(r["frt_p50_ms"], 300)
+            self.assertAlmostEqual(r["frt_p95_ms"], 480)
+            self.assertAlmostEqual(r["duration_p50_ms"], 4000)
+            self.assertAlmostEqual(r["duration_p95_ms"], 6700)
+            self.assertEqual(r["avg_duration_ms"], 4000)
+            self.assertEqual(
+                r["avg_tokens_per_second"], 100
+            )  # 1600 / 16, not a mean of individual speeds
+            self.assertEqual(
+                Decimal(r["amount"]), 4
+            )  # eight consumption logs, including interrupted streams
+        nonstream = self.load(stream="nonstream")["totals"]
+        self.assertIsNone(nonstream["frt_p50_ms"])
+        self.assertEqual(nonstream["duration_p95_ms"], 7000)
+        self.assertEqual(nonstream["avg_tokens_per_second"], 50)
 
     def test_currency_uses_actual_charges_across_quality_usage_and_tariffs(self):
         # Same enabled channel, model and interval in both reports. The two

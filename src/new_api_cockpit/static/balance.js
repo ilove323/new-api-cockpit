@@ -107,14 +107,23 @@ async function refreshBalance(live=false){
     balanceData=data;renderBalance();$('balance-bell').title='余额警报';return data;
   }catch(e){if(ticket===Scope.epoch){$('balance-status').textContent=e.message;$('balance-status').className='error';$('balance-bell').title='余额监控查询失败';}throw e;}
 }
+const settingsTabs=[...document.querySelectorAll('[data-settings-tab]')];
 function setSettingsTab(tab){
-  document.querySelectorAll('[data-settings-tab]').forEach(button=>{
+  settingsTabs.forEach(button=>{
     const active=button.dataset.settingsTab===tab;
     button.setAttribute('aria-selected',String(active));button.tabIndex=active?0:-1;
     $(`settings-panel-${button.dataset.settingsTab}`).hidden=!active;
   });
 }
-document.querySelectorAll('[data-settings-tab]').forEach(button=>button.addEventListener('click',()=>setSettingsTab(button.dataset.settingsTab)));
+settingsTabs.forEach((button,index)=>{
+  button.addEventListener('click',()=>setSettingsTab(button.dataset.settingsTab));
+  button.addEventListener('keydown',event=>{
+    const length=settingsTabs.length;
+    const next={ArrowRight:(index+1)%length,ArrowLeft:(index+length-1)%length,Home:0,End:length-1}[event.key];
+    if(typeof next!=='number')return;
+    event.preventDefault();settingsTabs[next].focus();settingsTabs[next].click();
+  });
+});
 function renderUsageChannels(rows){
   $('usage-channel-options').replaceChildren();
   if(!rows.length){const empty=document.createElement('span');empty.className='usage-channel-empty';empty.textContent='当前账本暂无渠道';$('usage-channel-options').append(empty);return;}

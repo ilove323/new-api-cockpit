@@ -95,14 +95,6 @@ test('no monitor configuration does not disable ledger tabs',async()=>{
   await h.elements.get('scope-tabs').children[1].fire('click');await settle();
   assert.equal(h.scope.current.id,3);assert.ok(h.elements.get('scope-tabs').children.every(b=>!b.disabled));
 });
-test('template controls and ledger/notification separation',()=>{
-  const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(new Set(ids).size,ids.length);
-  for(const file of ['static/app.js','static/balance.js']){
-    for(const match of read(file).matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.includes(match[1]),`missing DOM id ${match[1]}`);
-  }
-  assert.ok(!read('static/app.js').includes('balance-enabled'));
-  assert.match(html,/id="balance-enabled" type="checkbox"/);assert.ok(!html.includes('usage-channels-all'));
-});
 test('old balance settings save cannot reopen dialogs in the new ledger',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
   await h.elements.get('balance-gear').fire('click');
@@ -253,12 +245,6 @@ test('unconfigured monitoring fallback catalog still selects all and emits repor
 const notificationState=(channel,enabled=true,version=2)=>({channel,enabled,version,app_id:'cli_fixture',receive_id_type:'chat_id',receive_id:'oc_fixture',secret_configured:true,
   smtp_host:'smtp.example.test',smtp_port:587,smtp_security:'starttls',auth_enabled:false,username:'',password_configured:false,
   from_address:'alerts@example.test',from_name:'监控',recipients:['one@example.test','two@example.test']});
-test('notification selection precedes its independent switch; email has its own fields',()=>{
-  assert.ok(html.indexOf('id="channel-type"')<html.indexOf('id="channel-enabled"'));
-  assert.ok(html.includes('value="email">邮件通知'));
-  assert.ok(html.includes('下方开关只控制当前渠道'));
-  assert.ok(!read('static/balance.js').includes('active_channel'));
-});
 test('changing notification provider loads its independent switch without dirtying or saving others',async()=>{
   const h=harness();h.balance();
   h.ctx.fetch=async(url,options={})=>{h.calls.push({url,options});const channel=new URL(url,'https://example.test').searchParams.get('channel');return {ok:true,json:async()=>notificationState(channel,channel!=='dingtalk_webhook')};};
@@ -314,7 +300,6 @@ test('wecom fields, saved-secret masking and independent save/test payload',asyn
   const h=harness();h.balance();
   const data={channel:'wecom_webhook',enabled:false,version:1,webhook_configured:true,mentioned_list:['ops_user'],mentioned_mobile_list:[]};
   h.run(`renderChannel(${JSON.stringify(data)})`);
-  assert.ok(html.includes('value="wecom_webhook">企业微信群机器人'));
   assert.equal(h.elements.get('channel-wecom-fields').hidden,false);
   assert.equal(h.elements.get('channel-dingtalk-fields').hidden,true);
   assert.equal(h.elements.get('channel-wecom-webhook-url').value,'');

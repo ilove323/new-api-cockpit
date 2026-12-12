@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -153,6 +154,34 @@ class McpKeysTest(unittest.TestCase):
         self.assertNotIn("used_quota", body)
         self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
         self.assertEqual(len(self.calls), 5)
+
+    def test_delete_receipts_follow_the_same_business_cases_as_the_extension(self):
+        samples = Path(__file__).with_name("fixtures") / "key-receipts.json"
+        for sample in json.loads(samples.read_text()):
+            with self.subTest(sample=sample):
+                self.rows = [copy.deepcopy(ROW)]
+                self.calls.clear()
+                self.lose_reply = sample["reply"] == "lost"
+                read = sample["read"]
+                self.ignore_write = read == "present" and not self.lose_reply
+                self.failure = (
+                    account.AccountError("reply lost")
+                    if read == "present" and self.lose_reply
+                    else None
+                )
+                self.after_error = (
+                    account.AccountError("after read", read)
+                    if isinstance(read, int)
+                    else None
+                )
+                receipt = self.result("delete_key", {"key_id": 10})
+                for name in ("outcome", "verified", "applied"):
+                    self.assertEqual(receipt[name], sample[name])
+                self.assertEqual(receipt["acknowledged"], not self.lose_reply)
+                self.assertEqual(
+                    [method for method, *_ in self.calls if method != "GET"], ["DELETE"]
+                )
+                self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
 
     def test_lost_write_replies_are_read_back_without_resending(self):
         self.lose_reply = True

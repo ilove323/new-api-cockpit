@@ -97,13 +97,12 @@ node tests/browser/studio-size-regression.cjs
 
 ```bash
 node tests/browser/chat-integration.cjs
-node tests/browser/chat-v2-integration.cjs
 ```
 
 默认使用本机 Chrome，可通过 `COCKPIT_BROWSER_EXECUTABLE` 指定 Chromium 路径，或用 `COCKPIT_PYTHON` 指定项目 Python。
 Playwright 必须能通过标准 Node 模块查找找到；单独安装开发工具时，可用 `NODE_PATH` 指向其 `node_modules`，测试不依赖维护者机器的目录。
 脚本自行启动本地网页/聊天池和临时文件目录，不登录真实站点、不使用个人 Chrome 配置、不调用付费模型；结束时清理自身进程和测试数据。
-前者覆盖文件选择自动建聊天、50 MiB 上传/下载一致性和用户隔离；后者覆盖三协议、记忆/压缩、历史与当前界面默认值。
+同一脚本覆盖 53 条聊天翻页、无附件首发、断流后只读恢复、50 MiB 上传和下载一致性、引用与删除、生成文件、候选分支、记忆审计和撤销。三协议、压缩及跨用户权限在独立服务端测试中验证。
 
 运行镜像使用 Linux/POSIX 的文件锁和本地存储；本机检查通过不等于 Linux 镜像、真实供应商计费或具体站点部署已验收。
 
@@ -120,3 +119,10 @@ Python 单元与 PostgreSQL 集成测试统一由 `unittest discover` 执行，�
 Release Note 按[写作规范](docs/releasing.md#release-note-写作规范)说明用户能做什么、怎么使用和升级，不直接发布自动生成的 PR 摘要。
 
 贡献按项目 Apache-2.0 许可证提交；第三方代码必须保留原许可证与归属。
+
+## 怎么判断回归有效
+
+- 先写清输入、独立算出的期望值和可见结果。账单用原始日志逐条核对金额、行数及身份；Excel 从生成的文件回读，不从报表函数反推期望。质量测试用混合的 9 条样本核对分母和分位数，不检查 SQL 的写法。
+- 对 KEY 关注实际请求的目标、分组、次数和结果。分组页使用与数据库测试共同核对的 `tests/fixtures/key-groups.json`；MCP 和 VS Code 共同读取 `tests/fixtures/key-receipts.json`，模拟写成功或丢回执、读回存在或已删、核对限流。只用虚构数据。
+- 布局、可见性、键盘、窄屏直接命中和剪贴板用真实浏览器；时间竞争在可控延迟下验证。除协议、鉴权和请求预算外，不应因改空格、布局实现或局部变量名而失败。
+- 检查用例区分能力时，在一次性源码副本里一次改错一个条件，**不要**在运行环境改代码。举例：只换币种符号或沿用上站汇率、把 RMB 按 USD 写入、强制改组到 auto、忽略筛选、消费清零、失败用户进排行、接受过期预览、漏发仍报成功、回查 429 报写失败或重发、拒绝恰好 50 MiB。先确认基线通过，再确认相应业务断言能失败；仅改变等价表达式格式应继续通过。

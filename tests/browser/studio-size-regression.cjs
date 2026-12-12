@@ -24,7 +24,7 @@ const fixtureModel = {id:'gpt-image-2.5-flare',revision:'a'.repeat(64),
   edit:{parameters,local_strategy:'reference-only',max_images:4}};
 
 async function main() {
-  const rendered = spawnSync(process.env.STUDIO_PYTHON || path.join(root,'.venv/bin/python'), ['-c',
+  const rendered = spawnSync(process.env.STUDIO_PYTHON || process.env.COCKPIT_PYTHON || path.join(root,'.venv/bin/python'), ['-c',
     'from flask import render_template,g\nfrom new_api_cockpit.app import app\n'
     + 'with app.test_request_context("/cockpit/image-studio"):\n'
     + ' g.current_user={"id":1,"username":"fixture","role":1,"session_id":"fixture-session","expires_at":4102444800}\n'
@@ -47,7 +47,7 @@ async function main() {
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   const browser = await chromium.launch({headless:true,
-    ...(process.env.STUDIO_BROWSER_EXECUTABLE ? {executablePath:process.env.STUDIO_BROWSER_EXECUTABLE} : {})});
+    executablePath:process.env.STUDIO_BROWSER_EXECUTABLE || process.env.COCKPIT_BROWSER_EXECUTABLE || undefined});
   try {
     const results = [];
     const artifactsDir=process.env.STUDIO_ARTIFACT_DIR;
@@ -63,6 +63,12 @@ async function main() {
         }});
       });
       const errors = [];page.on('pageerror',error => errors.push(error.message));
+      const local='http://127.0.0.1:'+server.address().port;
+      await page.route('**/*',route=>{
+        const url=new URL(route.request().url());
+        if(url.origin===local||['data:','blob:'].includes(url.protocol))return route.continue();
+        errors.push('non-local request');return route.abort();
+      });
       const artifacts = await page.evaluate(({width,height,size}) => {
         const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;
         const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,width,height);
@@ -110,13 +116,42 @@ async function main() {
       await page.selectOption('#studio-token',String(catalog.token_id));
       await page.selectOption('#studio-model',model.id);
       await page.selectOption('#studio-quality','low');
+      const prompt=page.locator('#studio-prompt');
+      assert.equal(await prompt.evaluate(el=>el.maxLength),32000);
+      assert.equal(await page.evaluate(()=>[...document.scripts].every(s=>s.src&&new URL(s.src).origin===location.origin)),true);
+      assert.equal(await page.evaluate(()=>{const ids=[...document.querySelectorAll('[id]')].map(el=>el.id);return new Set(ids).size===ids.length;}),true);
+      if(testCase.name==='portrait'){
+        for(const [width,height] of [[390,844],[768,900],[1440,960]]){
+          await page.setViewportSize({width,height});
+          await prompt.fill('桌面与窄屏提示词编辑回归');
+          await page.waitForSelector('#studio-submit:enabled');
+          await prompt.focus();await page.keyboard.press('Tab');
+          assert.equal(await page.locator('#studio-submit:focus').count(),1);
+          const geometry=await page.evaluate(()=>{
+            const get=id=>document.getElementById('studio-'+id);
+            const box=id=>get(id).getBoundingClientRect();
+            const overlap=(a,b)=>!(a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom);
+            return {overflow:document.documentElement.scrollWidth>innerWidth+1,
+              composerOverCanvas:overlap(box('canvas'),box('form')),promptOverButton:overlap(box('prompt'),box('submit'))};
+          });
+          assert.deepEqual(geometry,{overflow:false,composerOverCanvas:false,promptOverButton:false},JSON.stringify({width,geometry}));
+          for(const field of [prompt,page.locator('#studio-submit')]){
+            await field.scrollIntoViewIfNeeded();
+            assert.equal(await field.evaluate(el=>{
+              const r=el.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+              return r.width>0&&r.height>0&&r.left>=0&&r.right<=innerWidth+1&&el.contains(document.elementFromPoint(x,y));
+            }),true,'usable prompt and submit at '+width);
+          }
+          await prompt.fill('');
+        }
+        assert.equal(capture,null,'Tab and resizing must not trigger generation');
+      }
       await page.setInputFiles('#studio-image-input',sourceFile);
       await page.waitForFunction(() => document.getElementById('studio-document-info').textContent.includes('有主图')
         || document.getElementById('studio-document-info').textContent.includes('无选区'));
       assert.equal(await page.inputValue('#studio-size'),'auto');
       const board=await page.locator('#studio-canvas').boundingBox();
       const cx=board.x+board.width/2,cy=board.y+board.height/2;
-      const scale=Math.min((board.width-32)/testCase.width,(board.height-32)/testCase.height);
       if (testCase.name === 'portrait') {
         // Actual upstream drawing and DOM text editing; no model calls.
         await page.click('[data-tool="text"]');
@@ -156,9 +191,19 @@ async function main() {
         assert.equal(await page.evaluate(()=>window.__studioEditor.state().hasAnnotations),false);
         assert.equal(await page.evaluate(()=>window.__studioEditor.state().hasMask),false);
       }
-      const selection={left:testCase.width/2-45/scale,right:testCase.width/2+45/scale,
-        top:testCase.height/2-45/scale,bottom:testCase.height/2+45/scale};
       await page.click('[data-tool="rectangle"]');
+      // The composer may have reflowed since the initial upload. Measure the
+      // displayed source at gesture time, not a CSS padding/fit approximation.
+      // The expectation is independent of both mask generation and composition.
+      const selection=await page.evaluate(({width,height,cx,cy})=>{
+        const stage=Konva.stages[0],image=stage.findOne('Image').getClientRect();
+        const view=stage.content.getBoundingClientRect();
+        const x=client=>((client-view.left)*stage.width()/view.width-image.x)*width/image.width;
+        const y=client=>((client-view.top)*stage.height()/view.height-image.y)*height/image.height;
+        return {left:x(cx-45),right:x(cx+45),top:y(cy-45),bottom:y(cy+45)};
+      },{...testCase,cx,cy});
+      assert(selection.left>0 && selection.right<testCase.width && selection.left<selection.right);
+      assert(selection.top>0 && selection.bottom<testCase.height && selection.top<selection.bottom);
       await page.mouse.move(cx-45,cy-45);await page.mouse.down();
       await page.mouse.move(cx+45,cy+45,{steps:5});await page.mouse.up();
       assert.equal(await page.locator('#studio-submit').isDisabled(),true,'Selection alone needs an instruction');
@@ -204,7 +249,7 @@ async function main() {
       const preview=page.locator('#studio-preview'),thumbnail=page.locator('#studio-candidates .studio-candidate-preview');
       await thumbnail.click();
       assert.equal(await preview.evaluate(dialog=>dialog.open && dialog.matches(':modal')),true);
-      assert.equal(await preview.evaluate(dialog=>!!dialog.closest('main')),false);
+      assert.equal(await preview.getAttribute('aria-modal'),'true');
       const expanded=await preview.boundingBox();assert(expanded.width>previewBoard.width);assert(expanded.height>previewBoard.height);
       assert.equal(await page.locator('#studio-preview-result').getAttribute('src'),candidateImage);
       assert.equal(await page.isChecked('#studio-compare'),false);

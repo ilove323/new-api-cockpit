@@ -1,5 +1,6 @@
 """Report, Excel and owner usage must reconcile with the original integer log entries."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 import json
@@ -114,6 +115,51 @@ class ReconcileTest(unittest.TestCase):
 
     def own(self):
         return service.usage(OWNER, "fixture", {"start": DAY, "end": "2026-10-02"})
+
+    def test_channel_filter_applies_to_both_kinds_in_a_read_only_snapshot(self):
+        self.add(1, channel=11, quota=250000)
+        self.add(2, channel=12, quota=5000000)
+        self.add(3, channel=11, kind=5, other={"status_code": 429})
+        self.add(4, channel=12, kind=5, other={"status_code": 502})
+
+        @contextmanager
+        def observed(*args, **kw):
+            with self.connect() as conn:
+                yield conn
+                self.assertEqual(
+                    conn.execute("SHOW transaction_read_only").fetchone()[
+                        "transaction_read_only"
+                    ],
+                    "on",
+                )
+                self.assertEqual(
+                    conn.execute("SHOW transaction_isolation").fetchone()[
+                        "transaction_isolation"
+                    ],
+                    "repeatable read",
+                )
+
+        with patch.object(report.psycopg, "connect", observed):
+            records = report.load_report(
+                DAY, DAY, channel_ids=[11], include_failures=True
+            )
+            self.assertEqual(len(records), 1)
+            self.assertEqual(
+                (records[0]["request_count"], records[0]["amount"]), (1, Decimal("0.5"))
+            )
+            self.assertEqual(records[0]["failure_codes"], {"429": 1})
+            site = {}
+            self.assertEqual(
+                report.load_report(
+                    DAY,
+                    DAY,
+                    channel_ids=[],
+                    include_failures=True,
+                    currency_display=site,
+                ),
+                [],
+            )
+            self.assertEqual(Decimal(site["usd_cny_rate"]), 7)
 
     def test_integer_ledger_matches_all_dimensions_owner_and_rmb_excel(self):
         self.add(1, username="old", name="old")

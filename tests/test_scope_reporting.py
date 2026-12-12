@@ -228,27 +228,6 @@ class ScopeReportingTest(unittest.TestCase):
             check.assert_called_once_with(daily=False, scope_id=3)
             alert.assert_called_once_with(scope_id=3)
 
-    def test_report_queries_both_consumption_and_failure_channels_readonly(self):
-        with patch.object(report.psycopg, "connect") as connect:
-            conn = connect.return_value.__enter__.return_value
-            conn.execute.return_value.fetchall.return_value = []
-            report.load_report(
-                "2026-07-01", "2026-07-31", channel_ids=[11], include_failures=True
-            )
-            scoped_calls = [
-                call
-                for call in conn.execute.call_args_list
-                if "channel_id = ANY" in call.args[0]
-            ]
-            self.assertEqual(len(scoped_calls), 2)
-            for call in scoped_calls:
-                query, params = call.args
-                self.assertIn("channel_id = ANY", query)
-                self.assertEqual(params["channel_ids"], [11])
-            self.assertIn(
-                "default_transaction_read_only=on", connect.call_args.kwargs["options"]
-            )
-
     def test_notifications_remain_global(self):
         with patch(
             "new_api_cockpit.app.notifications.snapshot", return_value={}

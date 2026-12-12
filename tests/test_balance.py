@@ -1,13 +1,17 @@
 """Run: .venv/bin/python -m unittest discover -s tests."""
 
 from session_fixture import fixture_identity, session_auth
+from database import isolated_schema, DSN
+from test_auth import token as dashboard_token
+import hashlib
+import time
 
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 
-from new_api_cockpit import balance, ledger_money
+from new_api_cockpit import auth, balance, ledger_money
 from new_api_cockpit import timers
 from new_api_cockpit.app import app
 
@@ -28,7 +32,7 @@ class BalanceTest(unittest.TestCase):
             )
         )
 
-    def test_external_balance_api_uses_bearer_and_live_snapshot(self):
+    def test_external_balance_response_shape_and_live_snapshot_after_auth(self):
         snapshot = {
             "configured": True,
             "valid": True,
@@ -50,7 +54,7 @@ class BalanceTest(unittest.TestCase):
         ):
             response = app.test_client().get(
                 "/cockpit/api/statistics/balance",
-                headers={"Authorization": "Bearer sk-fixture"},
+                headers={"Authorization": "Bearer fixture-admin-pat"},
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
@@ -69,9 +73,86 @@ class BalanceTest(unittest.TestCase):
                 },
             },
         )
-        verify.assert_called_once_with("sk-fixture")
+        verify.assert_called_once_with("fixture-admin-pat")
         load.assert_called_once_with(live=True)
         check.assert_not_called()
+
+    @unittest.skipUnless(DSN, "Requires disposable PostgreSQL")
+    def test_balance_entry_checks_pat_kind_identity_current_grants_and_expiry(self):
+        # No real credentials. Exercise the Flask gate, SQL read and permission
+        # mapping. Only New API's identity response and the balance are fixtures.
+        db = self.enterContext(isolated_schema())
+        pat = "nap_balance_reader_fixture"
+        with db() as conn:
+            conn.execute("""CREATE TABLE test_grants(token_hash text,user_id int,scopes text,expires_at bigint);
+                CREATE VIEW user_access_tokens AS SELECT * FROM test_grants""")
+            conn.execute(
+                "INSERT INTO test_grants VALUES(%s,12,%s,0)",
+                (
+                    hashlib.sha256(pat.encode()).hexdigest(),
+                    '["log:read","channel:read"]',
+                ),
+            )
+        client = app.test_client()
+        client.set_cookie(auth.COOKIE_NAME, dashboard_token(), path=auth.COOKIE_PATH)
+
+        def get(bearer):
+            return client.get(
+                "/cockpit/api/statistics/balance",
+                headers={"Authorization": "Bearer " + bearer} if bearer else {},
+            )
+
+        active = {"id": 12, "username": "fixture", "role": 10, "status": 1}
+        reply = dict(
+            configured=True,
+            valid=True,
+            settings=dict(budget=Decimal(20), threshold=Decimal(2)),
+            state=dict(
+                archived_amount=Decimal(4),
+                current_amount=Decimal(3),
+                remaining=Decimal(13),
+                checked_at=datetime(2026, 9, 16, tzinfo=balance.TZ),
+            ),
+        )
+        with (
+            patch.object(auth.psycopg, "connect", db),
+            patch.object(auth.account, "read", return_value=active) as verify,
+            patch.object(balance, "snapshot", return_value=reply) as snapshot,
+        ):
+            for wrong in (
+                None,
+                "sk-test-model-only",
+                dashboard_token(),
+                dashboard_token(exp=1),
+            ):
+                self.assertEqual(get(wrong).status_code, 401)
+            verify.assert_not_called()
+            snapshot.assert_not_called()
+            success = get(pat)
+            self.assertEqual(success.status_code, 200)
+            self.assertEqual(success.json["data"]["remaining_quota"], 13)
+            verify.assert_called_once_with("/api/user/self", pat)
+            snapshot.assert_called_once_with(live=True)
+            self.assertNotIn(pat, success.text)
+            snapshot.reset_mock()
+            verify.return_value = {**active, "id": 13}
+            self.assertEqual(get(pat).status_code, 401)
+            verify.return_value = {**active, "role": 1}
+            self.assertEqual(get(pat).status_code, 403)
+            verify.return_value = active
+            with db() as conn:
+                conn.execute("UPDATE test_grants SET scopes=%s", ('["log:read"]',))
+            self.assertEqual(get(pat).status_code, 403)
+            with db() as conn:
+                conn.execute(
+                    "UPDATE test_grants SET scopes=%s,expires_at=%s",
+                    ('["log:read","channel:read"]', int(time.time()) - 1),
+                )
+            self.assertEqual(get(pat).status_code, 401)
+            with db() as conn:
+                conn.execute("DELETE FROM test_grants")
+            self.assertEqual(get(pat).status_code, 401)
+            snapshot.assert_not_called()
 
     def test_external_balance_api_rejects_basic_and_unavailable_data(self):
         client = app.test_client()

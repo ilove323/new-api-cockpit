@@ -142,6 +142,12 @@ class TokenProviderTest(unittest.TestCase):
         self.assertEqual(
             self.provider.routing_groups(self.access, 7), ["海外模型", "备用"]
         )
+        self.row["auto_groups"] = None
+        self.assertEqual(
+            self.provider.routing_groups(self.access, 7), ["海外模型", "备用"]
+        )
+        self.row["auto_groups"] = ["无权组"]
+        self.assertEqual(self.provider.routing_groups(self.access, 7), [])
         self.row["auto_groups"] = ["无权组", "自选", "备用", "海外模型"]
         self.assertEqual(self.provider.routing_groups(self.access, 7), ["自选", "备用"])
         self.row["auto_groups"] = []

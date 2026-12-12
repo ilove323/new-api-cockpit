@@ -263,3 +263,24 @@ test('loss of read permission after modification evicts lists and private copies
   f.fake.reveal=async()=>{throw new BalanceError('no longer authorized',403);};
   await assert.rejects(f.controller.copy(KEY,async()=>assert.fail('stale clipboard')));
 });
+for (const sample of require('../../tests/fixtures/key-receipts.json')) {
+  test('shared MCP/extension DELETE receipt: '+sample.reply+' / '+sample.read,async t=>{
+    const f=await fixture(t);
+    const list=f.fake.list,remove=f.fake.remove;
+    f.fake.list=async page=>{
+      const response=await list(page);
+      if(f.counts.list===2&&typeof sample.read==='number')throw new BalanceError('readback unavailable',sample.read);
+      return response;
+    };
+    f.fake.remove=async id=>{
+      if(sample.read==='present')f.counts.remove++;
+      else await remove(id);
+      if(sample.reply==='lost')throw new KeyWriteError('reply lost',true);
+    };
+    const receipt=await f.controller.remove(KEY);
+    assert.equal(receipt.acknowledged,sample.reply==='ok');
+    assert.equal(receipt.outcome,sample.outcome);assert.equal(receipt.applied,sample.applied);
+    assert.equal(receipt.verified??null,sample.verified);
+    assert.equal(f.counts.list,2);assert.equal(f.counts.remove,1);
+  });
+}
