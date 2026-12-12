@@ -161,7 +161,9 @@ dialog p { overflow-wrap: anywhere; }
   .page-heading { gap: 8px; }
   h1 { font-size: 16px; }
   .table-toolbar > .search-control { width: 100%; }
-  .filter-menu, .column-menu, .picker-options, .management-picker > div { position: fixed; left: 12px; right: 12px; top: auto; width: auto; min-width: 0; max-width: none; max-height: 45dvh; margin-top: 6px; }
+  .filter-menu, .column-menu, .picker-options, .management-picker > div { position: fixed; left: calc(var(--sidebar-width, 0px) + 8px); right: 8px; top: auto; width: auto; min-width: 0; max-width: none; max-height: 45dvh; }
+  .column-menu { grid-template-columns: repeat(auto-fit,minmax(min(135px,100%),1fr)); }
+  :is(.filter-menu,.column-menu,.picker-options,.management-picker > div) > label { white-space: normal; overflow-wrap: anywhere; min-width: 0; min-height: 40px; }
   dialog { padding: 16px; }
   .pagination { justify-content: center; }
 }

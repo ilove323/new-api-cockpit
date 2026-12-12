@@ -4,10 +4,10 @@
   const selector='details.filter-picker, details.column-picker, details.user-picker, details.management-picker, details.key-group-picker, details.user-group-picker';
   function install(document){
     const opened=()=>Array.from(document.querySelectorAll(selector)).filter(picker=>picker.open);
-    function placeColumns(picker){
+    function placeMenu(picker){
       const view=document.defaultView;
-      if(!picker.matches('.column-picker')||!view?.matchMedia)return;
-      const menu=picker.querySelector('.column-menu');
+      if(!view?.matchMedia||!picker.matches('.column-picker,.filter-picker,.user-picker,.management-picker'))return;
+      const menu=picker.querySelector(':scope > div');
       if(!menu)return;
       if(!view.matchMedia('(max-width: 700px)').matches){
         for(const name of ['top','bottom','maxHeight'])menu.style[name]='';
@@ -30,11 +30,11 @@
       const picker=event.target;
       if(!picker.matches?.(selector)||!picker.open)return;
       for(const other of opened())if(other!==picker)other.open=false;
-      placeColumns(picker);
+      placeMenu(picker);
     },true);
-    document.defaultView?.addEventListener('resize',()=>opened().forEach(placeColumns));
+    document.defaultView?.addEventListener('resize',()=>opened().forEach(placeMenu));
     document.addEventListener('scroll',event=>{
-      for(const picker of opened())if(!picker.contains(event.target))placeColumns(picker);
+      for(const picker of opened())if(!picker.contains(event.target))placeMenu(picker);
     },true);
     document.addEventListener('keydown',event=>{
       if(event.key!=='Escape')return;
