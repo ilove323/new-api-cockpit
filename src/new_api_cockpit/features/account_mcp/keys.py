@@ -220,6 +220,89 @@ def find_after(user, credential, page, ident):
     return None, len(seen) == page["total"]
 
 
+def _confirmed_create(before, after, payload):
+    """Do not identify a create by a reusable name or by total count alone."""
+    previous = {item["id"] for item in before["items"]}
+    current = {item["id"] for item in after["items"]}
+    if (
+        after["total"] == before["total"]
+        and previous == current
+        and len(current) == after["total"]
+    ):
+        return False, None
+    if (
+        after["total"] != before["total"] + 1
+        or len(previous) != min(50, before["total"])
+        or len(current) != min(50, after["total"])
+    ):
+        return None, None
+    added = [item for item in after["items"] if item["id"] not in previous]
+    if len(added) != 1 or added[0]["id"] <= max(previous, default=0):
+        return None, None
+    item = added[0]
+    if any(
+        item[field] != payload[field]
+        for field in ("name", "group", "expired_time", "unlimited_quota")
+    ):
+        return None, None
+    if (
+        not payload["unlimited_quota"]
+        and item["remain_quota"] != payload["remain_quota"]
+    ):
+        return None, None
+    return True, item["id"]
+
+
+def _verify(user, credential, action, before, after, ident, payload, group):
+    if action == "create_key":
+        return _confirmed_create(before, after, payload)
+    if action == "change_key_group":
+        found = next((item for item in after["items"] if item["id"] == ident), None)
+        if found is None:
+            found = owned(user, credential, ident)
+        return found["group"] == group, ident
+    found, complete = find_after(user, credential, after, ident)
+    return (True if complete else False if found else None), ident
+
+
+REJECTED = {400, 401, 403, 404, 405, 413, 429}
+
+
+def _receipt(*, acknowledged, verified, result_id, after, error, unchanged):
+    retry_after = (
+        int(error.retry_after) if error and error.retry_after is not None else None
+    )
+    if verified is True:
+        outcome = "applied"
+        message = "KEY 已在目标分组。" if unchanged else "已核实 KEY 操作结果。"
+    elif not acknowledged:
+        outcome = "unknown"
+        message = "未收到修改回执，结果暂未核实。请稍后只查列表，不要重复提交。"
+    elif verified is False:
+        outcome = "not_applied"
+        message = "New API 返回成功，但当前 KEY 状态与预期不符，请检查是否有并发修改。"
+    else:
+        outcome = "acknowledged"
+        message = "New API 已返回成功，结果暂未核实。请稍后只查列表，不要重复提交。"
+    if error and error.status == 429:
+        message += (
+            f"查询受限（429），请等待 {retry_after} 秒。"
+            if retry_after is not None
+            else "查询受限（429）。"
+        )
+    return {
+        "acknowledged": acknowledged,
+        "applied": outcome in {"applied", "acknowledged"},
+        "verified": verified,
+        "key_id": result_id,
+        "keys": after,
+        "outcome": outcome,
+        "message": message,
+        "readback_status": error.status if error else None,
+        "retry_after": retry_after,
+    }
+
+
 def mutate(user, credential, action, arguments):
     ident = key_id(arguments["key_id"]) if action != "create_key" else None
     payload = create_payload(arguments) if action == "create_key" else None
@@ -233,9 +316,8 @@ def mutate(user, credential, action, arguments):
     }:
         raise ValueError("所选分组不可用，请查询可用分组后重新选择。")
     failure = None
-    if action == "change_key_group" and row["group"] == group:
-        applied = True
-    else:
+    unchanged = action == "change_key_group" and row["group"] == group
+    if not unchanged:
         if action == "change_key_group":
             payload = group_payload(row, group)
         try:
@@ -249,61 +331,36 @@ def mutate(user, credential, action, arguments):
                 }[action],
                 body=payload,
             )
-            applied = True
         except upstream.AccountError as exc:
-            failure, applied = exc, False
-    after, verified, result_id = None, None, ident
+            if exc.status in {401, 403}:
+                raise
+            failure = exc
+
+    after, verified, result_id, read_error = None, None, ident, None
     try:
         after = list_page(user, credential)
-        if action == "change_key_group":
-            found = next((item for item in after["items"] if item["id"] == ident), None)
-            if found is None:
-                found = token(owned(user, credential, ident), user)
-            verified = found["group"] == group
-        elif action == "delete_key":
-            if any(item["id"] == ident for item in after["items"]):
-                verified = False
-            elif after["total"] == len(after["items"]):
-                verified = True
-            elif failure and failure.status not in {400, 401, 403, 404, 405, 413, 429}:
-                found, complete = find_after(user, credential, after, ident)
-                verified = True if complete else False if found else None
-        else:
-            high = max((item["id"] for item in before["items"]), default=0)
-            added = [item for item in after["items"] if item["id"] > high]
-            if after["total"] == before["total"] + 1 and len(added) == 1:
-                item = added[0]
-                if all(
-                    item[name] == payload[name]
-                    for name in ("name", "group", "expired_time", "unlimited_quota")
-                ) and (
-                    payload["unlimited_quota"]
-                    or item["remain_quota"] <= payload["remain_quota"]
-                ):
-                    verified, result_id = True, item["id"]
+        if not failure or failure.status not in REJECTED:
+            verified, result_id = _verify(
+                user, credential, action, before, after, ident, payload, group
+            )
     except upstream.AccountError as exc:
-        # Never resend a write because its readback failed.
-        if exc.status in {401, 403, 429}:
-            raise
-    if failure and failure.status in {400, 401, 403, 404, 405, 413, 429}:
+        if exc.status in {401, 403}:
+            raise upstream.AccountError(
+                "核对结果时身份或权限失效，不要重发修改。", exc.status
+            ) from None
+        # Never translate a *read* 429 into a retryable *write* failure.
+        read_error = exc
+        after = None
+    if failure and failure.status in REJECTED:
         raise failure
-    applied = verified is True if failure else applied and verified is not False
-    return {
-        "applied": applied,
-        "verified": verified,
-        "key_id": result_id,
-        "keys": after,
-        "outcome": "applied"
-        if applied
-        else "unknown"
-        if failure or verified is None
-        else "not_applied",
-        "message": (
-            "KEY 操作已完成。" if verified else "New API 已返回成功，结果列表暂未确认。"
-        )
-        if applied
-        else "未能确认修改生效，未自动重发；请查询 KEY 列表查看实际结果。",
-    }
+    return _receipt(
+        acknowledged=failure is None and not unchanged,
+        verified=verified,
+        result_id=result_id,
+        after=after,
+        error=read_error,
+        unchanged=unchanged,
+    )
 
 
 def schema(properties=None, required=()):

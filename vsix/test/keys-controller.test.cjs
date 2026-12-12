@@ -10,6 +10,7 @@ const {BalanceError} = require('../dist/client');
 const {RefreshGate} = require('../dist/gate');
 const CONNECTION = {endpoint: 'https://example.com/cockpit/mcp', pat: 'nap_fixture_key_manager_token_only'};
 const KEY = {id: 1, name: 'key', group: 'auto', masked: 'sk-xxxx••••yyyy', status: 1, expired_time: -1, unlimited_quota: true, remain_quota: 0};
+const NEW_KEY = {name:'new',group:'auto',expired_time:-1,unlimited_quota:true,remain_quota:0};
 const deferred = () => {let resolve; const promise = new Promise(r => resolve = r); return {promise, resolve};};
 async function fixture(t) {
   let now = Date.now(); const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cockpit-vsix-keys-'));
@@ -38,7 +39,7 @@ test('connection does not load keys; cached pages never expire and revisiting th
 });
 test('every mutation queries before and after in order, with no minimum interval between sequential actions', async t => {
   const f = await fixture(t); await f.controller.load(); await f.controller.load(2); await f.controller.groups();
-  for (const [name, action] of [['create', () => f.controller.create({})], ['remove', () => f.controller.remove(f.controller.state.page.items.find(k => k.id === 2))], ['changeGroup', () => f.controller.changeGroup(KEY, '')]]) {
+  for (const [name, action] of [['create', () => f.controller.create(NEW_KEY)], ['remove', () => f.controller.remove(f.controller.state.page.items.find(k => k.id === 2))], ['changeGroup', () => f.controller.changeGroup(KEY, '')]]) {
     f.events.length = 0; const before = f.counts.list, result = await action();
     assert.equal(result.applied, true); assert.equal(f.counts[name], 1); assert.equal(f.counts.list, before + 2);
     assert.deepEqual(f.events, ['list', name, 'list']);
@@ -50,19 +51,19 @@ test('every mutation queries before and after in order, with no minimum interval
 test('double clicks cannot create twice, but a lost response never locks subsequent manual operations', async t => {
   const f = await fixture(t), started = deferred(), hold = deferred();
   f.fake.create = async () => {f.counts.create++; started.resolve(); await hold.promise; throw new KeyWriteError('uncertain', true);};
-  const pending = f.controller.create({}); await started.promise;
-  assert.equal((await f.controller.create({})).applied, false); hold.resolve(); await pending;
+  const pending = f.controller.create(NEW_KEY); await started.promise;
+  assert.equal((await f.controller.create(NEW_KEY)).applied, false); hold.resolve(); await pending;
   assert.equal(f.counts.create, 1); assert.equal('uncertain' in f.controller.state, false);
   assert.equal((await f.controller.remove(KEY)).applied, true); assert.equal(f.counts.remove, 1);
 });
 test('confirmed mutation plus failed list refresh remains confirmed, without reissuing the write', async t => {
   const f = await fixture(t); f.fake.list = async page => {if (++f.counts.list === 2) throw new BalanceError('read failed'); return {page, total: 1, items: [KEY]};};
-  const result = await f.controller.create({}); assert.equal(result.applied, true); assert.match(result.message, /列表未能更新/);
+  const result = await f.controller.create(NEW_KEY); assert.equal(result.applied, true); assert.match(result.message, /列表未能更新/);
   assert.equal(f.counts.create, 1); assert.equal('uncertain' in f.controller.state, false);
 });
 test('a failed pre-action query prevents mutation; there is no write or automatic retry', async t => {
   const f = await fixture(t); f.fake.list = async () => {f.counts.list++; throw new BalanceError('read failed');};
-  assert.equal((await f.controller.create({})).applied, false);
+  assert.equal((await f.controller.create(NEW_KEY)).applied, false);
   assert.equal(f.counts.create, 0); assert.equal(f.counts.list, 1);
 });
 test('429 is reported once, without automatic retry or local cooldown blocking the next manual query', async t => {
@@ -126,7 +127,7 @@ test('deleting a key clears its full secret even if the single post-write refres
 });
 test('failed and uncertain mutations still query afterward without retrying the write', async t => {
   const f = await fixture(t); f.fake.create = async () => {f.counts.create++; f.events.push('create'); throw new KeyWriteError('uncertain', true);};
-  await f.controller.groups(); const result = await f.controller.create({});
+  await f.controller.groups(); const result = await f.controller.create(NEW_KEY);
   assert.equal(result.applied, false); assert.deepEqual(f.events, ['list', 'create', 'list']);
   assert.equal(f.counts.create, 1); assert.equal('uncertain' in f.controller.state, false);
   await f.controller.refresh(); assert.equal('uncertain' in f.controller.state, false);
@@ -143,7 +144,7 @@ test('a deleted key with a lost acknowledgement is confirmed by readback without
   const result = await f.controller.remove(KEY);
   assert.equal(result.applied, true); assert.equal(f.counts.remove, 1); assert.deepEqual(f.events, ['list', 'remove', 'list']);
   assert.equal(f.controller.state.error, undefined); assert.equal(f.controller.state.page.total, 0);
-  assert.equal((await f.controller.create({})).applied, true);
+  assert.equal((await f.controller.create(NEW_KEY)).applied, true);
 });
 test('a group change with a lost acknowledgement is confirmed by the updated group', async t => {
   const f = await fixture(t), change = f.fake.changeGroup;
@@ -162,8 +163,8 @@ test('a second-page group change with a lost acknowledgement is read back withou
   f.fake.changeGroup = async () => {f.counts.changeGroup++; applied = true; throw new KeyWriteError('lost acknowledgement', true);};
   await f.controller.load(2);
   assert.equal((await f.controller.changeGroup(KEY, '')).applied, true);
-  assert.equal(f.counts.changeGroup, 1); assert.deepEqual(pages, [2, 2, 1, 2]);
-  assert.equal(f.controller.state.page.page, 1); assert.equal(f.controller.state.error, undefined);
+  assert.equal(f.counts.changeGroup, 1); assert.deepEqual(pages, [2, 2, 2]);
+  assert.equal(f.controller.state.page.page, 2); assert.equal(f.controller.state.error, undefined);
 });
 test('deletion outside the first page requires a complete consistent readback', async t => {
   const f = await fixture(t); let applied = false;
@@ -200,4 +201,65 @@ test('a connection change during the pre-action query cannot modify either accou
   const pending = f.controller.remove(KEY); await started.promise;
   f.controller.setConnection({...CONNECTION, pat: 'nap_other_account_fixture_only'}); held.resolve();
   assert.equal((await pending).applied, false); assert.equal(f.counts.remove, 0); assert.equal(f.counts.list, 1);
+});
+test('second page is verified by ID on both success and lost replies; an unchanged group is a conflict', async t=>{
+  const f=await fixture(t),pages=[];
+  f.fake.list=async page=>{
+    pages.push(page);
+    return {page,total:55,items:Array.from({length:55},(_,i)=>({...KEY,id:55-i})).slice(50*(page-1),50*page)};
+  };
+  f.fake.changeGroup=async()=>{f.counts.changeGroup++;};
+  await f.controller.load(2);
+  const result=await f.controller.changeGroup(KEY,'');
+  assert.equal(result.applied,false);assert.equal(result.outcome,'not_applied');assert.equal(result.verified,false);
+  assert.equal(f.counts.changeGroup,1);assert.deepEqual(pages,[2,2,2]);
+  assert.equal(f.controller.state.page.page,2);
+});
+test('429 after accepted create is a read-only wait; a rejected write cannot become a success',async t=>{
+  const f=await fixture(t),prior=f.fake.list;
+  const retryAt=f.now()+42000;
+  f.fake.list=async page=>{
+    const result=await prior(page);
+    if(f.counts.list===2)throw new BalanceError('429',429,retryAt);
+    return result;
+  };
+  const ack=await f.controller.create({name:'new',group:'auto',expired_time:-1,unlimited_quota:true,remain_quota:0});
+  assert.equal(ack.applied,true);assert.equal(ack.outcome,'acknowledged');assert.equal(ack.verified,undefined);
+  assert.equal(ack.retryAt,retryAt);assert.match(ack.message,/429/);assert.equal(f.counts.create,1);
+  assert.equal(f.controller.state.page,undefined,'do not leave a stale pre-write snapshot');
+  await f.controller.refresh();
+  assert.equal(f.controller.state.page.total,2);
+  f.fake.create=async()=>{f.counts.create++;throw new KeyWriteError('429',false,429,retryAt);};
+  const rejected=await f.controller.create(NEW_KEY);
+  assert.equal(rejected.applied,false);assert.equal(rejected.outcome,'rejected');
+  assert.equal(rejected.retryAt,retryAt);assert.equal(f.counts.create,2);
+});
+test('a moved target uses one additional GET by ID, not a scan or another write',async t=>{
+  const f=await fixture(t);let reads=0;
+  f.fake.list=async page=>({page,total:51,items:++reads===1?[KEY]:[{...KEY,id:2}]});
+  f.fake.byId=async id=>{assert.equal(id,1);reads++;return {...KEY,group:''};};
+  const result=await f.controller.changeGroup(KEY,'');
+  assert.equal(result.verified,true);assert.equal(reads,3);assert.equal(f.counts.changeGroup,1);
+});
+test('deleting the last key on page 2 returns to page 1; partial lists do not prove absence',async t=>{
+  const f=await fixture(t);let total=51;
+  f.fake.list=async page=>({page,total,items:page===2?[KEY]:Array.from({length:50},(_,i)=>({...KEY,id:i+2}))});
+  f.fake.remove=async()=>{total--;f.counts.remove++;};
+  await f.controller.load(2);
+  assert.equal((await f.controller.remove(KEY)).verified,true);
+  assert.equal(f.controller.state.page.page,1);
+  total=270;
+  await f.controller.load(2);
+  const pending=await f.controller.remove(KEY);
+  assert.equal(pending.outcome,'acknowledged');assert.equal(pending.verified,undefined);assert.equal(f.counts.remove,2);
+});
+test('loss of read permission after modification evicts lists and private copies and never replays',async t=>{
+  const f=await fixture(t);await f.controller.copy(KEY,async()=>{});
+  const list=f.fake.list;
+  f.fake.list=async page=>{if(f.counts.changeGroup)throw new BalanceError('forbidden',403,0,'api_key:read');return list(page);};
+  const result=await f.controller.changeGroup(KEY,'');
+  assert.equal(result.outcome,'unknown');assert.equal(result.acknowledged,true);
+  assert.equal(f.controller.state.page,undefined);assert.equal(f.counts.changeGroup,1);
+  f.fake.reveal=async()=>{throw new BalanceError('no longer authorized',403);};
+  await assert.rejects(f.controller.copy(KEY,async()=>assert.fail('stale clipboard')));
 });

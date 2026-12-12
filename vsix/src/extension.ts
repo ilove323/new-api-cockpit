@@ -73,6 +73,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   function render(): void {
     if (disposed) return;
     const s = controller.state, b = s.balance;
+    keys.syncIdentity(b?.user.id, s.authenticationFailed);
     view.update(s);
     tree.description = s.endpoint ? (isRemoteHttp(s.endpoint) ? s.endpoint : new URL(s.endpoint).host) : undefined;
     void vscode.commands.executeCommand('setContext', PREFIX + '.connected', !!s.endpoint);
@@ -91,7 +92,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const version = ++loadVersion;
     try {
       const stored = await context.secrets.get(SECRET) || null;
-      if (disposed || version !== loadVersion || stored === activeSecret) return;
+      if (disposed || version !== loadVersion || stored === activeSecret && (!stored || keys.state.connected)) return;
       const connection = stored ? decodeConnection(stored) : undefined;
       activeSecret = stored; controller.setConnection(connection); keys.setConnection(connection);
       if (connection) await controller.refresh();

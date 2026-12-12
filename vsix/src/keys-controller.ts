@@ -5,7 +5,12 @@ export interface KeysState {
   connected: boolean; loading: boolean; busy: boolean; page?: KeyPage; updatedAt?: number;
   error?: string;
 }
-export interface OperationResult {applied: boolean; message: string}
+export interface OperationResult {
+  outcome: 'applied' | 'acknowledged' | 'unknown' | 'not_applied' | 'rejected';
+  acknowledged: boolean; verified?: boolean; applied: boolean; message: string; retryAt?: number;
+}
+const rejected = (message: string, retryAt?: number): OperationResult =>
+  ({outcome: 'rejected', applied: false, acknowledged: false, message, retryAt: retryAt || undefined});
 
 export class KeysController {
   state: KeysState = {connected: false, loading: false, busy: false};
@@ -30,12 +35,26 @@ export class KeysController {
   ticket(): number {return this.generation;}
   current(ticket: number): boolean {return this.state.connected && ticket === this.generation;}
   private clearPrivateCache(): void {this.groupVersion++; this.groupCache = undefined; this.groupPending = undefined; this.secrets.clear();}
+  private clearPages(): void {
+    this.pages.clear(); this.state.page = undefined; this.state.updatedAt = undefined;
+  }
+  syncIdentity(id?: number, revoked = false): void {
+    if (!this.client) return;
+    if (!revoked && (!id || this.client.acceptsOwner(id))) return;
+    this.setConnection();
+    this.state.error = '账户或权限已变化，请重新配置账户连接。'; this.changed();
+  }
+  private describe(error: BalanceError): string {
+    const wait = Math.ceil((error.retryAt - this.now()) / 1000);
+    return error.message + (wait > 0 ? '请等待 ' + wait + ' 秒。' : '');
+  }
   private report(error: unknown, generation: number): void {
     if (!this.current(generation)) return;
-    this.state.error = error instanceof BalanceError ? error.message : 'KEY 查询暂不可用，请稍后再试。';
+    this.state.error = error instanceof BalanceError ? this.describe(error) : 'KEY 查询暂不可用，请稍后再试。';
     if (error instanceof BalanceError && (error.status === 401 || error.status === 403 && error.requiredScope === 'api_key:read')) {
-      this.state.page = undefined; this.pages.clear(); this.clearPrivateCache();
+      this.clearPages(); this.clearPrivateCache();
     }
+    if (error instanceof BalanceError && error.status === 403) this.secrets.clear();
     this.changed();
   }
   private async readPage(page: number, query = false, resetPrivateCache = false): Promise<KeyPage | undefined> {
@@ -80,108 +99,115 @@ export class KeysController {
     if (!latest) throw new BalanceError('本次查询中没有找到这个 KEY，请在插件内刷新列表。');
     return latest;
   }
-  private async reconcileTarget(client: KeysClient, signal: AbortSignal, first: KeyPage, id: number): Promise<ModelKey | null | undefined> {
-    // Only a lost acknowledgement needs extra reads. Never infer deletion from
-    // absence on page one, or retain a partial scan as a fresh list snapshot.
-    const found = first.items.find(item => item.id === id);
-    if (found) return found;
+  private async verifyDeletion(client: KeysClient, signal: AbortSignal, first: KeyPage, id: number): Promise<boolean | undefined> {
+    // One page is usually sufficient. Absence on a partial/unstable list
+    // is not evidence of deletion. Cap follow-up reads even on success.
+    if (first.items.some(item => item.id === id)) return false;
     const seen = new Set(first.items.map(item => item.id));
-    if (seen.size !== first.items.length || first.page !== 1) return undefined;
     const pages = Math.ceil(first.total / 50);
-    if (pages > 200) return undefined;
+    if (first.page !== 1 || pages > 4 || seen.size !== Math.min(50, first.total)) return;
     for (let number = 2; number <= pages; number++) {
+      if (signal.aborted) return;
       const page = await client.list(number, signal);
-      if (page.total !== first.total || page.page !== number) return undefined;
-      const target = page.items.find(item => item.id === id);
-      if (target) return target;
+      if (page.total !== first.total || page.page !== number) return;
       for (const item of page.items) {
-        if (seen.has(item.id)) return undefined;
+        if (item.id === id) return false;
+        if (seen.has(item.id)) return;
         seen.add(item.id);
       }
     }
-    return seen.size === first.total ? null : undefined;
+    return seen.size === first.total ? true : undefined;
   }
-  private async write(task: (client: KeysClient, signal: AbortSignal, page: KeyPage) => Promise<void>, message: string,
-    verify?: (page: KeyPage) => boolean | undefined,
-    reconcile?: (client: KeysClient, signal: AbortSignal, before: KeyPage, after: KeyPage) => Promise<boolean | undefined>,
-    firstPage = false): Promise<OperationResult> {
-    if (!this.client) return {applied: false, message: '请先配置账户连接。'};
-    if (this.state.busy || this.state.loading) return {applied: false, message: '正在处理，请勿重复操作。'};
+  private async write(action: 'create' | 'group' | 'delete', message: string,
+    task: (client: KeysClient, signal: AbortSignal, page: KeyPage) => Promise<void>,
+    verify: (client: KeysClient, signal: AbortSignal, before: KeyPage, after: KeyPage) => Promise<boolean | undefined>): Promise<OperationResult> {
+    if (!this.client) return rejected('请先配置账户连接。');
+    if (this.state.busy || this.state.loading) return rejected('正在处理，请勿重复操作。');
     const generation = this.generation, client = this.client, signal = this.abort.signal;
+    const changed = () => rejected('账户连接已变化；请在原连接查询结果，不要重复提交。');
     this.state.busy = true; this.changed();
     try {
-      const before = await this.readPage(firstPage ? 1 : this.state.page?.page || 1, true);
-      if (!before || !this.current(generation)) return {applied: false, message: '账户连接已变化。'};
-      let failure: unknown, failed = false;
-      try {await task(client, signal, before);} catch (error) {failure = error; failed = true;}
-      if (!this.current(generation)) return {applied: false, message: '账户连接已变化；切回原连接后在插件内刷新即可查看结果。'};
-      // Read the result in the plugin. A lost acknowledgement must not create a
-      // permanent lock or force a browser visit, and the mutation is never retried.
-      let after: KeyPage | undefined;
-      try {after = await this.readPage(1, true);} catch (error) {if (!failed) this.report(error, generation);}
-      if (!this.current(generation)) return {applied: false, message: '账户连接已变化；切回原连接后在插件内刷新即可查看结果。'};
-      let verified = after ? verify?.(after) : undefined;
-      if (failed && failure instanceof KeyWriteError && failure.uncertain && verified === undefined && after && reconcile) {
-        try {verified = await reconcile(client, signal, before, after);}
-        catch (error) {this.report(error, generation);}
-        if (!this.current(generation)) return {applied: false, message: '账户连接已变化。'};
+      const before = await this.readPage(action === 'create' ? 1 : this.state.page?.page || 1, true);
+      if (!before || !this.current(generation)) return changed();
+      let failure: KeyWriteError | undefined;
+      try {await task(client, signal, before);}
+      catch (error) {
+        // A precondition failure (including group lookup) never sent a write.
+        if (!(error instanceof KeyWriteError) || [401,403].includes(error.status)) throw error;
+        failure = error;
       }
-      if (failed) {
-        if (failure instanceof KeyWriteError && failure.uncertain && verified === true) {
-          this.state.error = undefined; return {applied: true, message};
+      if (!this.current(generation)) return changed();
+      let verified: boolean | undefined, readFailure: BalanceError | undefined;
+      const refused = failure && !failure.uncertain;
+      try {
+        // Group changes keep the selected page; only a moved ID requires
+        // the targeted own-key GET. Deletion may make the last page vanish.
+        const after = await this.readPage(action === 'group' ? before.page : 1, true);
+        if (!after || !this.current(generation)) return changed();
+        if (!refused) verified = await verify(client, signal, before, after);
+      } catch (error) {
+        if (!this.current(generation)) return changed();
+        this.clearPages();
+        if (error instanceof BalanceError && [401,403].includes(error.status)) {
+          this.clearPrivateCache();
+          this.state.error = this.describe(error) + '无法核实结果，请勿重发修改。';
+          return {applied:false, acknowledged:!failure, outcome:'unknown', message:this.state.error};
         }
-        this.report(failure, generation); return {applied: false, message: this.state.error || '修改未完成。'};
+        readFailure = error instanceof BalanceError ? error : new BalanceError('结果查询失败。');
       }
-      if (verified === false) {
-        this.state.error = 'New API 返回成功，但查询结果未显示修改生效。';
-        return {applied: false, message: this.state.error};
-      }
-      return {applied: true, message: this.state.error ? message + '；列表未能更新，请手动查询核对。' : message};
+      if (!this.current(generation)) return changed();
+      if (failure && refused) throw failure;
+      if (verified === true) return {outcome: 'applied', applied: true, acknowledged: !failure, verified, message};
+      const retryAt = readFailure?.retryAt || undefined;
+      const reason = readFailure ? '列表未能更新：' + this.describe(readFailure) : '';
+      const outcome = failure ? 'unknown' : verified === false ? 'not_applied' : 'acknowledged';
+      const feedback = outcome === 'unknown' ? '未收到修改回执，结果暂未核实。'
+        : outcome === 'not_applied' ? 'New API 返回成功，但查询结果未显示修改生效。'
+        : '请求已成功，结果暂未核实。';
+      this.state.error = feedback + reason + '请在插件中刷新列表，不要重复提交。';
+      return {outcome, applied: outcome === 'acknowledged', acknowledged: !failure, verified, retryAt, message: this.state.error};
     } catch (error) {
       this.report(error, generation);
-      return {applied: false, message: this.current(generation) ? this.state.error || '修改未完成。' : '账户连接已变化；切回原连接后在插件内刷新即可查看结果。'};
+      if (!this.current(generation)) return changed();
+      return rejected(this.state.error || '修改未完成。', error instanceof BalanceError ? error.retryAt : undefined);
     } finally {if (this.current(generation)) {this.state.busy = false; this.changed();}}
   }
   create(input: CreateKey): Promise<OperationResult> {
     const ticket = this.ticket();
-    return this.write(async (client, signal) => {
+    return this.write('create', 'KEY 已申请', async (client, signal) => {
       const groups = await this.groups(); if (!this.current(ticket)) throw new BalanceError('账户连接已变化。');
       await client.create(input, signal, groups);
-    }, 'KEY 已申请', undefined, async (_client, _signal, before, after) => {
-      // New API does not return the new ID. A unique addition to the newest
-      // page is evidence only when the collection grew by exactly one. Multiple
-      // simultaneous additions or matching names remain explicitly uncertain.
-      if (before.page !== 1 || after.page !== 1 || after.total !== before.total + 1) return undefined;
-      const high = Math.max(0, ...before.items.map(key => key.id));
-      const added = after.items.filter(key => key.id > high);
-      if (added.length !== 1) return undefined;
+    }, async (_client, _signal, before, after) => {
+      const previous = new Set(before.items.map(key => key.id));
+      const added = after.items.filter(key => !previous.has(key.id));
+      if (before.total === after.total && !added.length && after.total === after.items.length) return false;
+      if (before.page !== 1 || after.page !== 1 || after.total !== before.total + 1 ||
+          previous.size !== Math.min(50, before.total) || after.items.length !== Math.min(50, after.total) ||
+          added.length !== 1 || added[0].id <= Math.max(0, ...previous)) return;
       const key = added[0];
-      return key.name === input.name?.trim() && key.group === input.group && key.expired_time === input.expired_time &&
-        key.unlimited_quota === input.unlimited_quota && (input.unlimited_quota || key.remain_quota <= input.remain_quota)
+      return key.name === input.name.trim() && key.group === input.group && key.expired_time === input.expired_time &&
+        key.unlimited_quota === input.unlimited_quota && (input.unlimited_quota || key.remain_quota === input.remain_quota)
         ? true : undefined;
-    }, true);
+    });
   }
   remove(key: ModelKey): Promise<OperationResult> {
     const ticket = this.ticket();
-    return this.write(async (client, signal, page) => {
-      if (page.items.some(item => item.id === key.id)) await client.remove(key.id, signal);
-      else if (page.page !== 1 || page.items.length !== page.total) this.selected(page, key);
-      if (this.current(ticket)) this.secrets.delete(key.id);
-    }, 'KEY 已删除', page => {
-      if (page.items.some(item => item.id === key.id)) return false;
-      return page.page === 1 && page.items.length === page.total ? true : undefined;
-    }, async (client, signal, _before, after) => {
-      const target = await this.reconcileTarget(client, signal, after, key.id);
-      return target === null ? true : target ? false : undefined;
-    }).then(result => {if (result.applied && this.current(ticket)) this.secrets.delete(key.id); return result;});
+    return this.write('delete', 'KEY 已删除', async (client, signal, page) => {
+      this.selected(page, key);
+      this.secrets.delete(key.id);
+      await client.remove(key.id, signal);
+    }, (client, signal, _before, after) => this.verifyDeletion(client, signal, after, key.id))
+      .then(result => {if (this.current(ticket)) this.secrets.delete(key.id); return result;});
   }
   changeGroup(key: ModelKey, group: string): Promise<OperationResult> {
     const ticket = this.ticket();
-    return this.write(async (client, signal, page) => {
+    return this.write('group', 'KEY 分组已修改', async (client, signal, page) => {
       const groups = await this.groups(); if (!this.current(ticket)) throw new BalanceError('账户连接已变化。');
       await client.changeGroup(this.selected(page, key), group, signal, groups);
-    }, 'KEY 分组已修改', page => {const item = page.items.find(item => item.id === key.id); return item ? item.group === group : undefined;},
-    async (client, signal, _before, after) => (await this.reconcileTarget(client, signal, after, key.id))?.group === group || undefined);
+    }, async (client, signal, _before, after) => {
+      const target = after.items.find(item => item.id === key.id) ?? await client.byId(key.id, signal);
+      return target.group === group;
+    });
   }
   async copy(key: ModelKey, consume: (key: string) => PromiseLike<unknown>): Promise<void> {
     if (!this.client || this.state.busy || this.state.loading) throw new BalanceError('请等待当前操作结束。');

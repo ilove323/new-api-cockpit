@@ -52,18 +52,18 @@ export function normalizePat(input: string): string {
   return value;
 }
 
-export function retryAfter(value: string | undefined, now = Date.now()): number {
-  if (!value) return now + 15 * 60_000;
+export function retryAfter(value: string | undefined, now = Date.now(), minimum = 15 * 60_000): number {
+  if (!value) return now + minimum;
   const seconds = /^\d+$/.test(value) ? Number(value) : NaN;
   const date = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(value);
-  return Number.isSafeInteger(date) ? Math.max(now + 15 * 60_000, date) : now + 15 * 60_000;
+  return Number.isSafeInteger(date) ? Math.max(now + minimum, date) : now + minimum;
 }
 
-function httpError(status: number, retry: string | undefined, scope: string): BalanceError {
+function httpError(status: number, retry: string | undefined, scope: string, keyRequest: boolean): BalanceError {
   if (scope === 'public' && [401, 403].includes(status)) return new BalanceError('New API 公开状态接口被拒绝，无法读取额度单位。', status);
   if (status === 401) return new BalanceError('用户 API PAT 无效、已过期或已撤销，请重新配置连接。', status);
   if (status === 403) return new BalanceError('PAT 需要 ' + scope + ' 权限；请同时检查账号状态。', status, 0, scope);
-  if (status === 429) return new BalanceError('请求过于频繁（HTTP 429），请稍后再试。', status, retryAfter(retry));
+  if (status === 429) return new BalanceError('请求过于频繁（HTTP 429），请稍后再试。', status, keyRequest ? retryAfter(retry, Date.now(), 0) : retryAfter(retry));
   if (status >= 300 && status < 400) return new BalanceError('站点返回重定向，请填写跳转后的站点首页地址。', status);
   if (status === 404) return new BalanceError(scope.startsWith('api_key:') ? 'KEY 接口或记录不存在，请检查 New API 版本并刷新列表。' : '未找到 New API 账户接口，请检查站点地址。', status);
   return new BalanceError('账户查询暂不可用（HTTP ' + status + '）。', status);
@@ -123,7 +123,7 @@ export async function requestOwnJson(connection: Connection, options: OwnRequest
       },
       ...(options.body === undefined ? {} : {body: JSON.stringify(options.body)})
     });
-    const responseError = response.status !== 200 ? httpError(response.status, response.headers.get('retry-after') || undefined, scope)
+    const responseError = response.status !== 200 ? httpError(response.status, response.headers.get('retry-after') || undefined, scope, path.startsWith('/api/token/') || path.endsWith('/groups'))
       : !response.headers.get('content-type')?.toLowerCase().startsWith('application/json') ? new BalanceError('账户服务没有返回 JSON，请检查站点地址。') : undefined;
     const chunks: Uint8Array[] = []; let bytes = 0;
     const reader = response.body?.getReader();
