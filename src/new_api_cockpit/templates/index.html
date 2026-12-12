@@ -206,6 +206,15 @@
     {{ ledger_currency('history', '历史消费对比') }}
     <p>按本站当前配置核对至上月。缺少归档或消费日志的月份用「—」表示。</p>
     <div class="balance-table"><table class="money-comparison"><thead><tr><th>月份</th><th>原归档金额</th><th>日志重算金额</th><th>差额</th></tr></thead><tbody id="balance-history-preview-rows"></tbody></table></div>
+    <div id="history-impact" hidden>
+      <h3>受影响的账本</h3>
+      <p class="hint">渠道归档由各账本共用。“全部”已包含分组金额，不要重复相加。</p>
+      <div class="balance-table"><table class="money-comparison"><thead><tr><th>月份 · 账本</th><th>原归档金额</th><th>重算金额</th><th>差额</th></tr></thead><tbody id="history-ledgers"></tbody></table></div>
+      <h3>渠道变动</h3>
+      <div class="balance-table"><table class="money-comparison"><thead><tr><th>月份 · 渠道 · 账本</th><th>原归档金额</th><th>重算金额</th><th>差额</th></tr></thead><tbody id="history-channels"></tbody></table></div>
+    </div>
+    <p id="history-status" role="status"></p>
+    <div class="dialog-actions"><button id="history-apply" type="button" disabled hidden>确认更新以上归档</button></div>
   </dialog>
   <dialog id="balance-alerts" class="balance-dialog balance-wide" aria-labelledby="balance-alerts-title">
     <div class="dialog-heading"><h2 id="balance-alerts-title">余额与警报</h2><button type="button" data-close="balance-alerts">关闭</button></div>

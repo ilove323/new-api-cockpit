@@ -202,7 +202,7 @@ class BalanceDatabaseTest(MonitorTestCase):
             for m in (self.first, self.previous)
         }
         with patch.object(balance, "source_channel_amounts", return_value=details):
-            preview = balance.history_preview(body, self.now)
+            preview = balance.history_preview(body, self.now, operator_id=9)
             self.assertEqual(
                 [(r["before"], r["after"]) for r in preview["rows"]],
                 [("45.000000", "46")] * 2,
@@ -213,16 +213,17 @@ class BalanceDatabaseTest(MonitorTestCase):
                     body, bad_preview, "fixture-admin", self.now
                 )
             result = balance.recalculate_history(
-                body, preview["rows"], "fixture-admin", self.now
+                body, preview["review_token"], "fixture-admin", self.now, operator_id=9
             )
-            self.assertEqual(result, {"version": 3, "months": 2})
+            self.assertEqual(result["months"], 2)
+            self.assertEqual(result["channels"], 2)
         with self.connect() as conn:
             before = conn.execute(
                 "SELECT * FROM balance_month_channels ORDER BY month"
             ).fetchall()
         with patch.object(balance, "source_channel_amounts", return_value={}):
             with self.assertRaises(balance.ArchiveDataMissing):
-                balance.history_preview(dict(body, version=3), self.now)
+                balance.history_preview(body, self.now)
         with self.connect() as conn:
             self.assertEqual(
                 before,
@@ -234,7 +235,7 @@ class BalanceDatabaseTest(MonitorTestCase):
                 conn.execute(
                     "SELECT version FROM balance_settings WHERE id=1"
                 ).fetchone()["version"],
-                3,
+                2,
             )
 
     def test_source_sql_half_open_months_and_channel_aggregation(self):

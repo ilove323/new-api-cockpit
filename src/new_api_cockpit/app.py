@@ -1350,7 +1350,9 @@ def balance_recalculate_history_preview():
     if not monitor_write_allowed():
         return jsonify(error="不允许的追溯请求。"), 403
     try:
-        result = balance.history_preview(request.get_json(), **scope_kwargs())
+        result = balance.history_preview(
+            request.get_json(), operator_id=g.current_user["id"], **scope_kwargs()
+        )
     except balance.SettingsConflict:
         return jsonify(error="设置已被其他管理员修改，请重新打开设置。"), 409
     except balance.ArchiveDataMissing:
@@ -1365,8 +1367,25 @@ def balance_recalculate_history_preview():
 def balance_recalculate_history():
     if not monitor_write_allowed():
         return jsonify(error="不允许的追溯请求。"), 403
-    # A single-ledger preview cannot authorize replacing every ledger's archive.
-    return jsonify(error="历史计费目前仅供核对，未修改归档或设置。"), 409
+    body = request.get_json()
+    if not isinstance(body, dict) or not body.get("review_token"):
+        return jsonify(error="请先核对全部受影响的账本和渠道。"), 409
+    try:
+        return jsonify(
+            balance.recalculate_history(
+                body.get("settings"),
+                body["review_token"],
+                g.current_user["username"],
+                operator_id=g.current_user["id"],
+                **scope_kwargs(),
+            )
+        )
+    except (
+        balance.HistoryPreviewChanged,
+        balance.SettingsConflict,
+        balance.ArchiveDataMissing,
+    ):
+        return jsonify(error="预览已失效或数据发生变化，未修改归档。请重新核对。"), 409
 
 
 @app.get("/cockpit/api/statistics/balance/usage-channels")

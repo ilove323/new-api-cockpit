@@ -389,7 +389,7 @@ class BalanceTest(unittest.TestCase):
                 headers={"X-Statistics-Request": "1"},
             )
             self.assertEqual(response.get_json()["rows"], preview_rows)
-            preview.assert_called_once_with(body)
+            preview.assert_called_once_with(body, operator_id=1)
             payload = {"settings": body, "preview": preview_rows}
             response = client.post(
                 apply_url,

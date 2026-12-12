@@ -378,136 +378,20 @@ def require_archive_coverage(conn, months, details):
             raise ArchiveDataMissing()
 
 
-def history_calculation(conn, body, now, scope_id=1, *, ledger=None):
-    """Read complete per-channel history and build a protected monthly comparison."""
-    values = validate_settings(body, ledger=ledger)
-    current = now.date().replace(day=1)
-    months = month_list(values["start_month"], current)
-    if not months:
-        raise ValueError("当前起始月份没有可追溯的历史归档。")
-    settings = conn.execute(
-        "SELECT version FROM balance_settings WHERE scope_id=%s", (scope_id,)
-    ).fetchone()
-    if not settings or settings["version"] != values["version"]:
-        raise SettingsConflict()
-    archived = {
-        r["month"]: r["amount"]
-        for r in archived_month_rows(
-            conn, values["start_month"], current, scope_id=scope_id
-        )
-    }
-    details = source_channel_amounts(months, now)
-    if not any(details.values()):
-        raise ArchiveDataMissing()
-    mapping = {
-        r["channel_id"]: r["scope_id"]
-        for r in conn.execute(
-            "SELECT channel_id,scope_id FROM balance_channel_inventory"
-        ).fetchall()
-    }
-    amounts = {
-        m: sum(
-            (
-                r["amount"]
-                for r in details.get(m, [])
-                if scope_id == 1 or mapping.get(r["channel_id"], 2) == scope_id
-            ),
-            Decimal(0),
-        )
-        for m in months
-    }
+def history_preview(body, now=None, scope_id=1, *, operator_id=None):
+    from . import history_review
 
-    return values, months, archived, details, amounts
+    return history_review.preview(
+        body, (now or datetime.now(TZ)).astimezone(TZ), scope_id, operator_id
+    )
 
 
-def history_preview(body, now=None, scope_id=1):
-    """Compare the selected ledger without refreshing or writing its inventory."""
-    from new_api_cockpit import scopes
+def recalculate_history(
+    body, token, username, now=None, scope_id=1, *, operator_id=None
+):
+    from . import history_review
 
-    now = (now or datetime.now(TZ)).astimezone(TZ)
-    ledger = ledger_money.load()
-    with connect() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        scope_id = scopes.get_scope(scope_id, conn)["id"]
-        values, months, archived, details, amounts = history_calculation(
-            conn, body, now, scope_id, ledger=ledger
-        )
-    rows = []
-    for month in months:
-        before = archived.get(month)
-        after = amounts[month] if details.get(month) else None
-        diff = after - before if before is not None and after is not None else None
-        rows.append(
-            ledger.view(
-                dict(
-                    month=month.strftime("%Y-%m"),
-                    before=str(before) if before is not None else None,
-                    after=str(after) if after is not None else None,
-                    difference=diff,
-                ),
-                "before",
-                "after",
-                "difference",
-            )
-        )
-    return {
-        "version": values["version"],
-        "scope_id": scope_id,
-        "currency_display": ledger.display,
-        "rows": rows,
-    }
-
-
-def validate_history_preview(rows):
-    if not isinstance(rows, list) or not rows or len(rows) > 1200:
-        raise ValueError("历史计费预览无效，请重新预览。")
-    result = {}
-    try:
-        for row in rows:
-            month = datetime.strptime(row["month"], "%Y-%m").date()
-            before = Decimal(str(row["before"]))
-            after = Decimal(str(row["after"]))
-            if (
-                month in result
-                or month.strftime("%Y-%m") != row["month"]
-                or not before.is_finite()
-                or not after.is_finite()
-                or before < 0
-                or after < 0
-            ):
-                raise ValueError()
-            result[month] = (before, after)
-    except (InvalidOperation, KeyError, TypeError, ValueError):
-        raise ValueError("历史计费预览无效，请重新预览。") from None
-    return result
-
-
-def recalculate_history(body, preview_rows, username, now=None, scope_id=1):
-    """Replace history with complete per-channel data after exact monthly review."""
-    expected = validate_history_preview(preview_rows)
-    from new_api_cockpit import scopes
-
-    scopes.refresh_scopes()
-    scope_id = scopes.get_scope(scope_id)["id"]
-    now = (now or datetime.now(TZ)).astimezone(TZ)
-    with connect() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (BALANCE_LOCK,))
-        values, months, archived, details, amounts = history_calculation(
-            conn, body, now, scope_id
-        )
-        actual = {
-            month: (archived.get(month, Decimal(0)), amounts[month]) for month in months
-        }
-        if expected != actual:
-            raise HistoryPreviewChanged()
-        require_archive_coverage(conn, months, details)
-        row = update_settings(conn, values, username, scope_id)
-        audit_settings(conn, row, username)
-        write_channel_archives(conn, months, details)
-        sync_channel_inventory(conn, source_channels())
-        if not row["enabled"]:
-            conn.execute("DELETE FROM balance_alerts WHERE scope_id=%s", (scope_id,))
-    return {"version": row["version"], "months": len(months)}
+    return history_review.apply(body, token, username, now, scope_id, operator_id)
 
 
 def archived_month_rows(conn, first, end, *, scope_id=1):
@@ -716,6 +600,54 @@ class CurrentMonthBatch:
         return self.amounts.get(scope_id, Decimal(0))
 
 
+def persist_state(conn, scope_id, settings, current, amount, now):
+    historical = sum(
+        (
+            r["amount"]
+            for r in archived_month_rows(
+                conn, settings["start_month"], current, scope_id=scope_id
+            )
+        ),
+        Decimal(0),
+    )
+    spent = historical + amount
+    remaining = settings["budget"] - spent
+    conn.execute(
+        """INSERT INTO balance_state(id,scope_id,version,current_month,current_amount,
+        archived_amount,remaining,checked_at,last_error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL)
+        ON CONFLICT(scope_id) DO UPDATE SET version=EXCLUDED.version,current_month=EXCLUDED.current_month,
+        current_amount=EXCLUDED.current_amount,archived_amount=EXCLUDED.archived_amount,
+        remaining=EXCLUDED.remaining,checked_at=EXCLUDED.checked_at,last_error=NULL""",
+        (
+            scope_id,
+            scope_id,
+            settings["version"],
+            current,
+            amount,
+            historical,
+            remaining,
+            now,
+        ),
+    )
+    if remaining < settings["threshold"]:
+        conn.execute(
+            """INSERT INTO balance_alerts(scope_id,remaining,threshold,spent,budget,updated_at)
+            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(scope_id) DO UPDATE SET
+            remaining=EXCLUDED.remaining,threshold=EXCLUDED.threshold,spent=EXCLUDED.spent,
+            budget=EXCLUDED.budget,updated_at=EXCLUDED.updated_at,resolved_at=NULL""",
+            (
+                scope_id,
+                remaining,
+                settings["threshold"],
+                spent,
+                settings["budget"],
+                now,
+            ),
+        )
+    else:
+        conn.execute("DELETE FROM balance_alerts WHERE scope_id=%s", (scope_id,))
+
+
 def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
     """Check exactly one ledger; commit alert before global-channel delivery."""
     from new_api_cockpit import scopes
@@ -791,51 +723,7 @@ def check_once(now=None, source=None, daily=True, scope_id=1, _batch=None):
             if not daily:
                 raise CheckBusy()
             return
-        historical = sum(
-            (
-                r["amount"]
-                for r in archived_month_rows(
-                    conn, settings["start_month"], current, scope_id=scope_id
-                )
-            ),
-            Decimal(0),
-        )
-        spent = historical + amount
-        remaining = settings["budget"] - spent
-        conn.execute(
-            """INSERT INTO balance_state(id,scope_id,version,current_month,current_amount,
-            archived_amount,remaining,checked_at,last_error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL)
-            ON CONFLICT(scope_id) DO UPDATE SET version=EXCLUDED.version,current_month=EXCLUDED.current_month,
-            current_amount=EXCLUDED.current_amount,archived_amount=EXCLUDED.archived_amount,
-            remaining=EXCLUDED.remaining,checked_at=EXCLUDED.checked_at,last_error=NULL""",
-            (
-                scope_id,
-                scope_id,
-                settings["version"],
-                current,
-                amount,
-                historical,
-                remaining,
-                now,
-            ),
-        )
-        if remaining < settings["threshold"]:
-            conn.execute(
-                """INSERT INTO balance_alerts(scope_id,remaining,threshold,spent,budget,updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(scope_id) DO UPDATE SET
-                remaining=EXCLUDED.remaining,threshold=EXCLUDED.threshold,spent=EXCLUDED.spent,
-                budget=EXCLUDED.budget,updated_at=EXCLUDED.updated_at,resolved_at=NULL""",
-                (
-                    scope_id,
-                    remaining,
-                    settings["threshold"],
-                    spent,
-                    settings["budget"],
-                    now,
-                ),
-            )
-        else:
-            conn.execute("DELETE FROM balance_alerts WHERE scope_id=%s", (scope_id,))
+        persist_state(conn, scope_id, settings, current, amount, now)
         if daily:
             conn.execute(
                 "INSERT INTO balance_daily_runs(scope_id,day) VALUES (%s,%s) ON CONFLICT DO NOTHING",

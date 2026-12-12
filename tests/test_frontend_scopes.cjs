@@ -338,3 +338,34 @@ test('wecom fields, saved-secret masking and independent save/test payload',asyn
   await h.elements.get('channel-test').fire('click');
   assert.deepEqual(JSON.parse(h.calls.at(-1).options.body),{channel:'wecom_webhook',version:2});
 });
+
+test('one history confirmation uses the reviewed settings and shows other ledgers before updating',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const el=id=>h.elements.get(id);
+  await el('balance-gear').fire('click');
+  const change={month:'2026-08',scope_id:4,scope_name:'sales',channel_id:11,channel_name:'channel 11',
+    ...quoted({before:'1',after:'2',difference:'1'})};
+  const writes=[];
+  let reviewed;
+  h.ctx.fetch=async(url,init)=>{
+    if(url.includes('/preview')){
+      reviewed=JSON.parse(init.body);
+      return {ok:true,json:async()=>({rows:[],ledgers:[change],channels:[change],review_token:'review-one',expires_at:2000000000,currency_display:display})};
+    }
+    if(url.includes('/recalculate-history')){
+      writes.push(JSON.parse(init.body));
+      return {ok:false,json:async()=>({error:'预览已失效'})};
+    }
+    return {ok:true,json:async()=>state()};
+  };
+  await el('balance-recalculate').fire('click');
+  assert.match(el('history-ledgers').children[0].children[0].textContent,/sales/);
+  assert.match(el('history-channels').children[0].children[0].textContent,/#11 channel 11/);
+  await el('history-USD').fire('click');
+  assert.equal(writes.length,0);
+  assert.equal(el('history-apply').disabled,false);
+  await Promise.all([el('history-apply').fire('click'),el('history-apply').fire('click')]);
+  assert.deepEqual(writes,[{settings:reviewed,review_token:'review-one'}]);
+  assert.equal(el('history-apply').disabled,true);
+  assert.match(el('history-status').textContent,/预览已失效/);
+});

@@ -143,7 +143,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/statistics/balance/usage-channels` | 当前账本的渠道库存 |
 | `POST` | `/cockpit/api/statistics/balance/check` | 手工余额检查与报警 |
 | `POST` | `/cockpit/api/statistics/balance/recalculate-history/preview` | 只读核对历史消费 |
-| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 暂停覆盖归档，返回 409 |
+| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 确认更新已核对的历史归档 |
 | `GET` | `/cockpit/api/statistics/balance/channel` | 读取指定通知渠道的配置与状态 |
 | `PUT` | `/cockpit/api/statistics/balance/channel` | 保存指定通知渠道的配置与开关 |
 | `POST` | `/cockpit/api/statistics/balance/channel/test` | 发送测试通知 |
@@ -414,8 +414,11 @@ curl --fail-with-body -X PUT "$BASE_URL/cockpit/api/statistics/balance/settings?
 
 `POST /cockpit/api/statistics/balance/recalculate-history/preview` 请求体与保存余额设置一致，只读。
 读取 `rows[].amounts.CNY` 或 `rows[].amounts.USD` 中的 `before`、`after` 和 `difference`。差额为日志重算减原归档，先相减再换算。
-仅核对当前账本从起始月份到上月的数据；缺归档或日志的值及对应差额为 null。全区间无消费数据或设置版本冲突返回 409。
-`POST /cockpit/api/statistics/balance/recalculate-history` 暂停写入，返回 409，不改变设置或归档。
+`rows` 是当前账本从起始月份到上月的对比，`ledgers` 和 `channels` 分别列出各账本、各渠道的变动，`read_at` 为读取时点。缺归档或日志的值及对应差额为 null。全区间无消费数据或设置版本冲突返回 409。
+
+无变化、缺历史数据或有渠道调低时只供核对，`reason` 说明原因。允许更新时返回 `review_token` 和 `expires_at`（Unix 秒）。逐项核对后，在 15 分钟内用同一管理员、同一 `scope_id` 调用 `POST /cockpit/api/statistics/balance/recalculate-history`，请求体包含 `settings`（原样传入预览请求体）和 `review_token`。仍须有写权限和 `X-Statistics-Request: 1`。
+
+成功返回 `revision_id`、`months`（更新月数）、`channels`（更新的月份与渠道组合数）。确认时重读源日志，任何相关配置、归属或月度渠道金额与预览不符都返回 409，不写入。只更新共享历史归档及相关余额和站内报警，不保存设置、不发送外部通知、不改 New API。断线后先重新核对，不自动重发。
 
 ### 全局通知渠道
 

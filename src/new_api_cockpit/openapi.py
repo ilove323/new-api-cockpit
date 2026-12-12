@@ -408,6 +408,10 @@ SCHEMAS = {
     "HistoryRow": obj(
         {
             "month": text(),
+            "scope_id": integer(1),
+            "scope_name": text(),
+            "channel_id": {"type": ["integer", "null"]},
+            "channel_name": text(),
             **{
                 k: {**LEGACY_QUOTA, "type": ["string", "null"]}
                 for k in ("before", "after", "difference")
@@ -1525,6 +1529,14 @@ def document():
             obj(
                 {
                     "rows": array(ref("HistoryRow")),
+                    "ledgers": array(ref("HistoryRow")),
+                    "channels": array(ref("HistoryRow")),
+                    "read_at": TIME,
+                    "review_token": text(
+                        "仅可更新时返回；与操作者、归属及完整明细绑定。"
+                    ),
+                    "expires_at": integer(1, description="过期时间（Unix 秒）"),
+                    "reason": text("不允许更新时的原因。"),
                     "version": integer(1),
                     "scope_id": integer(1),
                     "currency_display": CURRENCY_DISPLAY,
@@ -1535,20 +1547,29 @@ def document():
             example=settings_example,
             header=stat,
             effect="preview",
-            description="只读，不保存设置。按当前账本逐月比较，缺失值为 null；全区间缺日志或版本冲突返回 409。",
+            description="只读，不保存设置。按当前账本逐月比较，并列出全部受影响账本和渠道。缺失值为 null；全区间缺日志或版本冲突返回 409。",
         ),
         operation(
             "POST",
             "/cockpit/api/statistics/balance/recalculate-history",
-            "覆盖历史归档（暂停）",
+            "确认更新历史归档",
             "余额与报警",
-            ref("Error"),
-            body=obj(),
-            status=409,
+            obj(
+                {
+                    "revision_id": integer(1),
+                    "months": integer(1),
+                    "channels": integer(1),
+                }
+            ),
+            body=obj(
+                {"settings": ref("Settings"), "review_token": text()},
+                ("settings", "review_token"),
+            ),
+            params=[SCOPE],
             header=stat,
             effect="write",
             testable=False,
-            description="当前仅开放只读核对。写请求返回 409，不修改任何账本或设置。",
+            description="15 分钟内提交原设置请求体与本次 review_token。只更新共享渠道归档，不保存设置。预览过期、归属、版本或金额变化时返回 409，必须重新核对。",
         ),
         operation(
             "GET",
