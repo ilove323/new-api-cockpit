@@ -74,6 +74,22 @@ class ChatStorageOptimizationTest(StorageFixture):
         self.assertGreater(len(raw), config.READ_CACHE_BYTES)
         return events, raw
 
+    def test_large_history_directory_does_not_need_an_open_journal(self):
+        events, _ = self.large_journal()
+        first = self.store.list_conversations(self.a)
+        self.assertEqual(first["conversations"][0]["revision"], len(events))
+        self.store._read_cache.clear()
+        read = self.store.fs.read_bytes
+
+        def reject_body(path, *args, **kwargs):
+            if path.endswith("/events.jsonl"):
+                self.fail("list must not reread message bodies")
+            return read(path, *args, **kwargs)
+
+        with patch.object(self.store.fs, "read_bytes", side_effect=reject_body):
+            self.assertEqual(self.store.list_conversations(self.a), first)
+        self.assertLess(self.store._directory._bytes, 4096)
+
     def test_large_history_keeps_only_offsets_and_reads_only_requested_blocks(self):
         events, raw = self.large_journal()
         first = self.store.sync(self.scope, len(events))

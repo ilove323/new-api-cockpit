@@ -8,7 +8,6 @@ accept that same lease. Public dictionaries contain no internal request digest.
 from contextlib import contextmanager
 from collections import OrderedDict
 from dataclasses import dataclass, field
-import base64
 import copy
 import hashlib
 import json
@@ -19,7 +18,7 @@ import threading
 from functools import wraps
 from uuid import uuid4
 
-from . import config, media, file_deletions
+from . import config, media, file_deletions, conversation_directory
 from .errors import ChatError
 from .event_index import EventIndex, memory_size
 from .fs import SafeFS, canonical_json, storage_error, utcnow
@@ -113,6 +112,7 @@ class ChatStore:
         self.fs = SafeFS(settings.data_dir)
         # Validated journals only, never credentials or authorization results.
         # A hit still opens and verifies the source inode and reads commit.json.
+        self._directory = conversation_directory.ConversationDirectory()
         self._read_cache = OrderedDict()
         self._read_cache_lock = threading.Lock()
         try:
@@ -148,6 +148,7 @@ class ChatStore:
             raise
 
     def close(self):
+        self._directory.clear()
         with self._read_cache_lock:
             self._read_cache.clear()
         self.fs.close()
@@ -414,20 +415,10 @@ class ChatStore:
             total += info.st_size
         return total
 
-    @staticmethod
-    def _journal_signature(info):
-        return (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_mtime_ns,
-            info.st_ctime_ns,
-        )
-
     def _journal_identity(self, scope):
         fd = self.fs.open_file(f"{scope.path}/events.jsonl")
         try:
-            return self._journal_signature(os.fstat(fd))
+            return conversation_directory.identity(os.fstat(fd))
         finally:
             os.close(fd)
 
@@ -436,7 +427,7 @@ class ChatStore:
             return
         fd = self.fs.open_file(f"{scope.path}/events.jsonl")
         try:
-            if self._journal_signature(os.fstat(fd)) != signature[2]:
+            if conversation_directory.identity(os.fstat(fd)) != signature[2]:
                 return
             index = EventIndex(fd, raw, state.seq)
             fd = -1
@@ -566,50 +557,66 @@ class ChatStore:
         meta["storage_state"] = state.storage_state
         return meta, files, runs, requests, writes
 
-    def _write_projections(self, scope, state):
-        meta, files, runs, _, _ = self._projection(scope, state)
-        self.fs.write_json(
-            f"{scope.path}/meta.json",
-            {
+    def _meta_document(self, scope, meta):
+        return {
+            "v": 1,
+            "owner_user_id": scope.user_id,
+            "instance_id": self.prefix,
+            **meta,
+        }
+
+    def _documents(self, scope, meta, files, runs):
+        return {
+            "meta": self._meta_document(scope, meta),
+            "files": {
                 "v": 1,
-                "owner_user_id": scope.user_id,
-                "instance_id": self.prefix,
-                **meta,
-            },
-        )
-        # Stream chunks do not change the file catalogue or the conversation
-        # list. The journal+commit are authoritative; refresh those derived
-        # snapshots at the next non-chunk event (and always on recovery).
-        if state.events and state.events[-1]["type"] in self._TEXT_EVENTS:
-            return
-        self.fs.write_json(
-            f"{scope.path}/files.json",
-            {
-                "v": 1,
-                "last_seq": state.seq,
-                # Deletions live in independent durable controls. Do not grow
-                # or rewrite historical file DTOs in the journal-derived cache.
+                "last_seq": meta["last_seq"],
+                # Deletions have their own durable controls.
                 "entries": [
                     {k: v for k, v in f.items() if k != "deleted_at"}
                     for f in files.values()
                 ],
             },
-        )
-        self.fs.write_json(
-            f"{scope.path}/runs.json",
-            {
+            "runs": {
                 "v": 1,
-                "last_seq": state.seq,
+                "last_seq": meta["last_seq"],
                 "entries": [self._public_run(v) for v in runs.values()],
             },
-        )
+        }
+
+    def _write_projections(self, scope, state):
+        meta, files, runs, _, _ = self._projection(scope, state)
+        # Only the metadata changes on a stream chunk. Avoid even constructing
+        # the full file and run lists while a response is streaming.
+        if state.events and state.events[-1]["type"] in self._TEXT_EVENTS:
+            self.fs.write_json(
+                f"{scope.path}/meta.json", self._meta_document(scope, meta)
+            )
+            return
+        for name, document in self._documents(scope, meta, files, runs).items():
+            self.fs.write_json(f"{scope.path}/{name}.json", document)
         self._index_entry(scope, meta)
+        self._directory.remember(self, scope, meta)
+
+    def _matches_journal(self, scope, meta, files, runs):
+        # A healthy restart must not rewrite every projection (which also
+        # reserves space and scans the entire storage tree for every chat).
+        try:
+            return all(
+                self.fs.read_bytes(
+                    f"{scope.path}/{name}.json", config.CONVERSATION_BYTES
+                )
+                == canonical_json(document)
+                for name, document in self._documents(scope, meta, files, runs).items()
+            )
+        except (FileNotFoundError, ChatError):
+            return False
 
     def _index_entry(self, scope, meta=None):
         """Caller owns storage lock; an index is never an authorization source."""
         path = f"{self._principal(scope.principal)}/index.json"
         try:
-            old = self.fs.read_json(path)
+            old = self.fs.read_json(path, config.DIRECTORY_BYTES)
             entries = (
                 old["entries"]
                 if isinstance(old, dict)
@@ -745,6 +752,11 @@ class ChatStore:
                         lease=lease,
                     )
                     state.storage_state = "repaired"
+            if state.storage_state == "ok" and self._matches_journal(
+                scope, meta, files, runs
+            ):
+                self._directory.remember(self, scope, meta)
+                return state
             # Cache failures never hide a readable committed prefix.
             try:
                 with self._budget(
@@ -961,6 +973,7 @@ class ChatStore:
                     {"v": 1, "cid": scope.cid, "deleted_at": utcnow()},
                 )
                 self._index_entry(scope)
+            self._directory.forget(scope)
             with self._read_cache_lock:
                 self._read_cache.pop((scope.user_id, scope.cid), None)
             try:
@@ -968,160 +981,119 @@ class ChatStore:
             except (ChatError, OSError):
                 pass
 
+    def _listed_meta(self, scope):
+        before = conversation_directory.signature(self, scope)
+        cached = self._directory.get(scope, before)
+        if cached is not None:
+            return cached
+        # The regular path handles busy writers, torn tails and bad owners.
+        state = self._state(scope)
+        meta = self._projection(scope, state)[0]
+        if before and not state.unpublished:
+            self._directory.remember(self, scope, meta, before)
+        return meta
+
+    def _index_revision(self, path):
+        try:
+            return conversation_directory.identity(self.fs.stat(path))
+        except FileNotFoundError:
+            return None
+
+    def _repair_index(self, principal, path, revision, entries):
+        """Only journal-derived rows. Never overwrite an index changed mid-list."""
+        try:
+            cached = self.fs.read_json(path, config.DIRECTORY_BYTES)
+            saved = (
+                cached.get("entries")
+                if isinstance(cached, dict) and cached.get("v") == 1
+                else None
+            )
+            if (
+                isinstance(saved, list)
+                and len(saved) == len(entries)
+                and all(
+                    isinstance(e, dict) and isinstance(e.get("id"), str) for e in saved
+                )
+                and {e["id"]: e for e in saved} == {e["id"]: e for e in entries}
+            ):
+                return
+        except (FileNotFoundError, ChatError, ValueError, TypeError):
+            pass
+        if self._index_revision(path) != revision:
+            return
+        with profile_lock(self.fs, self.prefix, principal.user_id):
+            with self.reserve_user(
+                principal, len(canonical_json(entries)) * 2 + 8192, "metadata"
+            ):
+                with self.storage_lock():
+                    if self._index_revision(path) == revision:
+                        self.fs.write_json(path, {"v": 1, "entries": entries})
+
     @io_guard
     def list_conversations(
         self, principal, limit=config.LIST_PAGE_DEFAULT, cursor=None
     ):
         integer(limit, 1, config.LIST_PAGE_MAX)
         root = self._principal(principal)
-        if not self.fs.exists(root):
-            return {
-                "conversations": [],
-                "next_cursor": None,
-                "has_more": False,
-                "total": 0,
-                "warnings": [],
-            }
         entries, warnings = [], []
-        # Directory enumeration, never index.json, is the complete membership set.
-        for cid in self.fs.listdir(f"{root}/conversations"):
+        if not self.fs.exists(root):
+            return conversation_directory.page(entries, limit, cursor, warnings)
+        index = f"{root}/index.json"
+        try:
+            revision = self._index_revision(index)
+        except (ChatError, OSError):
+            # A broken derived index must neither grant access nor hide chats.
+            revision = False
+
+        def members():
+            # A deletion first moves the directory to trash and then writes
+            # its tombstone. Check both, including deletions during this read.
+            names = set(self.fs.listdir(f"{root}/conversations"))
+            names.difference_update(self.fs.listdir(f"{root}/.trash"))
+            names.difference_update(
+                n[:-5]
+                for n in self.fs.listdir(f"{root}/deleted")
+                if n.endswith(".json")
+            )
+            return names
+
+        for cid in sorted(members()):
             try:
                 identifier(cid)
             except ChatError:
                 warnings.append({"code": "CHAT_STORAGE_CORRUPT"})
                 continue
             scope = self._scope(principal, cid)
-            if self._deleted(scope):
-                continue
             try:
-                entries.append(self.get_conversation(scope))
-                if entries[-1]["storage_state"] == "corrupt":
-                    warnings.append(
-                        {"conversation_id": cid, "code": "CHAT_STORAGE_CORRUPT"}
-                    )
-            except ChatError as exc:
-                if exc.code == "CHAT_NOT_FOUND":
-                    # A concurrent explicit deletion may remove a directory
-                    # after enumeration; it is no longer a member of this page.
-                    continue
-                # Unsafe filesystem objects fail closed; do not turn them into
-                # a successful empty list or expose their data as a placeholder.
+                meta = self._listed_meta(scope)
+            except (ChatError, FileNotFoundError) as exc:
+                if isinstance(exc, FileNotFoundError) or exc.code == "CHAT_NOT_FOUND":
+                    if self._deleted(scope) or not self.fs.exists(scope.path):
+                        continue
+                    raise storage_error() from None
                 if exc.code != "CHAT_STORAGE_CORRUPT":
                     raise
-                placeholder = project(scope, [])[0]
-                placeholder["storage_state"] = "corrupt"
-                entries.append(placeholder)
-                warnings.append({"conversation_id": cid, "code": exc.code})
-        entries.sort(key=lambda e: (e["created_at"], e["id"]), reverse=True)
-        all_entries = entries
-        high = [entries[0]["created_at"], entries[0]["id"]] if entries else None
-        after = None
-        if cursor is not None:
-            high, after = self._cursor(cursor)
-        if high is not None:
-            entries = [e for e in entries if (e["created_at"], e["id"]) <= tuple(high)]
-        total = len(entries)
-        page = [
-            e
-            for e in entries
-            if after is None or (e["created_at"], e["id"]) < tuple(after)
+                meta = project(scope, [])[0]
+                meta["storage_state"] = "corrupt"
+            entries.append(meta)
+            if meta["storage_state"] == "corrupt":
+                warnings.append(
+                    {"conversation_id": cid, "code": "CHAT_STORAGE_CORRUPT"}
+                )
+        remaining = members()
+        entries = [e for e in entries if e["id"] in remaining]
+        warnings = [
+            w
+            for w in warnings
+            if "conversation_id" not in w or w["conversation_id"] in remaining
         ]
-        more = len(page) > limit
-        page = page[:limit]
-        next_cursor = None
-        if more:
-            next_cursor = (
-                base64.urlsafe_b64encode(
-                    canonical_json(
-                        {
-                            "v": 1,
-                            "high_water": high,
-                            "after": [page[-1]["created_at"], page[-1]["id"]],
-                        }
-                    )
-                )
-                .decode()
-                .rstrip("=")
-            )
-        # A complete, current index needs no write or lock during normal reads.
-        try:
-            cached = self.fs.read_json(f"{root}/index.json", config.USER_STORAGE_BYTES)
-            cached_entries = cached.get("entries") if isinstance(cached, dict) else None
-            current = (
-                isinstance(cached, dict)
-                and cached.get("v") == 1
-                and isinstance(cached_entries, list)
-                and len(cached_entries) == len(all_entries)
-                and all(
-                    isinstance(e, dict) and isinstance(e.get("id"), str)
-                    for e in cached_entries
-                )
-                and {e["id"]: e for e in cached_entries}
-                == {e["id"]: e for e in all_entries}
-            )
-        except (FileNotFoundError, ChatError, ValueError, TypeError):
-            current = False
-        # Best-effort derived repair; failure never hides a reconciled chat.
-        try:
-            if current:
-                return {
-                    "conversations": page,
-                    "next_cursor": next_cursor,
-                    "has_more": more,
-                    "total": total,
-                    "warnings": warnings,
-                }
-            with profile_lock(self.fs, self.prefix, principal.user_id):
-                with self.reserve_user(
-                    principal, len(canonical_json(all_entries)) * 2 + 8192, "metadata"
-                ):
-                    with self.storage_lock():
-                        self.fs.write_json(
-                            f"{root}/index.json", {"v": 1, "entries": all_entries}
-                        )
-        except ChatError:
-            pass
-        return {
-            "conversations": page,
-            "next_cursor": next_cursor,
-            "has_more": more,
-            "total": total,
-            "warnings": warnings,
-        }
-
-    @staticmethod
-    def _cursor(value):
-        try:
-            if (
-                not isinstance(value, str)
-                or len(value) > 1024
-                or not re.fullmatch(r"[A-Za-z0-9_-]+", value)
-            ):
-                raise ValueError()
-            raw = base64.b64decode(
-                value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
-            )
-            if len(raw) > 1024:
-                raise ValueError()
-            body = json.loads(raw)
-            object_fields(body, {"v", "high_water", "after"})
-            if type(body["v"]) is not int or body["v"] != 1:
-                raise ValueError()
-            for key in ("high_water", "after"):
-                pair = body[key]
-                if (
-                    not isinstance(pair, list)
-                    or len(pair) != 2
-                    or not isinstance(pair[0], str)
-                    or not STAMP.fullmatch(pair[0])
-                ):
-                    raise ValueError()
-                identifier(pair[1])
-            if tuple(body["after"]) > tuple(body["high_water"]):
-                raise ValueError()
-            return body["high_water"], body["after"]
-        except (ValueError, TypeError, KeyError, UnicodeError):
-            raise ChatError("分页位置无效。", 400, "CHAT_INVALID_CURSOR") from None
+        result = conversation_directory.page(entries, limit, cursor, warnings)
+        if revision is not False:
+            try:
+                self._repair_index(principal, index, revision, entries)
+            except (ChatError, OSError):
+                pass  # Best-effort metadata repair; the journal is authoritative.
+        return result
 
     @io_guard
     def read_events(

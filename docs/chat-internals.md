@@ -10,7 +10,7 @@
 |---|---|
 | `http.py`、`openapi.py`、`schemas.py` | HTTP 边界、接口文档、字段校验 |
 | `service.py`、`runner.py` | 接受运行、幂等、预算、停止和有界工具循环 |
-| `storage.py`、`fs.py`、`event_index.py`、`recovery.py` | 本地文件、提交高水位、恢复与派生索引 |
+| `storage.py`、`fs.py`、`event_index.py`、`conversation_directory.py`、`recovery.py` | 本地文件、提交高水位、恢复与派生索引 |
 | `protocols.py`、`transport.py` | 三种模型协议、SSE、原生连续状态与网络截止 |
 | `attachments.py`、`workspace.py`、`tools.py`、`document_worker.py`、`media.py`、`outputs.py`、`output_worker.py` | 附件、工作区工具、文档/图片读取及真实二进制输出 |
 | `web_tools.py` | 受控公网搜索、读取和文本下载 |
@@ -27,7 +27,7 @@
 - 普通用户和管理员都只能访问自己的聊天、设置及文件；同用户不同聊天的模型文件工具也互相隔离。
 - 聊天只接受本人登录会话及匹配的 `X-Cockpit-Session`；写操作还需要同源检查和 `X-Cockpit-Chat: 1`。管理员 PAT 不用于聊天接口。
 - 新聊天可以没有 KEY 或附件。首次发送前自动建聊天；上传与引用附件不替代用户正文，也不要求先选模型。
-- 历史列表包含未删除的空、失败和中断聊天，按游标分页；不能只列成功项或第一页。单次快照合并恢复所需的状态和增量。
+- 历史列表包含未删除的空、失败和中断聊天，按最近活动时间、聊天 ID 倒序分页；不能只列成功项或第一页。翻页期间的新活动在刷新首页后查看，删除立即排除。旧版创建时间游标在这一轮内沿用原排序。磁盘 index.json 只做派生索引，丢失或被改写不能改变归属和可见范围。单次快照合并恢复所需的状态和增量。
 - 写入使用规定的版本、确认和请求标识。版本冲突不得自动覆盖；同一已接受运行不得再次派发。具体请求字段和错误码由 `schemas.py`、`http.py` 及 `openapi.py` 维护，文档不另复制一套完整 schema。
 - 付费 POST 不自动重试；刷新、SSE 重连和只读恢复不能启动模型、摘要或自动记忆调用。临时 429/503 不清空草稿、引用或当前聊天。
 

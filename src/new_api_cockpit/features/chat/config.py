@@ -53,6 +53,9 @@ POLL_INTERVAL = 2
 EVENT_PAGE_MAX = 200
 EVENT_RESPONSE_BYTES = 2097152
 EVENT_BYTES = 1048576
+# Only serialized metadata and short signatures, no journal payload.
+DIRECTORY_ENTRIES = 8192
+DIRECTORY_BYTES = 8 * 1024 * 1024
 READ_CACHE_ENTRIES = 8
 # Resident offsets, block hashes and projections, not journal/body bytes.
 READ_CACHE_BYTES = 8 * 1024 * 1024
