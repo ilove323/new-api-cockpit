@@ -412,7 +412,9 @@ class AccountMcpServiceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service.period(args, now=now)
 
-    def test_usage_reuses_reporting_math_with_owner_predicate_before_aggregation(self):
+    def test_usage_forwards_only_validated_owner_and_uses_same_day_bounds_as_permission_check(
+        self,
+    ):
         values = {field: 2 for field in service.COUNT_FIELDS}
         rows = [
             {
@@ -440,7 +442,6 @@ class AccountMcpServiceTest(unittest.TestCase):
             sql, params = connection.execute.call_args.args
             self.assertEqual(params["user_id"], 12)
             self.assertNotIn(PAT, sql)
-            self.assertEqual(sql.count("AND user_id = %(user_id)s"), 1)
             self.assertEqual(params["end"] - params["start"], 86400)
             self.assertIn(
                 "end_timestamp=" + str(params["end"] - 1), read.call_args.args[0]
@@ -483,6 +484,11 @@ class AccountMcpPostgresTest(unittest.TestCase):
                     .joinpath("account_mcp.sql")
                     .read_text()
                 )
+                # Neither normal nor degraded account queries need identity labels,
+                # KEY names, pricing options or the report's channel dimensions.
+                setup.execute(
+                    'ALTER TABLE logs DROP COLUMN username, DROP COLUMN "group", DROP COLUMN token_id, DROP COLUMN token_name'
+                )
                 # A filter applied only after aggregation would also parse this
                 # other user's malformed log and break the caller's report.
                 setup.execute("UPDATE logs SET other='invalid json' WHERE user_id=99")
@@ -501,8 +507,9 @@ class AccountMcpPostgresTest(unittest.TestCase):
                     result = service.usage(
                         USER, PAT, {"start": "2026-10-01", "end": "2026-10-02"}
                     )
+                self.assertIsInstance(result["totals"]["amount"], str)
                 self.assertEqual(
-                    result["totals"],
+                    {**result["totals"], "amount": Decimal(result["totals"]["amount"])},
                     {
                         "request_count": 2,
                         "input_tokens": 100,
@@ -510,7 +517,7 @@ class AccountMcpPostgresTest(unittest.TestCase):
                         "cache_read_tokens": 50,
                         "cache_write_tokens": 15,
                         "total_tokens": 195,
-                        "amount": "0.30000000000000000000",
+                        "amount": Decimal("0.3"),
                     },
                 )
                 self.assertEqual(

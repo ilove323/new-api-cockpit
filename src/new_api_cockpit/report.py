@@ -6,7 +6,6 @@ from decimal import Decimal
 from functools import partial
 from io import BytesIO
 from itertools import groupby
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -20,7 +19,7 @@ from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 
 from . import metadata_fallback
 from . import currency_display as display_currency
-from .money import QUOTA_PER_USD
+from .usage_queries import SITE_USAGE_SQL
 from .expression_prices import extract_prices, PRICE_VARS
 from .historical_prices import (
     PRICE_FIELDS,
@@ -30,9 +29,6 @@ from .historical_prices import (
     request_prices,
 )
 
-SITE_USAGE_SQL = Path(__file__).with_name("usage.sql").read_text()
-# The separate account MCP contract still uses a fixed accounting unit.
-SQL = SITE_USAGE_SQL.replace("%(quota_per_unit)s", str(QUOTA_PER_USD))
 FAILURE_SQL = """WITH errors AS MATERIALIZED (
     SELECT id,created_at,user_id,username,token_id,token_name,model_name,
            COALESCE(NULLIF(COALESCE(NULLIF(btrim(other), ''), '{}')::jsonb

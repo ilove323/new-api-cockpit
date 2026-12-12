@@ -495,3 +495,45 @@ class ReconcileTest(unittest.TestCase):
                 self.assertEqual(
                     [(r["user_id"], r["token_id"]) for r in selected], [(ident, ident)]
                 )
+
+    def test_mcp_model_cutoff_keeps_all_fees_and_excludes_other_users_even_on_bad_json(
+        self,
+    ):
+        # A missing owner predicate would include a same-name caller's invalid
+        # metadata, attempting fallback and adding 10 units to the true total.
+        self.add(1, user=2, model="not-mine", quota=5000000, other="corrupt")
+        for i in range(20):
+            self.add(
+                i + 2, model=f"own-{i:02}", other=dict(RATE, group_ratio="unsupported")
+            )
+        with patch.object(
+            report.metadata_fallback,
+            "account_usage",
+            side_effect=AssertionError("must not read foreign metadata"),
+        ):
+            result = self.own()
+            self.assertFalse(result["models_may_be_truncated"])
+            self.assertEqual(Decimal(result["totals"]["amount"]), 20)
+            self.assertEqual(result["totals"]["input_tokens"], 100)
+            self.assertEqual(
+                [m["model"] for m in result["models"]],
+                [f"own-{i:02}" for i in range(20)],
+            )
+        self.add(22, model="largest", quota=2000000)
+        fast = self.own()
+        self.assertTrue(fast["models_may_be_truncated"])
+        self.assertEqual(Decimal(fast["totals"]["amount"]), 24)
+        self.assertEqual(len(fast["models"]), 20)
+        self.assertEqual(fast["models"][0]["model"], "largest")
+        self.add(23, model="claude-bad", other="broken", quota=1000000)
+        slow = self.own()
+        self.assertTrue(slow["models_may_be_truncated"])
+        self.assertEqual(slow["totals"]["request_count"], 22)
+        self.assertEqual(Decimal(slow["totals"]["amount"]), 26)
+        self.assertEqual(slow["totals"]["input_tokens"], 115)
+        self.assertIsNone(slow["totals"]["total_tokens"])
+        self.assertEqual(
+            [r["model"] for r in slow["models"][:3]],
+            ["largest", "claude-bad", "own-00"],
+        )
+        self.assertNotIn("not-mine", str(slow))

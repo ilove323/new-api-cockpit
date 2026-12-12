@@ -485,11 +485,12 @@ class PerformanceDatabaseTest(unittest.TestCase):
                 end=100,
                 by_token=True,
                 token_ids=None,
+                quota_per_unit=500000,
                 groups=None,
                 channel_ids=None,
                 excluded_channel_ids=None,
             )
-            baseline = conn.execute(report.SQL, params).fetchall()
+            baseline = conn.execute(report.SITE_USAGE_SQL, params).fetchall()
             for row in baseline:
                 row.pop("metadata_invalid", None)
             expected = report.decorate(report.group_usage(baseline), {})

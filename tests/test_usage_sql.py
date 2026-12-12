@@ -9,7 +9,7 @@ import unittest
 from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
-from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, SQL, group_usage
+from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, group_usage
 
 
 @unittest.skipUnless(os.environ.get("PGHOST"), "PostgreSQL integration requires PGHOST")
@@ -111,7 +111,7 @@ class UsageSQLTest(unittest.TestCase):
                 quota bigint, prompt_tokens bigint, completion_tokens bigint, other text,
                 type int, "group" text)
         ) SELECT * FROM ("""
-        query = prefix + SQL + ") AS result"
+        query = prefix + SITE_USAGE_SQL + ") AS result"
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -125,6 +125,7 @@ class UsageSQLTest(unittest.TestCase):
                     end=10,
                     by_token=False,
                     token_ids=None,
+                    quota_per_unit=500000,
                     groups=None,
                 ),
             ).fetchall()

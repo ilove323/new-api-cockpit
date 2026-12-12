@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 import psycopg
 
 from ... import metadata_fallback, quota, report
+from ...usage_queries import ACCOUNT_ROWS, ACCOUNT_USAGE_SQL as USAGE_SQL
 from . import upstream
 
 COUNT_FIELDS = (
@@ -19,28 +20,6 @@ COUNT_FIELDS = (
 )
 MAX_DAYS = 31
 MAX_MODELS = 20
-
-
-# Reuse the reporting normalization (not a second implementation of cache
-# arithmetic). The ownership predicate is INSIDE the source CTE, before any
-# metadata, price snapshots, grouping or sorting can touch another user.
-def _owned(query, *unused):
-    if query.count("/* scope_channels */") != 1:
-        raise RuntimeError("Missing owner predicate")
-    return query.replace("/* scope_channels */", "AND user_id = %(user_id)s")
-
-
-OWN_SQL = _owned(report.SQL)
-SUMS = ", ".join(
-    f"COALESCE(SUM({field}), 0) AS {field}" for field in (*COUNT_FIELDS, "amount")
-)
-USAGE_SQL = (
-    "WITH own_report AS (" + OWN_SQL + ") SELECT GROUPING(model_name) AS is_total, "
-    "model_name, bool_or(metadata_invalid) AS metadata_invalid, "
-    + SUMS
-    + " FROM own_report GROUP BY GROUPING SETS ((),(model_name)) "
-    "ORDER BY is_total DESC, amount DESC, model_name LIMIT 21"
-)
 
 
 def balance(user):
@@ -114,25 +93,12 @@ def _usage_rows(conn, params):
         pass
     # Only malformed metadata permits a fallback. Apply the same owner
     # predicate BEFORE reading the stream; never turn a DB outage into zero.
-    rows = metadata_fallback.load(
-        conn,
-        dict(
-            params,
-            quota_per_unit=quota.QUOTA_PER_YUAN,
-            channel_ids=None,
-            excluded_channel_ids=None,
-        ),
-        _owned,
-    )
-    groups = {}
-    for row in rows:
-        groups.setdefault(row["model_name"], []).append(row)
-    models = [
-        dict(report.totals(items), model_name=model, is_total=False)
-        for model, items in groups.items()
-    ]
-    models.sort(key=lambda r: (-r["amount"], r["model_name"] or ""))
-    return [dict(report.totals(rows), is_total=True), *models[:MAX_MODELS]]
+    with conn.cursor(name="account_usage_fallback") as cursor:
+        cursor.itersize = 1000
+        cursor.execute(ACCOUNT_ROWS, params)
+        return metadata_fallback.account_usage(
+            cursor, params["quota_per_unit"], MAX_MODELS + 1
+        )
 
 
 def usage(user, credential, arguments):
@@ -155,9 +121,9 @@ def usage(user, credential, arguments):
                         "user_id": user["id"],
                         "start": int(start.timestamp()),
                         "end": int(end.timestamp()),
-                        "by_token": False,
-                        "token_ids": None,
-                        "groups": None,
+                        "quota_per_unit": quota.QUOTA_PER_YUAN,
+                        "limit": MAX_MODELS
+                        + 2,  # total plus one extra model to detect truncation
                     },
                 )
     except psycopg.Error:
@@ -181,9 +147,9 @@ def usage(user, credential, arguments):
         "end_exclusive": end.isoformat(),
         "timezone": "Asia/Shanghai",
         "totals": totals,
-        "models": models,
+        "models": models[:MAX_MODELS],
         "model_limit": MAX_MODELS,
-        "models_may_be_truncated": len(models) == MAX_MODELS,
+        "models_may_be_truncated": len(models) > MAX_MODELS,
         "notes": "仅消费日志 type=2；起点包含、终点不含。总计涵盖全部模型，模型列表按金额最多列 20 个；缓存去重与 Cockpit 统计页一致，不返回提示词或明细日志。",
         **amount_unit(),
     }

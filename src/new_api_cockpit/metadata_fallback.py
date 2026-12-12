@@ -80,6 +80,71 @@ def numeric(value, default, integer=False):
     return number
 
 
+def token_counts(r):
+    """Conserve every count knowable without metadata, even on malformed rows."""
+    p, c = r["prompt_tokens"] or 0, r["completion_tokens"] or 0
+    separate = (r["model_name"] or "").lower().startswith("claude")
+    try:
+        o = metadata(r["other"])
+        cr = numeric(o.get("cache_tokens"), 0, True)
+        cw = numeric(
+            o.get("cache_write_tokens")
+            if o.get("cache_write_tokens") not in (None, "")
+            else o.get("cache_creation_tokens"),
+            0,
+            True,
+        )
+    except (ValueError, TypeError, DecimalException, RecursionError):
+        o = cr = cw = None
+    clean = p if separate else None if o is None else max(p - cr - cw, 0)
+    total = p + c if not separate else None if o is None else p + c + cr + cw
+    return o, dict(zip(TOKENS, (p, clean, c, cr, cw, clean, total)))
+
+
+def add_counts(target, counts):
+    for field, value in counts.items():
+        target[field] = (
+            None if value is None or target[field] is None else target[field] + value
+        )
+
+
+def account_usage(records, unit, limit):
+    """Keep one counter per model, not every tariff or request, on bad JSON."""
+
+    def summary(model=None, total=False):
+        return dict(
+            model_name=model,
+            is_total=total,
+            request_count=0,
+            quota=Decimal(0),
+            **dict.fromkeys(TOKENS, 0),
+        )
+
+    total = summary(total=True)
+    models = {}
+    for record in records:
+        model = record["model_name"]
+        if model not in models:
+            models[model] = summary(model)
+        _, counts = token_counts(record)
+        for item in (models[model], total):
+            item["request_count"] += 1
+            item["quota"] += record["quota"] or 0
+            add_counts(item, counts)
+    ranked = sorted(
+        models.values(),
+        key=lambda row: (
+            -row["quota"],
+            row["model_name"] is None,
+            row["model_name"] or "",
+        ),
+    )
+    rows = [total, *ranked[:limit]]
+    for row in rows:
+        row["amount"] = row.pop("quota") / unit
+    return rows
+
+
 def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD):
     groups, unknown = {}, {}
     for r in records:
@@ -115,27 +180,9 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                     latest_at=latest[0], latest_id=latest[1], token_name=token_name
                 )
             continue
-        p, c = r["prompt_tokens"] or 0, r["completion_tokens"] or 0
-        separate = (r["model_name"] or "").lower().startswith("claude")
         quota = Decimal(r["quota"] or 0)
-        try:
-            o = metadata(r["other"])
-            cr = numeric(o.get("cache_tokens"), 0, True)
-            cw = numeric(
-                o.get("cache_write_tokens")
-                if o.get("cache_write_tokens") not in (None, "")
-                else o.get("cache_creation_tokens"),
-                0,
-                True,
-            )
-            ratio = (
-                price_number(o.get("group_ratio"))
-                if o.get("group_ratio") not in (None, "")
-                else Decimal(1)
-            )
-            matched = text(o.get("matched_tier")) or ""
-            snapshot = {key: text(o.get(key)) for key in SNAPSHOT_KEYS}
-        except (ValueError, TypeError, DecimalException, RecursionError):
+        o, counts = token_counts(r)
+        if o is None:
             row = unknown.setdefault(
                 dimension,
                 dict(
@@ -151,27 +198,22 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                     metadata_error_count=0,
                     quota=Decimal(0),
                     group_ratio=None,
-                    total_tokens=None if separate else 0,
-                    raw_input_tokens=0,
-                    input_tokens=0 if separate else None,
-                    output_tokens=0,
-                    cache_read_tokens=None,
-                    cache_write_tokens=None,
-                    pricing_input_tokens=0 if separate else None,
+                    **dict.fromkeys(TOKENS, 0),
                 )
             row["quota"] += quota
             if latest > (row.get("latest_at", -1), row.get("latest_id", -1)):
                 row.update(latest_at=latest[0], latest_id=latest[1])
             row["request_count"] += 1
             row["metadata_error_count"] += 1
-            row["raw_input_tokens"] += p
-            row["output_tokens"] += c
-            if separate:
-                row["input_tokens"] += p
-                row["pricing_input_tokens"] += p
-            else:
-                row["total_tokens"] += p + c
+            add_counts(row, counts)
             continue
+        ratio = (
+            price_number(o.get("group_ratio"))
+            if o.get("group_ratio") not in (None, "")
+            else Decimal(1)
+        )
+        matched = text(o.get("matched_tier")) or ""
+        snapshot = {key: text(o.get(key)) for key in SNAPSHOT_KEYS}
         bucket_key = (matched, r["group_name"], ratio, tuple(snapshot.items()))
         entry = groups.setdefault(
             dimension, {"buckets": {}, "latest": (-1, -1), "ratio": None}
@@ -190,10 +232,7 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
                 **dict.fromkeys(TOKENS, 0),
             ),
         )
-        clean = p if separate else max(p - cr - cw, 0)
-        values = (p, clean, c, cr, cw, clean, p + c + cr + cw if separate else p + c)
-        for field, value in zip(TOKENS, values):
-            bucket[field] += value
+        add_counts(bucket, counts)
         bucket["request_count"] += 1
         bucket["quota"] += quota
         if latest > (bucket["latest_at"], bucket["latest_id"]):

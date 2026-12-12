@@ -117,6 +117,7 @@ def parameters(days, kind="report", scope="all"):
         by_token=kind == "split",
         quota_per_unit=UNIT,
         user_id=1,
+        limit=service.MAX_MODELS + 2,
         channel_ids={"all": None, "empty": [], "wide": list(range(1, 50))}[scope],
         groups=None,
         token_ids=None,

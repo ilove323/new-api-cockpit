@@ -320,7 +320,7 @@ class ScopeSQLTest(unittest.TestCase):
                 (None, [], 3),
             ]:
                 for base, field in [
-                    (report.SQL, "request_count"),
+                    (report.SITE_USAGE_SQL, "request_count"),
                     (report.FAILURE_SQL, "failure_count"),
                 ]:
                     with self.subTest(channels=channel_ids, field=field):
@@ -338,6 +338,7 @@ class ScopeSQLTest(unittest.TestCase):
                                 end=20,
                                 by_token=True,
                                 token_ids=None,
+                                quota_per_unit=500000,
                                 groups=["same-log-group"],
                                 channel_ids=channel_ids,
                                 excluded_channel_ids=excluded_ids,
@@ -404,11 +405,12 @@ class SourceSchemaContractTest(unittest.TestCase):
                 end=1,
                 by_token=False,
                 token_ids=None,
+                quota_per_unit=500000,
                 groups=None,
                 channel_ids=[0],
                 excluded_channel_ids=[],
             )
-            for query in (report.SQL, report.FAILURE_SQL):
+            for query in (report.SITE_USAGE_SQL, report.FAILURE_SQL):
                 conn.execute(
                     "EXPLAIN " + report.scoped_sql(query, [0], []), params
                 ).fetchall()
