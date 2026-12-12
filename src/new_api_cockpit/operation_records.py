@@ -6,6 +6,7 @@ lists are not audit entries. Requests are journaled before any upstream call.
 
 import base64
 from datetime import datetime
+from decimal import Decimal
 import json
 import uuid
 
@@ -19,6 +20,8 @@ RULE_FIELDS = (
     "period",
     "operation",
     "amount_units",
+    "amount",
+    "currency",
     "executor_user_id",
     "executor_username",
     "version",
@@ -37,9 +40,10 @@ def ready():
     balance.require_schema()
 
 
-def begin_quota(operator, username, targets, ids, mode, units):
+def begin_quota(operator, username, targets, ids, mode, units, *, pricing=None):
     ready()
     operation_id = uuid.uuid4()
+    parameters = {**(pricing or {}), "mode": mode, "amount_units": units}
     with balance.connect() as conn:
         conn.execute(
             """INSERT INTO user_management_operations
@@ -50,7 +54,7 @@ def begin_quota(operator, username, targets, ids, mode, units):
                 operator["id"],
                 username,
                 "quota." + mode,
-                Jsonb({"mode": mode, "amount_units": units}),
+                Jsonb(parameters),
             ),
         )
         conn.cursor().executemany(
@@ -68,7 +72,7 @@ def begin_quota(operator, username, targets, ids, mode, units):
                             "quota": targets[i]["quota"],
                         }
                     ),
-                    Jsonb({"mode": mode, "amount_units": units}),
+                    Jsonb(parameters),
                 )
                 for i in ids
             ],
@@ -116,10 +120,10 @@ def finish_quota(operation_id, results, *, final=True):
                 (row["state"], message, operation_id, row["id"]),
             )
         if final:
-            conn.execute(
+            pending = conn.execute(
                 "DELETE FROM user_management_operation_targets WHERE operation_id=%s",
                 (operation_id,),
-            )
+            ).rowcount
             if not conn.execute(
                 "SELECT 1 FROM user_management_operation_items WHERE operation_id=%s LIMIT 1",
                 (operation_id,),
@@ -130,10 +134,10 @@ def finish_quota(operation_id, results, *, final=True):
                 )
                 return
             conn.execute(
-                """UPDATE user_management_operations SET state=CASE WHEN EXISTS
+                """UPDATE user_management_operations SET state=CASE WHEN %s OR EXISTS
                 (SELECT 1 FROM user_management_operation_items WHERE operation_id=%s AND state<>'success')
                 THEN 'partial' ELSE 'completed' END,finished_at=now() WHERE id=%s""",
-                (operation_id, operation_id),
+                (pending > 0, operation_id, operation_id),
             )
 
 
@@ -143,16 +147,29 @@ def record_rule(conn, operator, action, rule_id, before, after):
 
     def safe(value):
         return {
-            k: (v.isoformat() if isinstance(v, datetime) else v)
+            k: (
+                v.isoformat()
+                if isinstance(v, datetime)
+                else str(v)
+                if isinstance(v, Decimal)
+                else v
+            )
             for k, v in (value or {}).items()
             if k in RULE_FIELDS
+            and not (v is None and k in ("amount", "currency", "amount_units"))
         }
 
     conn.execute(
         """INSERT INTO user_management_operations
-        (id,operator_id,operator_name,action,state,expires_at,confirmed_at,finished_at)
-        VALUES(%s,%s,%s,%s,'completed',now(),now(),now())""",
-        (operation_id, operator["id"], operator["username"], action),
+        (id,operator_id,operator_name,action,parameters,state,expires_at,confirmed_at,finished_at)
+        VALUES(%s,%s,%s,%s,%s,'completed',now(),now(),now())""",
+        (
+            operation_id,
+            operator["id"],
+            operator["username"],
+            action,
+            Jsonb(safe(before if action == "schedule.delete" else after)),
+        ),
     )
     conn.execute(
         """INSERT INTO user_management_operation_items
@@ -168,10 +185,10 @@ def record_rule(conn, operator, action, rule_id, before, after):
     )
 
 
-def _operator(username):
+def _operator(username, *, with_display=False):
     from new_api_cockpit import user_management as management
 
-    operator = management.actor(username)
+    operator = management.actor(username, with_display=with_display)
     ready()
     return operator
 
@@ -339,7 +356,7 @@ def _header_targets(conn, page, ids, schedule_ids):
 def list_records(username, args):
     from new_api_cockpit.user_management import ManagementError
 
-    operator = _operator(username)
+    operator = _operator(username, with_display=True)
     params = []
     clauses = []
     if operator["role"] != 100:
@@ -425,7 +442,14 @@ def list_records(username, args):
                 [last["occurred_at"].isoformat(), last["source"], last["id"]]
             ).encode()
         ).decode()
-    return {"rows": page, "next_before": next_before}
+    # A site's current exchange rate is not evidence of a past conversion.
+    return {
+        "rows": page,
+        "next_before": next_before,
+        "default_currency": "CNY"
+        if operator.get("display_currency") == "CNY"
+        else "USD",
+    }
 
 
 def detail(username, source, record_id, after=-1):
@@ -451,7 +475,7 @@ def detail(username, source, record_id, after=-1):
             ).fetchone()
         else:
             owner = conn.execute(
-                """SELECT (snapshot->>'executor_user_id')::bigint AS operator_id FROM quota_schedule_runs r WHERE id=%s
+                """SELECT (snapshot->>'executor_user_id')::bigint AS operator_id,snapshot AS parameters FROM quota_schedule_runs r WHERE id=%s
                 AND EXISTS (SELECT 1 FROM quota_schedule_run_items i WHERE i.run_id=r.id)""",
                 (object_id,),
             ).fetchone()
@@ -503,6 +527,7 @@ def detail(username, source, record_id, after=-1):
         _resolve_rules(conn, rules)
     _resolve_users(users)
     return {
+        "quote": owner.get("parameters", {}).get("quote"),
         "rows": rows[:100],
         "next_after": rows[99]["target_id"] if len(rows) > 100 else None,
     }

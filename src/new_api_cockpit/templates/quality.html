@@ -9,6 +9,7 @@
   {% include "partials/auth.html" %}
   <script defer src="/cockpit/static/navigation.js"></script>
   <script defer src="/cockpit/static/dropdowns.js"></script>
+  <script defer src="/cockpit/static/report-currency.js"></script>
   <script defer src="/cockpit/static/quality.js"></script>
 </head>
 <body class="app-layout">
@@ -39,12 +40,29 @@
         <div id="quality-top-models" class="quality-top-models"></div>
       </div>
     </section>
-    <section id="quality-metrics" class="quality-metrics" aria-label="质量汇总"></section>
+    <section id="quality-metrics" class="quality-metrics" aria-label="质量汇总">
+      <div class="quality-metric"><span>请求次数</span><strong id="quality-request-count">—</strong></div>
+      <div class="quality-metric"><span>失败调用</span><strong id="quality-failure-count">—</strong></div>
+      <div class="quality-metric">
+        <div class="quality-amount-title">
+          <span>日志费用</span>
+          <div class="detail-mode currency-switch" role="group" aria-label="日志费用汇总币种">
+            <button type="button" data-summary-currency="CNY" disabled>RMB</button><button type="button" data-summary-currency="USD" disabled>USD</button>
+          </div>
+        </div>
+        <strong id="quality-total-amount">—</strong>
+      </div>
+    </section>
     <section class="page-panel">
-      <div class="page-heading"><h2>同模型渠道对比</h2></div>
+      <div class="page-heading">
+        <h2>同模型渠道对比</h2>
+        <div class="detail-mode currency-switch" role="group" aria-label="渠道对比表币种">
+          <button type="button" data-detail-currency="CNY" disabled>RMB</button><button type="button" data-detail-currency="USD" disabled>USD</button>
+        </div>
+      </div>
       <div id="quality-filters" class="table-toolbar" aria-label="质量筛选"></div>
       <div class="table-wrap" tabindex="0" aria-label="渠道质量对比表，可横向滚动">
-        <table><thead><tr><th>模型</th><th>渠道 / ID</th><th>请求次数</th><th>成功率</th><th>失败 / 错误码</th><th>首字/总耗时 P50</th><th>首字/总耗时 P95</th><th title="成功请求输出 Token 合计 ÷ 有效耗时合计，包含首字等待">平均 token/s</th><th>日志费用（元）</th><th>操作</th></tr></thead><tbody id="quality-rows"></tbody></table>
+        <table><thead><tr><th>模型</th><th>渠道 / ID</th><th>请求次数</th><th>成功率</th><th>失败 / 错误码</th><th>首字/总耗时 P50</th><th>首字/总耗时 P95</th><th title="成功请求输出 Token 合计 ÷ 有效耗时合计，包含首字等待">平均 token/s</th><th id="quality-amount-heading">日志费用</th><th>操作</th></tr></thead><tbody id="quality-rows"></tbody></table>
       </div>
       <div class="quality-pagination"><button id="quality-prev" type="button">上一页</button><span id="quality-page"></span><button id="quality-next" type="button">下一页</button></div>
     </section>

@@ -10,7 +10,7 @@ from werkzeug.datastructures import MultiDict
 
 from database import isolated_schema
 from session_fixture import fixture_identity, session_auth
-from new_api_cockpit import quality
+from new_api_cockpit import quality, report
 from new_api_cockpit.app import app, safe_next
 
 
@@ -197,6 +197,7 @@ class QualitySQLTest(unittest.TestCase):
         )
         self.args = MultiDict({"start": "2026-10-01", "end": "2026-10-01"})
         with self.connect() as conn:
+            conn.execute("CREATE TABLE options(key text PRIMARY KEY, value text)")
             conn.execute("""CREATE TABLE logs(id bigint,created_at bigint,type int,username text,token_id bigint,
               token_name text,model_name text,channel_id bigint,"group" text,quota bigint,use_time bigint,
               is_stream boolean,request_id text,other text,completion_tokens bigint)""")
@@ -240,6 +241,76 @@ class QualitySQLTest(unittest.TestCase):
         return quality.load(
             MultiDict([*self.args.items(), *extra.items()]), with_trends=True
         )
+
+    def test_currency_uses_actual_charges_across_quality_usage_and_tariffs(self):
+        # Same enabled channel, model and interval in both reports. The two
+        # logged charges already include their historical group discounts.
+        self.add(1, quota=600000, meta=metadata(group_ratio=0.85))
+        self.add(2, quota=400000, meta=metadata(group_ratio=0.75))
+        self.add(3, kind=5, quota=999999)
+        before = quality.load(self.args)
+        self.assertEqual(before["currency_display"]["default_currency"], "USD")
+        self.assertEqual(Decimal(before["totals"]["amount"]), 2)
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO options VALUES
+                ('general_setting.quota_display_type','CNY'),
+                ('QuotaPerUnit','1000000'),('USDExchangeRate','7.3')""")
+            conn.execute(
+                "ALTER TABLE logs ADD user_id bigint DEFAULT 1, ADD prompt_tokens bigint DEFAULT 10"
+            )
+            conn.execute("CREATE TABLE users(id bigint, display_name text)")
+        summary = quality.load(self.args)
+        trends = quality.load(self.args, with_trends=True)
+        with patch.object(report.psycopg, "connect", side_effect=self.connect):
+            display = {}
+            usage = report.load_report(
+                self.args["start"],
+                self.args["end"],
+                channel_ids=[1],
+                currency_display=display,
+            )
+        self.assertEqual(report.totals(usage)["amount"], 1)
+        for response in (summary, trends):
+            self.assertEqual(response["currency_display"], display)
+            self.assertEqual(response["currency_display"]["default_currency"], "CNY")
+            self.assertEqual(Decimal(response["totals"]["amount"]), 1)
+            self.assertEqual(Decimal(response["rows"][0]["amount"]), 1)
+        self.assertEqual(summary["rows"][0]["pricing_buckets"], [])
+        buckets = trends["rows"][0]["pricing_buckets"]
+        self.assertEqual(
+            {Decimal(b["group_ratio"]): Decimal(b["amount"]) for b in buckets},
+            {Decimal("0.85"): Decimal("0.6"), Decimal("0.75"): Decimal("0.4")},
+        )
+        self.assertEqual(summary["top_models"], before["top_models"])
+        for key in ("totals", "rows"):
+            original = before[key] if key == "totals" else before[key][0]
+            updated = summary[key] if key == "totals" else summary[key][0]
+            self.assertEqual(updated, {**original, "amount": updated["amount"]})
+
+    def test_invalid_metadata_and_rate_keep_usd_charges_on_both_http_routes(self):
+        self.add(1, quota=250000, meta="{broken")
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO options VALUES ('QuotaPerUnit','1000000'),
+                ('general_setting.quota_display_type','CNY'), ('USDExchangeRate','0')""")
+        client = app.test_client()
+        with patch(
+            "new_api_cockpit.app.request_identity", side_effect=fixture_identity
+        ):
+            for route in ("summary", "trends"):
+                response = client.get(
+                    "/cockpit/api/quality/" + route,
+                    query_string=self.args,
+                    auth=session_auth("admin"),
+                )
+                self.assertEqual(response.status_code, 200)
+                data = response.json
+                self.assertIsNone(data["currency_display"]["usd_cny_rate"])
+                self.assertEqual(data["currency_display"]["quota_per_unit"], "1000000")
+                self.assertEqual(Decimal(data["totals"]["amount"]), Decimal("0.25"))
+                if route == "trends":
+                    bucket = data["rows"][0]["pricing_buckets"][0]
+                    self.assertEqual(Decimal(bucket["amount"]), Decimal("0.25"))
+                    self.assertIsNone(bucket["prices"])
 
     def test_default_enabled_scope_applies_before_every_aggregation_without_deleting_history(
         self,

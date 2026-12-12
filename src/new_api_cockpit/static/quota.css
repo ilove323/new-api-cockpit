@@ -28,7 +28,7 @@
 #users td:nth-child(9) { max-width: 260px; overflow-wrap: anywhere; font-size: 12px; color: var(--ui-muted-text); }
 .schedule-dialog { width: 1180px; }
 .schedule-actions { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.schedule-actions button:first-child { margin-right: auto; }
+.schedule-actions > button:first-child { margin-right: auto; }
 .schedule-table { min-width: 840px; }
 .schedule-table td, .schedule-table th { text-align: left; }
 .schedule-table button { margin: 2px; height: 28px; min-height: 28px; font-size: 12px; }
@@ -37,7 +37,8 @@
 .schedule-groups label, .schedule-enabled { flex-direction: row; align-items: center; gap: 6px; }
 .schedule-fields { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 16px; }
 .schedule-fields input[type=number] { max-width: 200px; }
-#confirm-dialog { width: 720px; }
+#confirm-dialog { width: 820px; }
+#confirm-dialog .preview-wrap :is(td,th):nth-child(4) { text-align: right; }
 @media (max-width:700px) {
   .toolbar label { flex: 1 1 100%; min-width: 0; }
   #amount { width: 100%; }

@@ -128,7 +128,7 @@ docker compose -f compose.release.yml logs --tail=100 statistics image-studio
 
 `MONITOR_DATABASE_URL` 必须指向独立监控库。
 网页池入口在启动前应用 `migrations/` 中尚未执行的脚本，按编号顺序处理；图片池不执行迁移。
-`schema_migrations` 保存文件名，已登记的脚本不会重复执行；当前迁移范围为 `001`～`014`，实际以目标安装包的 `install/migrations.txt` 为准。
+`schema_migrations` 保存文件名，已登记的脚本不会重复执行；当前迁移范围为 `001`～`015`，实际以目标安装包的 `install/migrations.txt` 为准。
 迁移在事务和数据库锁内运行，失败回滚且不登记版本，也不启动网页进程。
 
 正常页面/API 请求不执行 DDL，仅在必要时检查迁移版本。
@@ -164,6 +164,10 @@ python -m new_api_cockpit.runtime gunicorn --bind 127.0.0.1:8000 new_api_cockpit
 配额按已有到期窗口处理，错过周期及中断/不明确请求不补发、不自动重试。
 
 ## 回退
+
+**定时额度规则（迁移 015）：** 升级前备份监控库，先停止旧版本的调度进程，再让新版启动并迁移；不要混用新旧调度进程。该迁移仅给 Cockpit 监控库的 `quota_schedule_rules` 增加 `amount`、`currency` 字段并调整 `amount_units` 约束，旧规则继续按固定额度执行。无需修改 New API 表或镜像。
+
+回退到不认识币种规则的版本前，在监控库检查 `SELECT count(*) FROM quota_schedule_rules WHERE currency IS NOT NULL AND deleted_at IS NULL;`。非零时旧版无法读取这些规则，**仅停用不足以兼容**。先导出规则并核对已执行批次，保留新版本直至完成兼容处理；不要直接降级或用旧备份覆盖新审计。回退 Cockpit 不会撤销已发放的额度。
 
 1. 按各自停止窗口排空并停止所有已启用 Cockpit 池，确认调度器不再领取任务；不停止或清理回执 Redis。
 2. 恢复所有已启用 Cockpit 池的原镜像、配套 Compose 和图片协议文件，保留 `.env`、加密密钥与现有回执卷。

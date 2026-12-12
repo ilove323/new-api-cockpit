@@ -2,9 +2,7 @@
 (function(){
   'use strict';
   const numeric=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
-  const currency=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
   const percentage=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
-  const money=value=>value==null?'—':currency.format(Number(value));
   const rate=value=>value==null?'无数据':numeric.format(value)+'%';
   const healthRate=value=>value==null||!Number.isFinite(Number(value))?'无数据':percentage.format(value)+'%';
   const successTone=value=>value==null||!Number.isFinite(Number(value))?'':value>=90?'quality-good':value>=70?'quality-warn':'quality-bad';
@@ -33,10 +31,14 @@
       startTime:String(snapshot.start_ts*1000),endTime:String((snapshot.end_ts-1)*1000)});
     return '/usage-logs/common?'+query;
   }
-  if(typeof module!=='undefined'&&module.exports)module.exports={money,rate,healthRate,successTone,tokensPerSecond,throughput,latency,latencyPair,logsURL,queryParams,filterText};
+  if(typeof module!=='undefined'&&module.exports)module.exports={rate,healthRate,successTone,tokensPerSecond,throughput,latency,latencyPair,logsURL,queryParams,filterText};
   if(typeof document==='undefined')return;
   const $=id=>document.getElementById(id);if(!$('quality-query'))return;
   let optionWindow='',requestedPeriod=null,snapshot=null,controller=null,ticket=0,page=0;
+  const currency=window.CockpitReportCurrency;
+  const amountCells=new Map();
+  const syncSummary=currency.bind('summary',showTotalAmount);
+  const syncDetail=currency.bind('detail',showTableAmounts);
   const selected={},menus={};
   const textCell=(tr,value)=>{const td=document.createElement('td');td.textContent=value==null?'—':String(value);tr.append(td);return td;};
   const note=(td,value)=>{const span=document.createElement('span');span.className='quality-note';span.textContent=value;td.append(span);};
@@ -84,11 +86,19 @@
     }
     return selectionChanged;
   }
+  function showTotalAmount(){
+    $('quality-total-amount').textContent=currency.format(snapshot.totals.amount,'summary');
+  }
+  function showTableAmounts(){
+    $('quality-amount-heading').textContent=`日志费用（${currency.unit}）`;
+    for(const [cell,usd] of amountCells)cell.textContent=currency.format(usd,'detail',false);
+  }
   function showMetrics(){
-    const t=snapshot.totals,container=$('quality-metrics');container.replaceChildren();
-    for(const [label,value] of [['请求次数',numeric.format(t.request_count)],['失败调用',numeric.format(t.failure_count)],['日志费用（元）',money(t.amount)]]){
-      const card=document.createElement('div'),title=document.createElement('span'),strong=document.createElement('strong');card.className='quality-metric';title.textContent=label;strong.textContent=value;card.append(title,strong);container.append(card);
-    }
+    currency.configure(snapshot.currency_display);
+    syncSummary();syncDetail();
+    $('quality-request-count').textContent=numeric.format(snapshot.totals.request_count);
+    $('quality-failure-count').textContent=numeric.format(snapshot.totals.failure_count);
+    showTotalAmount();
   }
   function showHealth(){
     const t=snapshot.totals,success=$('quality-health-success');success.textContent=healthRate(t.success_rate);success.className='quality-health-value '+successTone(t.success_rate);
@@ -114,6 +124,7 @@
   }
   function render(){
     const body=$('quality-rows');body.replaceChildren();
+    amountCells.clear();
     for(const row of snapshot.rows.slice(page*50,(page+1)*50)){
       const tr=document.createElement('tr');textCell(tr,row.model_name);
       textCell(tr,row.channel_name+' (ID '+row.channel_id+')');
@@ -124,16 +135,20 @@
         const cell=textCell(tr,latencyPair(row,percentile));cell.title='首字 '+percentile.toUpperCase()+' / 总耗时 '+percentile.toUpperCase();
       }
       const speed=textCell(tr,tokensPerSecond(row.avg_tokens_per_second));speed.title='成功请求输出 Token 合计 ÷ 有效渠道调用耗时（秒），包含首字等待，不是纯生成速度';
-      textCell(tr,money(row.amount));const actions=textCell(tr,'');addLogLink(actions,row);body.append(tr);
+      const fee=textCell(tr,'');fee.className='quality-amount';amountCells.set(fee,row.amount);
+      const actions=textCell(tr,'');addLogLink(actions,row);body.append(tr);
     }
+    showTableAmounts();
     if(!snapshot.rows.length){const tr=document.createElement('tr'),td=textCell(tr,'当前时间和筛选范围没有已记录数据');td.colSpan=10;body.append(tr);}
     $('quality-page').textContent='共 '+snapshot.rows.length+' 行 · 第 '+(page+1)+' / '+Math.max(1,Math.ceil(snapshot.rows.length/50))+' 页';
     $('quality-prev').disabled=page===0;$('quality-next').disabled=(page+1)*50>=snapshot.rows.length;
   }
   function invalidate(){
     ticket++;controller?.abort();snapshot=null;
-    $('quality-rows').replaceChildren();$('quality-metrics').replaceChildren();$('quality-top-models').replaceChildren();
-    for(const id of ['quality-health-success','quality-health-latency','quality-health-throughput'])$(id).textContent='—';
+    amountCells.clear();$('quality-rows').replaceChildren();$('quality-top-models').replaceChildren();
+    $('quality-amount-heading').textContent='日志费用';
+    for(const button of document.querySelectorAll('.currency-switch button'))button.disabled=true;
+    for(const id of ['quality-request-count','quality-failure-count','quality-total-amount','quality-health-success','quality-health-latency','quality-health-throughput'])$(id).textContent='—';
     $('quality-health-success').className='quality-health-value';$('quality-health').setAttribute('aria-busy','true');
     $('quality-prev').disabled=true;$('quality-next').disabled=true;$('quality-page').textContent='';
   }
@@ -146,7 +161,8 @@
       const response=await fetch('/cockpit/api/quality/summary?'+params,{signal:controller.signal});const data=await response.json();
       if(current!==ticket)return;if(!response.ok)throw new Error(data.error||'渠道质量查询失败');
       if(populate(data)){query(requestedPeriod);return;}
-      snapshot=data;page=0;showMetrics();showHealth();render();setStatus();
+      snapshot=data;page=0;showMetrics();showHealth();render();
+      setStatus(currency.rate===null?'站点汇率不可用，费用以 USD 显示。':'');
     }catch(error){if(current===ticket&&error.name!=='AbortError'){setStatus(error.message,true);$('quality-health').setAttribute('aria-busy','false');}}
     finally{if(current===ticket)$('quality-submit').disabled=false;}
   }

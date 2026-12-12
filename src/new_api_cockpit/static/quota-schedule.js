@@ -3,7 +3,25 @@
   const $ = id => document.getElementById(id);
   const periods={daily:'每天',weekly:'每周',monthly:'每月'};
   const statuses={running:'执行中',success:'成功',partial:'部分成功',failed:'失败',unknown:'结果不明确',sending:'请求中'};
-  const money=value=>value===null||value===undefined?'—':Number(value).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const currency=window.CockpitReportCurrency.create();
+  const unit=$('schedule-currency'),amount=$('schedule-amount');
+  const amountLabel=rule=>rule.currency
+    ?`${rule.amount} ${rule.currency==='CNY'?'RMB':'USD'}`
+    :`固定 ${Number(rule.amount_units).toLocaleString('zh-CN')} 额度`;
+  const scheduleCells=new Map();
+  const syncCurrency=currency.bind('schedule',showAmounts);
+  function showAmounts(){
+    for(const [td,rule] of scheduleCells){
+      let text=amountLabel(rule);
+      if(data.currency_display&&rule.currency!==currency.selected('schedule')&&
+         (rule.currency!=='CNY'||currency.rate!==null)){
+        const usd=rule.currency==='CNY'?Number(rule.amount)/currency.rate:
+          rule.currency==='USD'?rule.amount:Number(rule.amount_units)/Number(data.currency_display.quota_per_unit);
+        text+=' · 按当前设置约 '+currency.format(usd,'schedule');
+      }
+      td.textContent=text;
+    }
+  }
   const time=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'—';
   const groupName=value=>value||'未分组';
   const operation=value=>value==='add'?'增加':'减少';
@@ -20,7 +38,7 @@
   }
   function controls(){
     $('schedule-close').disabled=busy;$('schedule-save').disabled=busy||needsRefresh;
-    $('schedule-new').disabled=busy||needsRefresh||!data.configured;$('schedule-refresh').disabled=busy;
+    $('schedule-new').disabled=busy||needsRefresh||!data.configured||!data.currency_display;$('schedule-refresh').disabled=busy;
     $('schedule-edit-cancel').disabled=busy;
   }
   function button(parent,label,callback,disabled=false){
@@ -28,10 +46,11 @@
     button.addEventListener('click',callback);parent.append(button);return button;
   }
   function renderRules(){
-    $('schedule-rules').replaceChildren();
+    $('schedule-rules').replaceChildren();scheduleCells.clear();
     for(const rule of data.rows){
       const tr=document.createElement('tr');
-      for(const value of [rule.enabled?'启用':'停用',rule.groups.map(groupName).join('、'),periods[rule.period],operation(rule.operation),money(rule.amount_yuan),rule.executor_username,time(rule.next_run_at),statuses[rule.last_status]||'—'])cell(tr,value);
+      for(const value of [rule.enabled?'启用':'停用',rule.groups.map(groupName).join('、'),periods[rule.period],operation(rule.operation),amountLabel(rule),rule.executor_username,time(rule.next_run_at),statuses[rule.last_status]||'—'])cell(tr,value);
+      scheduleCells.set(tr.children[4],rule);
       const actions=cell(tr,'');
       button(actions,'编辑',()=>edit(rule),busy||needsRefresh||!rule.can_edit);
       button(actions,rule.enabled?'停用':'启用',()=>toggle(rule),busy||needsRefresh||!rule.can_edit);
@@ -39,17 +58,32 @@
       $('schedule-rules').append(tr);
     }
     if(!data.rows.length){const tr=document.createElement('tr');cell(tr,'暂无定时规则').colSpan=9;$('schedule-rules').append(tr);}
-    controls();
+    showAmounts();controls();
   }
   async function loadRules(){
-    data=await api('schedules');needsRefresh=false;renderRules();
-    status(data.configured?'保存/重新启用规则后，从下一周期执行；定时器随服务自动启动，无需单独部署。':'未配置监控数据库，定时额度功能不可用。',!data.configured);
+    data=await api('schedules');needsRefresh=false;
+    currency.configure(data.currency_display);syncCurrency();
+    $('schedule-display').hidden=!data.currency_display;
+    renderRules();
+    if(data.configured&&!data.currency_display)status('站点每美元额度无效，无法设置金额。已启用规则仍可停用。',true);
+    else status(data.configured?'保存/重新启用规则后，从下一周期执行；定时器随服务自动启动，无需单独部署。':'未配置监控数据库，定时额度功能不可用。',!data.configured);
   }
+  function updateAmount(){
+    const fixed=unit.value==='units';
+    amount.readOnly=fixed;
+    amount.value=fixed?editing.amount_units:'';
+    $('schedule-unit-note').textContent=fixed?'原规则按固定额度执行。改选 RMB 或 USD 并输入金额后，才改为按币种执行。':'按所选币种保存，每次执行时按本站额度设置换算。';
+  }
+  unit.addEventListener('change',updateAmount);
   function edit(rule=null){
     if(busy||needsRefresh||!data.configured)return;
     editing=rule;$('schedule-form').hidden=false;$('schedule-form-title').textContent=rule?'编辑规则 #'+rule.id:'新增规则';
     $('schedule-period').value=rule?.period||'daily';$('schedule-operation').value=rule?.operation||'add';
-    $('schedule-amount').value=rule?.amount_yuan||'';$('schedule-enabled').checked=rule?.enabled||false;
+    const fixed=!!rule&&!rule.currency;
+    currency.inputUnits(unit,data.currency_display,fixed?'units':rule?.currency,fixed);
+    updateAmount();
+    if(rule?.currency)amount.value=rule.amount;
+    $('schedule-enabled').checked=rule?.enabled||false;
     $('schedule-executor').textContent=`保存后执行管理员为 ${data.current_username}（ID ${data.current_user_id}）；执行时从 New API 读取该管理员最新 PAT。`;
     const groups=[...new Set([...data.groups,...(rule?.groups||[])])].sort();$('schedule-groups').replaceChildren();
     for(const group of groups){
@@ -67,7 +101,7 @@
   }
   async function toggle(rule){
     if(busy||needsRefresh)return;
-    if(!window.confirm(rule.enabled?'停用该规则？已经开始的执行不会回滚。':`启用该规则？${rule.groups.map(groupName).join('、')} 中每位启用用户将按周期${operation(rule.operation)} ${money(rule.amount_yuan)} 元。执行管理员将设为 ${data.current_username}。重叠规则会累计执行。`))return;
+    if(!window.confirm(rule.enabled?'停用该规则？已经开始的执行不会回滚。':`启用该规则？${rule.groups.map(groupName).join('、')} 中每位启用用户将按周期${operation(rule.operation)} ${amountLabel(rule)}。执行管理员将设为 ${data.current_username}。重叠规则会累计执行。`))return;
     await write(()=>api('schedules/'+rule.id,'PATCH',{version:rule.version,enabled:!rule.enabled}));
   }
   async function remove(rule){
@@ -79,12 +113,16 @@
     const groups=[...$('schedule-groups').querySelectorAll('input:checked')].map(input=>input.value);
     if(!groups.length){status('请至少勾选一个用户组。',true);return;}
     if(!$('schedule-form').checkValidity())return;
+    const fixed=unit.value==='units';
+    if(!fixed&&(!data.currency_display||(unit.value==='CNY'&&!data.currency_display.usd_cny_rate))){
+      status('当前币种的换算配置无效，请检查站点设置。',true);return;
+    }
     const body={groups,period:$('schedule-period').value,operation:$('schedule-operation').value,
-      amount_yuan:$('schedule-amount').value,enabled:$('schedule-enabled').checked};
+      ...(fixed?{amount_yuan:editing.amount_yuan}:{amount:amount.value,currency:unit.value}),enabled:$('schedule-enabled').checked};
     if(editing)body.version=editing.version;
     const overlap=data.rows.filter(r=>r.id!==editing?.id&&r.enabled&&r.groups.some(g=>groups.includes(g)));
     const warning=overlap.length?'\n注意：这些用户组已有启用规则，不同规则会累计增减。':'';
-    if(!window.confirm(`确认保存？${groups.map(groupName).join('、')}，${periods[body.period]}每人${operation(body.operation)} ${money(body.amount_yuan)} 元；${body.enabled?'启用':'停用'}。保存不会立即修改额度，减少额度允许负余额。${warning}`))return;
+    if(!window.confirm(`确认保存？${groups.map(groupName).join('、')}，${periods[body.period]}每人${operation(body.operation)} ${amountLabel(fixed?editing:body)}；${body.enabled?'启用':'停用'}。保存不会立即修改额度，减少额度允许负余额。${warning}`))return;
     await write(()=>api('schedules'+(editing?'/'+editing.id:''),editing?'PUT':'POST',body));
   });
   $('quota-settings').addEventListener('click',async()=>{

@@ -6,7 +6,8 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import user_pat, balance, quota
+from new_api_cockpit import user_pat, balance, quota, currency_display
+from new_api_cockpit.money import Adjustment, explicit_amount
 from new_api_cockpit.locks import QUOTA_SCHEDULER_LOCK
 from new_api_cockpit.report import TZ
 
@@ -80,7 +81,7 @@ def actor(*, username=None, user_id=None, require_pat=True):
     return row
 
 
-def group_options():
+def group_options(*, display=None):
     """Configured user groups plus groups still occupied by undeleted accounts."""
     with quota.connect() as conn:
         names = {
@@ -89,12 +90,24 @@ def group_options():
                 "SELECT DISTINCT COALESCE(\"group\",'') AS group_name FROM users WHERE deleted_at IS NULL"
             ).fetchall()
         }
-        option = conn.execute(
-            "SELECT value FROM options WHERE key='GroupRatio'"
-        ).fetchone()
-    if option:
+        keys = ["GroupRatio"]
+        if display is not None:
+            keys.extend(currency_display.DISPLAY_OPTIONS)
+        options = {
+            row["key"]: row["value"]
+            for row in conn.execute(
+                "SELECT key,value FROM options WHERE key=ANY(%s)", (keys,)
+            ).fetchall()
+        }
+    if display is not None:
         try:
-            configured = json.loads(option["value"] or "{}")
+            display.update(currency_display.settings(options))
+        except ValueError:
+            # Invalid new pricing must not prevent pausing a rule.
+            pass
+    if "GroupRatio" in options:
+        try:
+            configured = json.loads(options["GroupRatio"] or "{}")
         except (ValueError, TypeError):
             raise ValueError(
                 "New API 用户组配置无法解析，请检查 GroupRatio。"
@@ -105,19 +118,21 @@ def group_options():
     return sorted(names)
 
 
+def rule_adjustment(data):
+    with quota.connect() as conn:
+        site, _ = currency_display.read_site(conn)
+    return Adjustment.parse(data, site)
+
+
 def validate_rule(body):
     if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
         raise ValueError("请填写规则并明确是否启用。")
     period = body.get("period")
     if period not in {"daily", "weekly", "monthly"}:
         raise ValueError("请选择每天、每周或每月。")
-    _, operation, units, _ = quota.validate_request(
-        {
-            "user_ids": [1],
-            "mode": body.get("operation"),
-            "amount_yuan": body.get("amount_yuan"),
-        }
-    )
+    operation = body.get("operation")
+    if operation not in ("add", "subtract"):
+        raise ValueError("只允许增加或减少额度。")
     groups = body.get("groups")
     if (
         not isinstance(groups, list)
@@ -127,11 +142,22 @@ def validate_rule(body):
         or len(set(groups)) != len(groups)
     ):
         raise ValueError("请勾选有效且不重复的用户组。")
+    if explicit_amount(body):
+        adjustment = rule_adjustment(body)
+        # Never store today's equivalent units as a future payment instruction.
+        price = {
+            "amount": str(adjustment.amount),
+            "currency": adjustment.currency,
+            "amount_units": None,
+        }
+    else:
+        units, _ = quota.legacy_amount(body.get("amount_yuan"))
+        price = {"amount_units": units, "amount": None, "currency": None}
     return {
         "enabled": body["enabled"],
         "period": period,
         "operation": operation,
-        "amount_units": units,
+        **price,
         "groups": sorted(groups),
     }
 
@@ -154,9 +180,15 @@ def _notify(conn):
 
 def _serialize_rule(row):
     result = dict(row)
-    result["amount_yuan"] = str(
-        Decimal(result.pop("amount_units")) / quota.QUOTA_PER_YUAN
-    )
+    if result.get("currency"):
+        result["amount"] = str(result["amount"])
+        result.pop("amount_units")
+    else:
+        result.pop("currency", None)
+        result.pop("amount", None)
+        result["amount_yuan"] = str(
+            Decimal(result["amount_units"]) / quota.QUOTA_PER_YUAN
+        )
     result.pop("deleted_at", None)
     return result
 
@@ -171,7 +203,8 @@ def list_rules(username):
         }
     initialize()
     admin = actor(username=username, require_pat=False)
-    groups = group_options()
+    display = {}
+    groups = group_options(display=display)
     with balance.connect() as conn:
         rows = conn.execute("""SELECT r.*,
             ARRAY(SELECT group_name FROM quota_schedule_rule_groups g WHERE g.rule_id=r.id ORDER BY group_name) AS groups,
@@ -187,6 +220,7 @@ def list_rules(username):
         serialized.append(row)
     return {
         "configured": True,
+        "currency_display": display or None,
         "rows": serialized,
         "groups": groups,
         "timezone": "Asia/Shanghai",
@@ -195,10 +229,15 @@ def list_rules(username):
     }
 
 
-def save_rule(username, body, rule_id=None, now=None, *, audit_action=None):
+def save_rule(username, body, rule_id=None, now=None):
     initialize()
-    values = validate_rule(body)
+    return _save_rule(username, body, validate_rule(body), rule_id, now)
+
+
+def _save_rule(username, body, values, rule_id, now, *, audit_action=None):
     admin = actor(username=username, require_pat=values["enabled"])
+    if audit_action == "schedule.enable" and values["currency"]:
+        rule_adjustment(values)
     if values["enabled"] and not set(values["groups"]).issubset(set(group_options())):
         raise ValueError("所选用户组已不存在，请刷新组列表后再启用。")
     now = now or datetime.now(TZ)
@@ -210,6 +249,8 @@ def save_rule(username, body, rule_id=None, now=None, *, audit_action=None):
             ).fetchone()
             _owned(old, admin)
             _version(body, old)
+            if old.get("currency") and not values["currency"]:
+                raise ScheduleConflict("此规则按币种执行，请刷新后用金额和币种编辑。")
             old["groups"] = [
                 g["group_name"]
                 for g in conn.execute(
@@ -231,13 +272,15 @@ def save_rule(username, body, rule_id=None, now=None, *, audit_action=None):
             values["period"],
             values["operation"],
             values["amount_units"],
+            values["amount"],
+            values["currency"],
             admin["id"],
             admin["username"],
             next_run,
         )
         if old:
             conn.execute(
-                """UPDATE quota_schedule_rules SET enabled=%s,period=%s,operation=%s,amount_units=%s,
+                """UPDATE quota_schedule_rules SET enabled=%s,period=%s,operation=%s,amount_units=%s,amount=%s,currency=%s,
                 executor_user_id=%s,executor_username=%s,next_run_at=%s,version=version+1,updated_at=now()
                 WHERE id=%s""",
                 (*params, rule_id),
@@ -248,8 +291,8 @@ def save_rule(username, body, rule_id=None, now=None, *, audit_action=None):
         else:
             rule_id = conn.execute(
                 """INSERT INTO quota_schedule_rules
-                (enabled,period,operation,amount_units,executor_user_id,executor_username,next_run_at,created_by_user_id)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (enabled,period,operation,amount_units,amount,currency,executor_user_id,executor_username,next_run_at,created_by_user_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
                 (*params, admin["id"]),
             ).fetchone()["id"]
         for group in values["groups"]:
@@ -320,29 +363,24 @@ def set_enabled(username, rule_id, body):
         raise ValueError("请明确是否启用规则。")
     with balance.connect() as conn:
         row = conn.execute(
-            "SELECT * FROM quota_schedule_rules WHERE id=%s AND deleted_at IS NULL",
+            """SELECT period,operation,amount_units,amount,currency,version,
+                ARRAY(SELECT group_name FROM quota_schedule_rule_groups WHERE rule_id=r.id) AS groups
+                FROM quota_schedule_rules r WHERE id=%s AND deleted_at IS NULL""",
             (rule_id,),
         ).fetchone()
-        if not row:
-            raise ValueError("规则不存在或已删除。")
-        groups = [
-            g["group_name"]
-            for g in conn.execute(
-                "SELECT group_name FROM quota_schedule_rule_groups WHERE rule_id=%s",
-                (rule_id,),
-            ).fetchall()
-        ]
-    return save_rule(
+    if not row:
+        raise ValueError("规则不存在或已删除。")
+    # Rechecked under the row lock. Toggling must never translate or reinterpret
+    # an old fixed-unit rule, and disabling cannot require a working FX quote.
+    _version(body, row)
+    row.pop("version")
+    row["enabled"] = body["enabled"]
+    return _save_rule(
         username,
-        {
-            "enabled": body["enabled"],
-            "version": body.get("version"),
-            "groups": groups,
-            "period": row["period"],
-            "operation": row["operation"],
-            "amount_yuan": str(Decimal(row["amount_units"]) / quota.QUOTA_PER_YUAN),
-        },
+        body,
+        row,
         rule_id,
+        None,
         audit_action="schedule.enable" if body["enabled"] else "schedule.disable",
     )
 
@@ -377,6 +415,9 @@ def claim_due(now):
                 )
             }
             frozen["groups"] = groups
+            if rule["currency"]:
+                frozen.pop("amount_units")
+                frozen.update(amount=str(rule["amount"]), currency=rule["currency"])
             missed = now - rule["next_run_at"] > START_WINDOW
             run = (
                 None

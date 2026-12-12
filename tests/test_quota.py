@@ -1,8 +1,10 @@
 """No test in this module makes a real quota mutation."""
 
+from database import DSN, isolated_schema
 from session_fixture import fixture_identity, session_auth
 
 import json
+from io import BytesIO
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -31,6 +33,11 @@ class FakeConn:
         return self.rows["operator"]
 
     def fetchall(self):
+        if "FROM options" in self.current:
+            return [
+                {"key": key, "value": value}
+                for key, value in self.rows.get("options", {}).items()
+            ]
         return self.rows["targets"]
 
 
@@ -89,27 +96,118 @@ class QuotaTest(unittest.TestCase):
             all("SELECT" in query and "UPDATE" not in query for query, _ in conn.sql)
         )
 
-    def test_user_list_includes_new_api_group(self):
-        conn = FakeConn(
+    def user_list(self, conn):
+        with (
+            patch("new_api_cockpit.app.request_identity", side_effect=fixture_identity),
+            patch.object(quota, "connect", return_value=conn),
+        ):
+            return app.test_client().get(
+                "/cockpit/api/users", auth=session_auth("admin")
+            )
+
+    def test_list_reads_site_once_and_preserves_legacy_amounts(self):
+        targets = [
+            dict(
+                id=i,
+                username=f"user-{i}",
+                display_name="",
+                user_group="team-a",
+                role=1,
+                status=1,
+                quota=-1,
+                used_quota=25_000_000,
+            )
+            for i in range(2, 203)
+        ]
+        options = {
+            "QuotaPerUnit": "1000000",
+            "USDExchangeRate": "7.1",
+            "general_setting.quota_display_type": "CNY",
+        }
+        conn = FakeConn({"targets": targets, "options": options})
+        response = self.user_list(conn)
+        self.assertEqual(response.status_code, 200)
+        data = response.json
+        self.assertEqual(len(data["rows"]), len(targets))
+        self.assertEqual(sum("FROM options" in sql for sql, _ in conn.sql), 1)
+        self.assertLessEqual(len(conn.sql), 2, "no per-user balance queries")
+        self.assertEqual(
+            data["currency_display"],
             {
-                "targets": [
-                    dict(
-                        id=2,
-                        username="alice",
-                        display_name="Alice",
-                        user_group="team-a",
-                        role=1,
-                        status=1,
-                        quota=580000,
-                        used_quota=500000,
-                    ),
-                ]
-            }
+                "base_currency": "USD",
+                "default_currency": "CNY",
+                "quota_per_unit": "1000000",
+                "usd_cny_rate": "7.1",
+                "rate_source": "USDExchangeRate",
+            },
         )
-        with patch.object(quota, "connect", return_value=conn):
-            rows = quota.list_users()
-        self.assertEqual(rows[0]["user_group"], "team-a")
-        self.assertIn("COALESCE(\"group\",'') AS user_group", conn.sql[0][0])
+        user = data["rows"][-1]
+        self.assertEqual(user["user_group"], "team-a")
+        self.assertEqual((user["quota"], user["used_quota"]), (-1, 25_000_000))
+        self.assertEqual(
+            (user["quota_usd"], user["used_quota_usd"]), ("-0.000001", "25")
+        )
+        self.assertEqual(
+            (user["quota_yuan"], user["used_quota_yuan"]), ("-0.000002", "50")
+        )
+
+    def test_empty_user_list_distinguishes_missing_and_invalid_settings(self):
+        options = {}
+        display = self.user_list(FakeConn({"targets": [], "options": options})).json
+        self.assertEqual(display["rows"], [])
+        self.assertEqual(display["currency_display"]["default_currency"], "USD")
+        self.assertEqual(display["currency_display"]["quota_per_unit"], "500000")
+        self.assertEqual(display["currency_display"]["usd_cny_rate"], "7.3")
+        options["USDExchangeRate"] = "0"
+        invalid_rate = self.user_list(FakeConn({"targets": [], "options": options}))
+        self.assertIsNone(invalid_rate.json["currency_display"]["usd_cny_rate"])
+        options["QuotaPerUnit"] = "0"
+        invalid_unit = self.user_list(FakeConn({"targets": [], "options": options}))
+        self.assertEqual(invalid_unit.status_code, 400)
+        self.assertIn("QuotaPerUnit", invalid_unit.json["error"])
+        self.assertNotIn("rows", invalid_unit.json)
+
+    @unittest.skipUnless(DSN, "Requires a disposable PostgreSQL test database")
+    def test_list_selects_account_balances_not_logs_and_reloads_site_options(self):
+        with isolated_schema() as connect:
+            with connect() as conn:
+                conn.execute("""CREATE TABLE users(
+                    id bigint, username text, display_name text, "group" text,
+                    role int, status int, quota bigint, used_quota bigint, remark text,
+                    deleted_at timestamp)""")
+                conn.execute(
+                    "CREATE TABLE tokens(user_id bigint, deleted_at timestamp)"
+                )
+                conn.execute("CREATE TABLE options(key text PRIMARY KEY, value text)")
+                conn.execute("""INSERT INTO users VALUES
+                    (1,'alice',NULL,'dev',1,1,50000000,25000000,NULL,NULL),
+                    (2,'bob',NULL,NULL,1,2,-2500000,0,NULL,NULL),
+                    (3,'deleted',NULL,NULL,1,1,10,20,NULL,now())""")
+                conn.execute("INSERT INTO tokens VALUES (1,NULL),(1,now())")
+                conn.execute("""INSERT INTO options VALUES
+                    ('general_setting.quota_display_type','CNY'),
+                    ('USDExchangeRate','7.3'),('Price','99')""")
+            data = self.user_list(connect()).json
+            self.assertEqual(data["currency_display"]["default_currency"], "CNY")
+            self.assertEqual(data["currency_display"]["usd_cny_rate"], "7.3")
+            alice, bob = data["rows"]
+            self.assertEqual((alice["user_group"], alice["token_count"]), ("dev", 1))
+            self.assertEqual(
+                (alice["quota_usd"], alice["used_quota_usd"]), ("100", "50")
+            )
+            self.assertEqual(
+                (bob["user_group"], bob["quota_usd"], bob["used_quota_usd"]),
+                ("", "-5", "0"),
+            )
+            with connect() as conn:
+                conn.execute("INSERT INTO options VALUES ('QuotaPerUnit','1000000')")
+                conn.execute(
+                    "UPDATE options SET value='invalid' WHERE key='USDExchangeRate'"
+                )
+            latest = self.user_list(connect()).json
+            self.assertIsNone(latest["currency_display"]["usd_cny_rate"])
+            self.assertEqual(latest["rows"][0]["quota_usd"], "50")
+            self.assertEqual(latest["rows"][0]["quota_yuan"], "100")
 
     def test_apply_calls_new_api_atomic_add_and_stops_after_failure(self):
         conn = FakeConn({"operator": self.operator, "targets": self.targets})
@@ -183,28 +281,42 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(result["remaining_user_ids"], ids[5:])
         self.assertEqual(sum(r["ok"] for r in result["results"]), 4)
 
-    def test_manage_http_request_never_uses_override(self):
-        class Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def read(self):
-                return b'{"success":true}'
-
-        opener = Mock()
-        opener.open.return_value = Response()
-        with patch.object(quota.urllib.request, "build_opener", return_value=opener):
-            quota._call_manage(self.operator, 2, "subtract", 500000)
-        request = opener.open.call_args.args[0]
-        self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(
-            json.loads(request.data),
-            {"id": 2, "action": "add_quota", "mode": "subtract", "value": 500000},
+    def test_preview_to_http_uses_site_units_without_overwriting_recent_usage(self):
+        conn = FakeConn(
+            {
+                "targets": [self.targets[0]],
+                "operator": self.operator,
+                "options": {"USDExchangeRate": "7.3", "QuotaPerUnit": "500000"},
+            }
         )
-        self.assertEqual(request.get_header("Authorization"), "Bearer secret-pat")
+        opener = Mock()
+        opener.open.side_effect = lambda *args, **kwargs: BytesIO(b'{"success":true}')
+        with (
+            patch.object(quota, "connect", return_value=conn),
+            patch.object(quota.urllib.request, "build_opener", return_value=opener),
+        ):
+            for currency, amount, mode, expected in [
+                ("CNY", "100", "add", 6849315),
+                ("USD", "100", "add", 50000000),
+                ("CNY", "730", "subtract", 50000000),
+            ]:
+                body = dict(user_ids=[2], mode=mode, currency=currency, amount=amount)
+                preview = quota.preview("admin", body)
+                self.targets[0]["quota"] -= 1000
+                result = quota.apply("admin", {**body, "quote": preview["quote"]})
+                self.assertTrue(result["completed"])
+                request = opener.open.call_args.args[0]
+                self.assertEqual(request.get_method(), "POST")
+                self.assertTrue(request.full_url.endswith("/api/user/manage"))
+                self.assertEqual(
+                    json.loads(request.data),
+                    {"id": 2, "action": "add_quota", "mode": mode, "value": expected},
+                )
+                self.assertEqual(
+                    request.get_header("Authorization"),
+                    "Bearer " + self.operator["access_token"],
+                )
+        self.assertEqual(opener.open.call_count, 3)
 
     def test_page_auth_and_mutation_header(self):
         client = app.test_client()

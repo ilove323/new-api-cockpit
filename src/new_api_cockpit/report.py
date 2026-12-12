@@ -15,6 +15,7 @@ from openpyxl.utils import get_column_letter
 
 from . import metadata_fallback
 from . import currency_display as display_currency
+from .money import QUOTA_PER_USD
 from .expression_prices import extract_prices, low_tier, PRICE_VARS
 from .historical_prices import (
     PRICE_FIELDS,
@@ -24,7 +25,9 @@ from .historical_prices import (
     request_prices,
 )
 
-SQL = Path(__file__).with_name("usage.sql").read_text()
+SITE_USAGE_SQL = Path(__file__).with_name("usage.sql").read_text()
+# The separate account MCP contract still uses a fixed accounting unit.
+SQL = SITE_USAGE_SQL.replace("%(quota_per_unit)s", str(QUOTA_PER_USD))
 FAILURE_SQL = """WITH errors AS MATERIALIZED (
     SELECT id,created_at,user_id,username,token_id,token_name,model_name,
            COALESCE(NULLIF(COALESCE(NULLIF(btrim(other), ''), '{}')::jsonb
@@ -704,7 +707,26 @@ def load_report(
     ) as conn:
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         conn.execute("SET TRANSACTION READ ONLY")
+        # Use the existing pricing read for the entire report, including
+        # token/selection queries, fallback and export. No extra round trip.
+        records = conn.execute(
+            "SELECT key, value FROM options WHERE key = ANY(%s)",
+            (
+                [
+                    "ModelRatio",
+                    "CompletionRatio",
+                    "CacheRatio",
+                    "CreateCacheRatio",
+                    "ModelPrice",
+                    "billing_setting.billing_mode",
+                    "billing_setting.billing_expr",
+                    *display_currency.DISPLAY_OPTIONS,
+                ],
+            ),
+        ).fetchall()
+        settings = display_currency.settings({r["key"]: r["value"] for r in records})
         params = dict(
+            quota_per_unit=settings["quota_per_unit"],
             start=first,
             end=last,
             by_token=by_token,
@@ -718,7 +740,8 @@ def load_report(
         try:
             with conn.transaction():
                 rows = conn.execute(
-                    scoped_sql(SQL, channel_ids, excluded_channel_ids), params
+                    scoped_sql(SITE_USAGE_SQL, channel_ids, excluded_channel_ids),
+                    params,
                 ).fetchall()
             invalid = any(
                 row.pop("metadata_invalid", False) or not row["group_ratio"].is_finite()
@@ -758,29 +781,12 @@ def load_report(
             names = {record["id"]: record["display_name"] for record in display_rows}
         for row in rows:
             row["display_name"] = names.get(row["user_id"], "")
-        records = conn.execute(
-            "SELECT key, value FROM options WHERE key = ANY(%s)",
-            (
-                [
-                    "ModelRatio",
-                    "CompletionRatio",
-                    "CacheRatio",
-                    "CreateCacheRatio",
-                    "ModelPrice",
-                    "billing_setting.billing_mode",
-                    "billing_setting.billing_expr",
-                    *(["USDExchangeRate"] if currency_display is not None else []),
-                ],
-            ),
-        ).fetchall()
     if currency_display is not None:
-        currency_display.update(
-            display_currency.settings({r["key"]: r["value"] for r in records})
-        )
+        currency_display.update(settings)
     options = {
         r["key"]: json.loads(r["value"] or "{}")
         for r in records
-        if r["key"] != "USDExchangeRate"
+        if r["key"] not in display_currency.DISPLAY_OPTIONS
     }
     return decorate(rows, options)
 

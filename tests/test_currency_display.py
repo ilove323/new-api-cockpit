@@ -44,6 +44,25 @@ ROW = dict(
 
 
 class CurrencyDisplayTest(TestCase):
+    def test_initial_currency_comes_from_the_site_not_the_exchange_rate(self):
+        for mode, expected in (
+            ("USD", "USD"),
+            ("CNY", "CNY"),
+            ("CUSTOM", "USD"),
+            ("TOKENS", "USD"),
+            ("unknown", "USD"),
+        ):
+            with self.subTest(mode=mode):
+                settings = currency_display.settings(
+                    {
+                        "general_setting.quota_display_type": mode,
+                        "USDExchangeRate": "6.9",
+                    }
+                )
+                self.assertEqual(settings["default_currency"], expected)
+                self.assertEqual(settings["usd_cny_rate"], Decimal("6.9"))
+        self.assertEqual(currency_display.settings({})["default_currency"], "USD")
+
     def test_configured_rate_beats_default_and_payment_price_is_not_an_exchange_rate(
         self,
     ):
@@ -85,13 +104,25 @@ class CurrencyDisplayTest(TestCase):
     ):
         connection = MagicMock()
         conn = connection.__enter__.return_value
-        conn.execute.return_value.fetchall.side_effect = [
-            [],
-            [
-                {"key": "ModelRatio", "value": "{}"},
-                {"key": "USDExchangeRate", "value": "7.2"},
-            ],
-        ]
+
+        def query(sql, params=None):
+            result = MagicMock()
+            result.fetchall.return_value = []
+            if "FROM options" in sql:
+                available = {
+                    "ModelRatio": "{}",
+                    "general_setting.quota_display_type": "CNY",
+                    "QuotaPerUnit": "1000000",
+                    "USDExchangeRate": "7.2",
+                }
+                result.fetchall.return_value = [
+                    {"key": k, "value": available[k]}
+                    for k in params[0]
+                    if k in available
+                ]
+            return result
+
+        conn.execute.side_effect = query
         metadata = {}
         with patch.object(
             report.psycopg, "connect", return_value=connection
@@ -104,8 +135,9 @@ class CurrencyDisplayTest(TestCase):
             )
         connect.assert_called_once()
         calls = conn.execute.call_args_list
-        self.assertEqual(len(calls), 3)  # transaction mode, aggregate, options
-        self.assertIn("USDExchangeRate", calls[-1].args[1][0])
+        self.assertEqual(sum("FROM options" in call.args[0] for call in calls), 1)
+        self.assertEqual(metadata["default_currency"], "CNY")
+        self.assertEqual(metadata["quota_per_unit"], 1000000)
         self.assertEqual(metadata["usd_cny_rate"], Decimal("7.2"))
         self.assertIn(
             "default_transaction_read_only=on", connect.call_args.kwargs["options"]
@@ -160,7 +192,7 @@ class CurrencyDisplayTest(TestCase):
             usage = client.get("/cockpit/api/statistics/usage" + query, **args)
             self.assertEqual(usage.status_code, 200)
             self.assertEqual(usage.json["currency_display"]["usd_cny_rate"], "7.2")
-            self.assertEqual(usage.json["currency_display"]["default_currency"], "CNY")
+            self.assertEqual(usage.json["currency_display"]["default_currency"], "USD")
             self.assertEqual(usage.json["rows"][0]["amount"], "1.25")
             self.assertEqual(usage.json["rows"][0]["input_price"], "2")
             self.assertEqual(usage.json["totals"]["amount"], "1.25")

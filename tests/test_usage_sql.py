@@ -9,7 +9,7 @@ import unittest
 from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
-from new_api_cockpit.report import FAILURE_SQL, SQL
+from new_api_cockpit.report import FAILURE_SQL, SITE_USAGE_SQL, SQL
 
 
 @unittest.skipUnless(os.environ.get("PGHOST"), "PostgreSQL integration requires PGHOST")
@@ -164,7 +164,7 @@ class UsageSQLTest(unittest.TestCase):
                 quota bigint, prompt_tokens bigint, completion_tokens bigint, other text,
                 type int, "group" text)
         ), source AS MATERIALIZED ("""
-        query = SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
+        query = SITE_USAGE_SQL.replace("WITH source AS MATERIALIZED (", prefix, 1)
         with psycopg.connect(
             connect_timeout=8,
             row_factory=dict_row,
@@ -177,6 +177,7 @@ class UsageSQLTest(unittest.TestCase):
                     start=0,
                     end=10,
                     by_token=True,
+                    quota_per_unit=Decimal("1000000"),
                     token_ids=None,
                     groups=None,
                 ),
@@ -188,6 +189,7 @@ class UsageSQLTest(unittest.TestCase):
                     start=0,
                     end=10,
                     by_token=False,
+                    quota_per_unit=Decimal("1000000"),
                     token_ids=None,
                     groups=None,
                 ),
@@ -197,6 +199,9 @@ class UsageSQLTest(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["token_id"], 0)
         self.assertEqual(merged[0]["total_tokens"], 300)
+        self.assertEqual([row["amount"] for row in split], [Decimal("0.5")] * 2)
+        self.assertEqual(merged[0]["amount"], 1)
+        self.assertEqual(Decimal(merged[0]["tier_usage"][0]["amount"]), 1)
 
 
 if __name__ == "__main__":

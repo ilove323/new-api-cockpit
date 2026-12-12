@@ -13,7 +13,7 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
-from . import balance
+from . import balance, currency_display
 from .historical_prices import request_prices
 from .report import TZ, period
 
@@ -103,12 +103,18 @@ def catalog(conn, *, include_history=False):
     return list(stored.values())
 
 
-def query_sql(conn):
-    columns = {
-        r["column_name"]
-        for r in conn.execute("""SELECT column_name FROM information_schema.columns
-                 WHERE table_schema=current_schema() AND table_name='logs' """)
-    }
+def query_context(conn):
+    """Read the log schema and the site's three currency options in one round trip."""
+    metadata = conn.execute(
+        """SELECT ARRAY(
+               SELECT column_name::text FROM information_schema.columns
+               WHERE table_schema=current_schema() AND table_name='logs'
+           ) AS log_columns,
+           (SELECT jsonb_object_agg(key, value) FROM options
+            WHERE key = ANY(%s)) AS currency_options""",
+        (list(currency_display.DISPLAY_OPTIONS),),
+    ).fetchone()
+    columns = set(metadata["log_columns"])
     required = {
         "id",
         "created_at",
@@ -134,8 +140,10 @@ def query_sql(conn):
         key if key in columns else f"NULL::{kind} AS {key}"
         for key, kind in optional.items()
     ]
-    return SQL.replace("/* optional_columns */", ",".join(expressions) + ","), sorted(
-        optional.keys() - columns
+    return (
+        SQL.replace("/* optional_columns */", ",".join(expressions) + ","),
+        sorted(optional.keys() - columns),
+        currency_display.settings(metadata["currency_options"] or {}),
     )
 
 
@@ -308,7 +316,8 @@ def load(args, *, with_trends=False):
     with source_connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         channels = catalog(conn, include_history=params["channel_status"] == "all")
-        query, missing = query_sql(conn)
+        query, missing, display = query_context(conn)
+        params["quota_per_unit"] = display["quota_per_unit"]
         params["catalog"] = json.dumps(channels)
         try:
             with conn.transaction():
@@ -348,6 +357,7 @@ def load(args, *, with_trends=False):
     result.update(
         rows=rows,
         totals=totals,
+        currency_display=display,
         top_models=top_models(rows),
         trends=[decorate(r, by_id, params["mode"]) for r in result["trends"]],
         mode=params["mode"],

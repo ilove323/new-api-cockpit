@@ -14,7 +14,7 @@ const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/p
   +' print(render_template("index.html",site_name="渠道分流离线验证",start="2026-10-01T00:00:00",end="2026-10-01T23:59:59"))'],
   {cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},encoding:'utf8'});
 assert.equal(rendered.status,0,rendered.stderr);
-const record={user_id:12,username:'账号甲',display_name:'',model_name:'fixture-model',request_count:4,amount:'2',total_tokens:100,input_tokens:50,output_tokens:50,cache_read_tokens:0,cache_write_tokens:0,group_ratio:'1',input_price:'2',output_price:'4',cache_price:'0.2',write_price:'2.5'};
+const record={user_id:12,username:'账号甲',display_name:'',model_name:'fixture-model',request_count:4,amount:'2',total_tokens:100,input_tokens:50,output_tokens:50,cache_read_tokens:0,cache_write_tokens:0,group_ratio:'1',input_price:'2',output_price:'4',cache_price:'0.0049',write_price:'2.5'};
 const channelRows=[
   {channel_id:1,channel_name:'渠道 A',amount:'2',user_count:2,request_count:4,users:[
     {user_id:12,username:'账号甲',display_name:'',amount:'1.5',percentage:'75',request_count:3},
@@ -29,6 +29,7 @@ const mime={'.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.w
 
 async function verify(browser,viewport){
   const context=await browser.newContext({viewport}),page=await context.newPage(),calls=[],errors=[],usageCalls=[];
+  let siteCurrency='CNY';
   page.on('pageerror',error=>errors.push(error.message));
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());assert.equal(url.origin,'http://channel-flow.test');
@@ -48,7 +49,7 @@ async function verify(browser,viewport){
     if(url.pathname.startsWith('/cockpit/api/statistics/usage')){
       usageCalls.push(url.pathname);
       const rows=url.pathname.endsWith('/tokens')?[]:url.pathname.endsWith('/groups')?[]:[record];
-      return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),rows,currency_display:{usd_cny_rate:'7.2',rate_source:'USDExchangeRate'},totals:{duration_seconds:86400},updated_at:'2026-10-01T23:59:59+08:00'}});
+      return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),rows,currency_display:{default_currency:siteCurrency,usd_cny_rate:'7.2',rate_source:'USDExchangeRate'},totals:{duration_seconds:86400},updated_at:'2026-10-01T23:59:59+08:00'}});
     }
     if(url.pathname==='/favicon.ico')return route.fulfill({status:204});
     throw new Error('Unexpected fixture request: '+url.pathname);
@@ -62,24 +63,43 @@ async function verify(browser,viewport){
     await page.locator('.column-picker > summary').click();
     const perMillion=page.locator('#rows [data-column="amount_per_million"]');
     const inputPrice=page.locator('#rows [data-column="input_price"]');
+    const cachePrice=page.locator('#rows [data-column="cache_price"]');
     const amount=page.locator('#rows [data-column="amount"]');
     assert.equal(await page.locator('[data-detail-currency="CNY"]').getAttribute('aria-pressed'),'true');
-    assert.equal(await inputPrice.innerText(),'14.40');assert.equal(await amount.innerText(),'14.40');assert.equal(await perMillion.innerText(),'144,000.00');
-    assert.equal(await page.locator('#amount').innerText(),'¥ 14.40');
+    assert.equal(await inputPrice.innerText(),'14.4');assert.equal(await amount.innerText(),'14.4');assert.equal(await perMillion.innerText(),'144,000');
+    assert.equal(await cachePrice.innerText(),'0.0353');
+    assert.equal(await page.locator('#amount').innerText(),'¥ 14.4');
     const requestsBeforeSwitch=usageCalls.length;
+    const originalCell=await amount.elementHandle();
     await page.locator('[data-detail-currency="USD"]').click();
-    assert.equal(await inputPrice.innerText(),'2.00');assert.equal(await amount.innerText(),'2.00');assert.equal(await perMillion.innerText(),'20,000.00');
-    assert.equal(await page.locator('#amount').innerText(),'¥ 14.40');
+    assert.equal(await inputPrice.innerText(),'2');assert.equal(await amount.innerText(),'2');assert.equal(await perMillion.innerText(),'20,000');
+    assert.equal(await cachePrice.innerText(),'0.0049');
+    assert.equal(await page.locator('#amount').innerText(),'¥ 14.4');
     await page.locator('[data-detail-currency="CNY"]').click();
-    assert.equal(await inputPrice.innerText(),'14.40');assert.equal(usageCalls.length,requestsBeforeSwitch);
+    assert.equal(await originalCell.evaluate(cell=>cell.isConnected),true);
+    await page.locator('[data-summary-currency="USD"]').click();
+    assert.equal(await page.locator('#amount').innerText(),'$ 2');
+    assert.equal(await page.locator('#chart .bar-value').innerText(),'¥ 14.4');
+    await page.locator('[data-ranking-currency="USD"]').click();
+    assert.equal(await page.locator('#chart .bar-value').innerText(),'$ 2');
+    assert.equal(await inputPrice.innerText(),'14.4');assert.equal(usageCalls.length,requestsBeforeSwitch);
 
     assert.deepEqual(await page.locator('[data-ranking]').allTextContents(),['模型消费','用户 Token','用户消费','渠道分流']);
     await page.locator('#tab-model').focus();await page.keyboard.press('End');
     await page.locator('.channel-flow-channel').nth(2).waitFor();
-    assert.equal(calls.length,1);assert.match(await page.locator('.channel-flow-total').first().innerText(),/14.40/);assert.equal(await page.locator('#chart').getAttribute('aria-labelledby'),'tab-channel-flow');
+    assert.equal(calls.length,1);assert.match(await page.locator('.channel-flow-total').first().innerText(),/合计 ¥ 14\.4 ·/);assert.equal(await page.locator('#chart').getAttribute('aria-labelledby'),'tab-channel-flow');
     assert.deepEqual(await page.locator('.channel-flow-percentage').allTextContents(),['75.00%','25.00%','—']);
     assert.match(await page.locator('#chart').innerText(),/所选时间内暂无消费/);
     assert.equal(await page.locator('.channel-flow-user').first().locator('.bar').evaluate(el=>el.style.width),'75%');
+    const firstUser=page.locator('.channel-flow-value > span:first-child').first();
+    assert.equal(await firstUser.innerText(),'¥ 10.8');
+    await page.locator('[data-ranking-currency="USD"]').click();
+    assert.equal(await firstUser.innerText(),'$ 1.5');
+    assert.match(await page.locator('.channel-flow-total').first().innerText(),/合计 \$ 2 ·/);
+    assert.deepEqual(await page.locator('.channel-flow-percentage').allTextContents(),['75.00%','25.00%','—']);
+    assert.equal(calls.length,1);assert.equal(usageCalls.length,requestsBeforeSwitch);
+    await page.locator('#tab-token').click();
+    assert.equal(await page.locator('#ranking-currency').isVisible(),false);
     await page.locator('#tab-model').click();await page.locator('#tab-channel-flow').click();
     assert.equal(calls.length,1,'Reopening the tab uses the existing result');
     // Native datetime-local inputs normalize a zero seconds field away.
@@ -95,6 +115,20 @@ async function verify(browser,viewport){
     assert.equal(calls.length,2);assert.equal(calls[1].searchParams.get('start'),'2026-10-02T00:00');
     assert.equal(calls[1].searchParams.get('end'),'2026-10-02T23:59:59');
     const overflow=await page.locator('#chart').evaluate(el=>el.scrollWidth>el.clientWidth+1);assert.equal(overflow,false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
+    await page.reload();
+    await page.waitForFunction(()=>!document.getElementById('export').disabled);
+    assert.equal(await page.locator('#amount').innerText(),'¥ 14.4','A reload must drop the manual choice');
+    siteCurrency='USD';
+    await page.reload();
+    await page.waitForFunction(()=>!document.getElementById('export').disabled);
+    assert.equal(await page.locator('#amount').innerText(),'$ 2');
+    assert.equal(await amount.innerText(),'2');
+    assert.equal(await page.locator('#chart .bar-value').innerText(),'$ 2');
+    await page.locator('[data-detail-currency="CNY"]').click();
+    assert.equal(await amount.innerText(),'14.4');
+    assert.equal(await page.locator('#amount').innerText(),'$ 2');
+    assert.equal(calls.length,2);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({offline:true,width:viewport.width,channels:3,channel_queries:2,tab_cache:true,range_refresh:true,zero_and_empty:true,no_horizontal_overflow:true}));
   }finally{await context.close();}

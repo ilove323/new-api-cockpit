@@ -58,7 +58,7 @@ WITH source AS MATERIALIZED (
         SUM(noncache_input) AS pricing_input_tokens,
         SUM(CASE WHEN separate_cache
                  THEN p + c + cr + cw ELSE p + c END) AS total_tokens,
-        SUM(quota) / 500000 AS amount,
+        SUM(quota) / %(quota_per_unit)s::numeric AS amount,
         MAX(created_at) AS latest_at,
         (array_agg(id ORDER BY created_at DESC, id DESC))[1] AS latest_id
     FROM dimensioned

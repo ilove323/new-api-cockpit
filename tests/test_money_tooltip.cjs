@@ -48,6 +48,11 @@ test('historical-price tooltip displays one tier and separate ratio calculations
   assert(rows.some(line => line.includes('实际消费金额：¥ 0.00048')));
   assert(rows.some(line => line.includes('试算合计：¥ 0.00048028')));
 });
+test('tooltip keeps sub-minimum charges at source precision in either currency',()=>{
+  const row={username:'tester',model_name:'gpt',amount:'0.000002',cost_formula:{mode:'unknown'}};
+  assert(formulaLines(row,{currency:'USD',rate:'7.3'}).includes('实际消费金额：$ 0.000002'));
+  assert(formulaLines(row,{currency:'CNY',rate:'7.3'}).includes('实际消费金额：¥ 0.0000146'));
+});
 test('bad log metadata explains retained charges without a guessed calculation',()=>{
   const lines=formulaLines({username:'fixture',model_name:'gpt',amount:'1.234567',cost_formula:{mode:'unknown',calculated:null}});
   assert(lines.some(line=>line.includes('¥ 1.234567')));
@@ -107,7 +112,7 @@ test('all tooltip pricing modes convert money and prices, never token counts or 
 });
 test('switching currency reuses the same lazy raw detail instead of fetching or converting twice',async()=>{
   const h=tooltipHarness();let calls=0;
-  h.context.window.CockpitReportCurrency.configure({usd_cny_rate:'7.2'});
+  h.context.window.CockpitReportCurrency.configure({default_currency:'CNY',usd_cny_rate:'7.2'});
   h.context.Scope.request=async()=>{calls++;return {ok:true,json:async()=>({rows:[{detail:{cost_formula:{mode:'unknown'}}}]})};};
   h.context.row={report_id:'same-snapshot',row_id:0,username:'fixture',model_name:'model',amount:'1.25'};
   const rmb=await h.run('lazyRowMoneyFormula(row)');assert(rmb.some(line=>line.includes('¥ 9')));

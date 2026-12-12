@@ -164,12 +164,13 @@ WITH source AS MATERIALIZED (
       AND (%(channels)s::bigint[] IS NULL OR COALESCE(d.channel_id,0)=ANY(%(channels)s))
       AND (%(stream)s='all' OR d.is_stream=(%(stream)s='stream'))
 ), amounts AS (
-    SELECT model_name,target,GROUPING(model_name,target) AS grouping,SUM(quota)::numeric/500000 AS amount,
+    SELECT model_name,target,GROUPING(model_name,target) AS grouping,
+        SUM(quota)::numeric / %(quota_per_unit)s::numeric AS amount,
         COUNT(*) AS billed_records
     FROM billed GROUP BY GROUPING SETS ((model_name,target),())
 ), tariffs AS (
     SELECT model_name,target,log_group,meta->>'group_ratio' AS group_ratio,prices,
-        COUNT(*) AS request_count,SUM(quota)::numeric/500000 AS amount
+        COUNT(*) AS request_count,SUM(quota)::numeric / %(quota_per_unit)s::numeric AS amount
     FROM billed WHERE %(with_trends)s GROUP BY model_name,target,log_group,meta->>'group_ratio',prices
 ), ordered_tariffs AS (
     SELECT *,ROW_NUMBER() OVER(PARTITION BY model_name,target ORDER BY request_count DESC,prices::text,log_group,group_ratio) AS rn

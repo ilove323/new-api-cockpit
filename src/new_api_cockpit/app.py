@@ -816,7 +816,7 @@ def users_page():
 
 @app.get("/cockpit/api/users")
 def quota_users():
-    return jsonify(rows=quota_backend.list_users())
+    return jsonify(quota_backend.list_users())
 
 
 @app.post("/cockpit/api/users/quota/preview")
@@ -1440,6 +1440,11 @@ def database_error(exc):
             return jsonify(error="查询超过 30 秒，请缩小时间范围后重试。"), 504
         return jsonify(error="查询超过 60 秒，请缩小时间范围后重试。"), 504
     return jsonify(error="数据库查询失败，请检查连接配置与数据库日志。"), 503
+
+
+@app.errorhandler(quota_backend.QuoteChanged)
+def quota_quote_changed(exc):
+    return jsonify(error=str(exc), code="QUOTA_QUOTE_CHANGED"), 409
 
 
 @app.errorhandler(quota_backend.QuotaError)

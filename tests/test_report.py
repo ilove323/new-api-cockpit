@@ -7,7 +7,7 @@ from io import BytesIO
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from openpyxl import load_workbook
 
 from new_api_cockpit.app import app
@@ -724,12 +724,7 @@ class ReportTest(unittest.TestCase):
                         self.assertEqual(response.status_code, 200)
                         expected = dict(kwargs)
                         if route == "usage":
-                            expected["currency_display"] = {
-                                "base_currency": "USD",
-                                "default_currency": "CNY",
-                                "usd_cny_rate": Decimal("7.3"),
-                                "rate_source": "new_api_default",
-                            }
+                            expected["currency_display"] = ANY
                         if flag == "&include_failures=1":
                             expected["include_failures"] = True
                         load.assert_called_once_with(

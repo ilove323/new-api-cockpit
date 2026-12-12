@@ -1,8 +1,11 @@
 """Freeze targets, durably mark sending before HTTP, and never resend uncertain mutations."""
 
 from concurrent.futures import ThreadPoolExecutor
+import logging
 
-from new_api_cockpit import balance, quota
+from psycopg.types.json import Jsonb
+
+from new_api_cockpit import balance, quota, currency_display
 from new_api_cockpit import quota_schedule as schedules
 
 
@@ -100,9 +103,16 @@ def execute(run_id, leader_check):
         )
         frozen = run["snapshot"]
     try:
+        if frozen.get("currency"):
+            # Price this occurrence once, not once per wave or per recipient.
+            frozen.update(schedules.rule_adjustment(frozen).snapshot())
+        else:
+            with quota.connect() as source:
+                frozen["quote"] = currency_display.audit_quote(source)
         admin = schedules.actor(user_id=frozen["executor_user_id"])
         targets = _targets(frozen["groups"], admin)
     except ValueError as exc:
+        logging.getLogger(__name__).warning("定时调额任务 %s 未发起：%s", run_id, exc)
         _abort(run_id, str(exc))
         return
     leader_check()
@@ -112,20 +122,28 @@ def execute(run_id, leader_check):
         ).fetchone()
         if not status or status["status"] != "running":
             return
-        for target in targets:
+        if frozen.get("quote"):
             conn.execute(
+                "UPDATE quota_schedule_runs SET snapshot=%s WHERE id=%s",
+                (Jsonb(frozen), run_id),
+            )
+        if targets:
+            conn.cursor().executemany(
                 """INSERT INTO quota_schedule_run_targets
                 (run_id,user_id,username,display_name,group_name,operation,amount_units)
                 VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    run_id,
-                    target["id"],
-                    target["username"],
-                    target["display_name"],
-                    target["group_name"],
-                    frozen["operation"],
-                    frozen["amount_units"],
-                ),
+                [
+                    (
+                        run_id,
+                        target["id"],
+                        target["username"],
+                        target["display_name"],
+                        target["group_name"],
+                        frozen["operation"],
+                        frozen["amount_units"],
+                    )
+                    for target in targets
+                ],
             )
     # Snapshot rows and sending states are COMMITTED before any external request.
     with ThreadPoolExecutor(max_workers=quota.CONCURRENT_REQUESTS) as pool:
