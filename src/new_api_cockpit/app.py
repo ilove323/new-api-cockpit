@@ -34,6 +34,7 @@ from new_api_cockpit import quota as quota_backend
 from new_api_cockpit import (
     quota_schedule,
     report_snapshots,
+    usage_selection,
     timers,
     user_management,
     operation_records,
@@ -1205,48 +1206,76 @@ def usage_groups():
     )
 
 
-def requested_token_ids():
-    values = request.args.getlist("token_id")
-    if len(values) > 500:
-        raise ValueError("请选择有效的令牌。")
-    if not values:
-        return None
-    try:
-        token_ids = sorted({int(value) for value in values})
-    except ValueError:
-        raise ValueError("请选择有效的令牌。") from None
-    if any(token_id < 0 for token_id in token_ids):
-        raise ValueError("请选择有效的令牌。")
-    return token_ids
-
-
-def requested_groups():
-    values = request.args.getlist("group")
-    if len(values) > 500 or any(len(value) > 128 for value in values):
-        raise ValueError("请选择有效的分组。")
-    return sorted(set(values)) or None
-
-
-@app.get("/cockpit/api/statistics/usage/by-selection")
+@app.route("/cockpit/api/statistics/usage/by-selection", methods=["GET", "POST"])
 def usage_by_selection():
+    if request.method == "POST" and not monitor_write_allowed():
+        return jsonify(error="不允许的筛选请求。"), 403
     start, end = request.args.get("start", ""), request.args.get("end", "")
-    token_ids, groups = requested_token_ids(), requested_groups()
-    if token_ids is None and groups is None:
+    kwargs = usage_selection.detail_filters(usage_selection.selection_args(request))
+    if kwargs["token_ids"] is None and kwargs["groups"] is None:
         raise ValueError("请选择令牌或分组。")
-    by_token = request.args.get("by_token", "0") == "1"
-    kwargs = dict(
-        by_token=by_token, token_ids=token_ids, groups=groups, **report_scope_kwargs()
-    )
+    kwargs.update(report_scope_kwargs())
     if failure_diagnostics():
         kwargs["include_failures"] = True
     rows = load_report(start, end, **kwargs)
     return jsonify(scope=scope_context(), start=start, end=end, rows=report_rows(rows))
 
 
-@app.get("/cockpit/api/statistics/export")
+@app.route("/cockpit/api/statistics/export", methods=["GET", "POST"])
 def export():
+    if request.method == "POST" and not monitor_write_allowed():
+        return jsonify(error="不允许的导出请求。"), 403
+    args = usage_selection.selection_args(request, export=True)
+    mode = args.get("export_scope")
+    if len(args.getlist("export_scope")) > 1 or mode not in (
+        None,
+        "ledger",
+        "filtered",
+    ):
+        raise ValueError("请选择有效的导出范围。")
     display = currency_display.settings({})
-    start, end, rows = selected(display_currency=display)
+    options = {}
+    if mode:
+        options["read_at"] = datetime.now(TZ)
+    if mode == "filtered":
+        selection = usage_selection.ExportSelection.parse(args)
+        start, end = args.get("start", ""), args.get("end", "")
+        rows = load_report(
+            start,
+            end,
+            currency_display=display,
+            **selection.query,
+            **report_scope_kwargs(),
+        )
+        rows = [row for row in rows if selection.matches(row)]
+        options.update(
+            filtered=True,
+            by_token=selection.query["by_token"],
+            summarize_models=selection.summarize_models,
+        )
+    else:
+        # The original API accepted a single exact user/model pair. Reject
+        # ambiguous requests instead of returning a broader workbook.
+        if (
+            request.method != "GET"
+            or any(
+                k in args
+                for k in (
+                    "user_id",
+                    "token_id",
+                    "group",
+                    "unowned_user",
+                    "missing_user",
+                    "missing_model",
+                    "missing_token",
+                    "model_mode",
+                    "by_token",
+                )
+            )
+            or any(len(args.getlist(k)) > int(mode is None) for k in ("user", "model"))
+        ):
+            raise ValueError("明细筛选请指定 export_scope=filtered。")
+        start, end, rows = selected(display_currency=display)
     first = parse_boundary(start).strftime("%Y-%m-%d_%H-%M-%S")
     last = parse_boundary(end, end=True).strftime("%Y-%m-%d_%H-%M-%S")
     scope = scope_context()
@@ -1254,8 +1283,10 @@ def export():
         scope["kind"], scope["tag_value"]
     )
     label = re.sub(r"[^\w\-\u4e00-\u9fff]", "_", label or "scope")[:80]
+    if mode:
+        label += "_筛选明细_RMB" if mode == "filtered" else "_整个账本_RMB"
     return send_file(
-        export_excel(rows, start, end, usd_cny_rate=display["usd_cny_rate"]),
+        export_excel(rows, start, end, usd_cny_rate=display["usd_cny_rate"], **options),
         as_attachment=True,
         download_name=f"usage_{scope['id']}_{label}_{first}_{last}.xlsx",
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

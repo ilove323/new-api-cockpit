@@ -35,7 +35,8 @@ FAILURE_SQL = """WITH errors AS MATERIALIZED (
     FROM logs
     WHERE type=5 AND created_at >= %(start)s AND created_at < %(end)s
       /* scope_channels */
-      AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[]))
+      AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[])
+           OR (token_id IS NULL AND array_position(%(token_ids)s::bigint[],NULL) IS NOT NULL))
       AND (%(groups)s::text[] IS NULL OR COALESCE("group", '') = ANY(%(groups)s::text[]))
 ), grouped AS (
     SELECT user_id,username,
@@ -786,9 +787,44 @@ def append_literal(sheet, values):
             cell.data_type = "s"
 
 
-def export_excel(rows, start, end, *, usd_cny_rate):
+def _model_summary(rows, by_token):
+    groups = {}
+    for r in rows:
+        groups.setdefault(
+            (_user_key(r), r.get("token_id") if by_token else None), []
+        ).append(r)
+    for items in groups.values():
+        yield dict(
+            items[0],
+            **totals(items),
+            model_name="全部所选模型",
+            tier_name="-",
+            group_ratio=None,
+            **dict.fromkeys(PRICE_FIELDS),
+        )
+
+
+def export_excel(
+    rows,
+    start,
+    end,
+    *,
+    usd_cny_rate,
+    filtered=False,
+    by_token=False,
+    summarize_models=False,
+    read_at=None,
+):
     """Merge user cells, retain numeric prices and calculate totals with SUM."""
-    rows = display_currency.rmb_rows(rows, usd_cny_rate)
+    rows = display_currency.rmb_rows(
+        [r for r in rows if r["request_count"] > 0], usd_cny_rate
+    )
+    ranked = rankings(rows)
+    if summarize_models:
+        rows = list(_model_summary(rows, by_token))
+    fields = FIELDS + (["token_id", "token_name"] if by_token else [])
+    headers = HEADERS + (["令牌 ID", "令牌名称"] if by_token else [])
+    right = get_column_letter(len(fields))
     # Display labels only. Keep raw dimensions until after aggregation, so a
     # real user named “未知用户” cannot absorb an unowned log entry.
     owners = {}
@@ -819,10 +855,15 @@ def export_excel(rows, start, end, *, usd_cny_rate):
         ]
     )
     ws["C1"] = f"币种：RMB；1 USD = {usd_cny_rate} RMB（站点汇率）"
-    ws.merge_cells("C1:P1")
-    ws.append(HEADERS)
+    if read_at:
+        label = "当前筛选明细" if filtered else "整个账本区间"
+        ws["C1"] = (
+            f"{ws['C1'].value} · {label} · 读取于 {read_at:%Y-%m-%d %H:%M:%S}（北京时间）"
+        )
+    ws.merge_cells(f"C1:{right}1")
+    ws.append(headers)
     for r in rows:
-        values = [excel_value(r, f) for f in FIELDS]
+        values = [excel_value(r, f) for f in fields]
         append_literal(ws, values)
         # Treat database names literally, including strings starting with '='.
         for col in (1, 2, 4, 5):
@@ -850,7 +891,7 @@ def export_excel(rows, start, end, *, usd_cny_rate):
     for cells in ws.iter_rows(min_row=3):
         for c in cells:
             c.alignment = Alignment(vertical="center")
-            if c.column not in (1, 2, 4, 5):
+            if c.column not in (1, 2, 4, 5, 17, 18):
                 c.number_format = (
                     "#,##0" if c.column in (3, 6, 7, 8, 9, 10) else "#,##0.######"
                 )
@@ -862,8 +903,10 @@ def export_excel(rows, start, end, *, usd_cny_rate):
     ):
         ws.column_dimensions[get_column_letter(i)].width = width
     ws.freeze_panes = "F3"
-    ws.auto_filter.ref = f"A2:P{last}"
-    ranked = rankings(rows)
+    ws.auto_filter.ref = f"A2:{right}{last}"
+    if by_token:
+        ws.column_dimensions["Q"].width = 18
+        ws.column_dimensions["R"].width = 30
     for title, key, columns in [
         (
             "模型消费",
@@ -972,7 +1015,7 @@ def export_excel(rows, start, end, *, usd_cny_rate):
     expression_rows = {
         row["model_name"]: row
         for row in rows
-        if row.get("pricing_mode") == "expression"
+        if not summarize_models and row.get("pricing_mode") == "expression"
     }
     if expression_rows:
         prices = wb.create_sheet("表达式价格")

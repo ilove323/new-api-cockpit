@@ -24,7 +24,8 @@ WITH source AS MATERIALIZED (
     ) metadata
     WHERE type = 2 AND created_at >= %(start)s AND created_at < %(end)s
       /* scope_channels */
-      AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[]))
+      AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[])
+           OR (token_id IS NULL AND array_position(%(token_ids)s::bigint[],NULL) IS NOT NULL))
       AND (%(groups)s::text[] IS NULL OR COALESCE("group", '') = ANY(%(groups)s::text[]))
 ), normalized AS (
     -- Only Claude excludes caches from reported input.

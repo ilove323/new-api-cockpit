@@ -11,7 +11,9 @@ const Scope = (() => {
   function guard(ticket){if(ticket!==epoch)throw stale();}
   async function request(path,options={}){
     const ticket=epoch;
-    const response=await fetch(url(path),{...options,signal:controller.signal});guard(ticket);
+    const signal=options.signal&&typeof AbortSignal!=='undefined'&&AbortSignal.any
+      ?AbortSignal.any([controller.signal,options.signal]):controller.signal;
+    const response=await fetch(url(path),{...options,signal});guard(ticket);
     return {ok:response.ok,status:response.status,json:async()=>{const data=await response.json();guard(ticket);return data;}};
   }
   function select(row){

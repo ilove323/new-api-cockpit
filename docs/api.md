@@ -135,9 +135,9 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/statistics/usage/by-token` | 按令牌拆分用量 |
 | `GET` | `/cockpit/api/statistics/usage/tokens` | 区间令牌选项 |
 | `GET` | `/cockpit/api/statistics/usage/groups` | 区间日志分组选项 |
-| `GET` | `/cockpit/api/statistics/usage/by-selection` | 按令牌/日志分组筛选用量 |
+| `GET` / `POST` | `/cockpit/api/statistics/usage/by-selection` | 按令牌/日志分组筛选用量 |
 | `POST` | `/cockpit/api/statistics/usage/details` | 读取不可变公式详情 |
-| `GET` | `/cockpit/api/statistics/export` | 下载 Excel |
+| `GET` / `POST` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB） |
 | `GET` | `/cockpit/api/statistics/balance/status` | 设置、状态、报警及月度归档 |
 | `PUT` | `/cockpit/api/statistics/balance/settings` | 保存当前账本设置 |
 | `GET` | `/cockpit/api/statistics/balance/usage-channels` | 当前账本的渠道库存 |
@@ -353,14 +353,26 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage/by-selection
 
 ### Excel
 
-`GET /cockpit/api/statistics/export` 使用 `start`、`end`、可选 `scope_id`、单个 `user`、`model`，
-返回 XLSX 附件，不返回 JSON。导出消费汇总，不支持令牌/日志分组筛选、分令牌或失败次数导出。
+`GET /cockpit/api/statistics/export` 使用 `start`、`end`、可选 `scope_id`，返回只含人民币金额的 XLSX 附件。不读取失败记录。
+
+- `export_scope=ledger`：整个账本区间，不接受明细筛选。
+- `export_scope=filtered`：当前筛选明细。`user_id`、`model`、`token_id`、`group` 可各重复最多 500 项，同类取并集、跨类取交集。空分组用 `group=`；`by_token=1` 分令牌，`model_mode=summary` 汇总模型。默认令牌汇总、分模型。
+- 缺失维度可用 `missing_token=1`、`missing_model=1`；无用户 ID 的历史记录用 `unowned_user` 精确匹配日志名，连用户名也为空（NULL）用 `missing_user=1`。和 ID 0、空字符串分别处理。
+- 兼容原调用：不传 `export_scope` 仍接受单个 `user`、`model`。不接受多选或令牌、分组条件，以免导出范围意外扩大。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
   -H "Authorization: Bearer $ADMIN_PAT" --data-urlencode 'start=2026-10-01' \
-  --data-urlencode 'end=2026-10-09' -o usage.xlsx
+  --data-urlencode 'end=2026-10-09' --data-urlencode 'export_scope=ledger' -o usage.xlsx
+
+curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
+  -H "Authorization: Bearer $ADMIN_PAT" --data-urlencode 'start=2026-10-01' \
+  --data-urlencode 'end=2026-10-09' --data-urlencode 'export_scope=filtered' \
+  --data-urlencode 'user_id=12' --data-urlencode 'user_id=35' --data-urlencode 'group=default' \
+  --data-urlencode 'by_token=1' -o details.xlsx
 ```
+
+多选名单较长时，`usage/by-selection` 与 `export` 均可改用同路径的 `POST`。日期、账本、开关与导出方式保留在 URL。所有多选参数改放在 JSON 对象中，不可同时留在 URL。设置 `Content-Type: application/json` 和 `X-Statistics-Request: 1`。例如筛选导出的请求体：`{"user_id":["12","35"],"group":["default"]}`。仅查询明细的 `usage/by-selection` 只接收 `token_id`、`group` 列表。
 
 导出独立实时查询，不复用页面快照；金额精度和工作表口径见[统计口径](calculation.md)。
 失败时是 JSON 错误，`--fail-with-body` 可避免把错误当作成功下载。

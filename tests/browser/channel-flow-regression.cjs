@@ -122,7 +122,7 @@ async function verify(browser,viewport){
       await page.locator('.chart-section').screenshot({path:path.join(process.env.COCKPIT_CHANNEL_FLOW_SCREENSHOTS,`channel-flow-${viewport.width}.png`)});
     }
     await page.locator('#end').fill('2026-10-02T23:59:59');await page.locator('#submit').click();
-    await page.waitForFunction(()=>document.querySelectorAll('.channel-flow-channel').length===3&&!document.getElementById('submit').disabled);
+    await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('2026-10-02')&&document.querySelectorAll('.channel-flow-channel').length===3&&document.querySelector('#chart').getAttribute('aria-busy')==='false');
     assert.equal(calls.length,2);assert.equal(calls[1].searchParams.get('start'),'2026-10-02T00:00');
     assert.equal(calls[1].searchParams.get('end'),'2026-10-02T23:59:59');
     const overflow=await page.locator('#chart').evaluate(el=>el.scrollWidth>el.clientWidth+1);assert.equal(overflow,false);

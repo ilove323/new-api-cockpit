@@ -129,9 +129,8 @@ function aggregateModels(data){
 function selectedRows(){
   if(!snapshot)return [];
   const users=selectedFilterValues('user'),models=selectedFilterValues('model');
-  const selected=selectedFilterValues('token').size||selectedFilterValues('group').size;
-  const rows=selected?(filteredSelectionSnapshot?.rows||[]):detailMode==='token'?(tokenSnapshot?.rows||[]):snapshot.rows;
-  const filtered=rows.filter(r=>(failureMode()||!failureOnly(r))&&(!users.size||users.has(r.username))&&(!models.size||models.has(r.model_name)));
+  const rows=filteredSelectionSnapshot?.rows??(detailMode==='token'?tokenSnapshot?.rows:snapshot.rows)??[];
+  const filtered=rows.filter(r=>(failureMode()||!failureOnly(r))&&(!users.size||users.has(ownerOption(r)))&&(!models.size||models.has(modelOption(r.model_name))));
   return modelMode==='summary'?aggregateModels(filtered):filtered;
 }
 function visibleColumns(){
@@ -176,14 +175,18 @@ function updateFilterSummary(id,placeholder){
   summary.textContent=!selected.length?placeholder:selected.length===1?selected[0].dataset.label:`已选 ${selected.length} 项`;
   summary.title=selected.map(input=>input.dataset.label).join('、');
 }
-function populateFilter(id,placeholder,values,label,change=()=>{if(snapshot)renderDetails();}){
+function populateFilter(id,placeholder,values,label,change=()=>{if(snapshot){viewVersion++;renderDetailView();}}){
   const options=$(`${id}-options`),selected=selectedFilterValues(id);
-  options.replaceChildren();
+  // A filter with no hits in a new interval must stay selected until
+  // explicitly cleared. Dropping it would silently widen the export.
+  const available=new Set(values);
+  const missing=new Map([...options.querySelectorAll('input:checked')].filter(el=>!available.has(el.value)).map(el=>[el.value,el.dataset.label]));
+  options.replaceChildren();options.setAttribute('aria-busy','false');
   const search=document.createElement('input');
   search.type='search';search.className='filter-search';search.placeholder='输入关键字筛选';search.autocomplete='off';search.setAttribute('aria-label',`筛选${placeholder.replace('全部','')}`);
   options.append(search);
-  values.forEach(value=>{
-    const text=label(value),row=document.createElement('label'),input=document.createElement('input');
+  [...values,...missing.keys()].forEach(value=>{
+    const text=missing.get(value)??label(value),row=document.createElement('label'),input=document.createElement('input');
     input.type='checkbox';input.value=value;input.dataset.label=text;input.checked=selected.has(value);
     input.addEventListener('change',()=>{updateFilterSummary(id,placeholder);change();});
     row.append(input,document.createTextNode(text));options.append(row);
@@ -312,89 +315,141 @@ function renderDetailView(){
   const rows=selectedRows();
   renderDetails(rows);updateReportStatus(rows);
 }
-function reportParams(){
-  const params=new URLSearchParams({start:snapshot.start,end:snapshot.end});
-  if(snapshotIncludesFailures)params.set('include_failures','1');
+function reportParams(report,includeFailures=false){
+  const params=new URLSearchParams({start:report.start,end:report.end});
+  if(includeFailures)params.set('include_failures','1');
   return params;
 }
-async function loadTokenDetails(){
-  const ticket=Scope.epoch;
-  if(tokenSnapshot||!snapshot)return;
-  const expected=snapshot,params=reportParams();
-  const response=await Scope.request('/cockpit/api/statistics/usage/by-token?'+params+'&details=lazy');
-  if(!response.ok){let msg='分令牌查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  if(expected===snapshot)tokenSnapshot=result;
+const filterTitle={user:'全部用户',model:'全部模型',token:'全部令牌',group:'全部分组'};
+const remoteChoice=()=>({token:[...selectedFilterValues('token')].sort(),group:[...selectedFilterValues('group')].sort()});
+const hasRemote=choice=>choice.token.length>0||choice.group.length>0;
+const ownerOption=row=>row.user_id==null?'unowned:'+JSON.stringify(row.username??null):String(row.user_id);
+const modelOption=name=>name==null?'null':'model:'+name;
+let appliedChoice={token:[],group:[]},activeQuery=null,activeDetail=null;
+let viewVersion=0;
+function restoreRemote(){
+  for(const id of ['token','group']){
+    const selected=new Set(appliedChoice[id]);
+    for(const label of $(id+'-options').querySelectorAll('label')){
+      const input=label.children[0];input.checked=selected.has(input.value);
+    }
+    updateFilterSummary(id,filterTitle[id]);
+  }
 }
-// Start these reads with the report, using the same immutable query parameters.
-// No option request can reject unobserved if the main report fails first.
-async function fetchOptions(path,params){
+function populateLocalFilters(data){
+  const names=userLabels(data),users=new Map(),models=new Map();
+  for(const row of data){
+    const name=names.get(userKey(row));
+    users.set(ownerOption(row),row.display_name?name+'（'+row.display_name+'）':name);
+    models.set(modelOption(row.model_name),row.model_name||'未知模型');
+  }
+  for(const [id,labels] of [['user',users],['model',models]]){
+    const options=[...labels.keys()].sort((a,b)=>labels.get(a).localeCompare(labels.get(b)));
+    populateFilter(id,filterTitle[id],options,value=>labels.get(value));
+  }
+}
+function updateExports(){
+  const disabled=!snapshot||!!activeQuery||currency.rate===null;
+  $('export').disabled=disabled;
+  $('export-filtered').disabled=disabled||!!activeDetail;
+}
+function job(){
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  return {epoch:Scope.epoch,signal:controller?.signal,cancel:()=>controller?.abort()};
+}
+function selectionRequest(params,choice,mode,local=false){
+  const lists={};
+  function add(key,value){(lists[key]??=[]).push(value);}
+  for(const id of choice.token){
+    if(id==='null')params.set('missing_token','1');else add('token_id',id);
+  }
+  for(const group of choice.group)add('group',group);
+  if(mode==='token')params.set('by_token','1');
+  if(local){
+    params.set('export_scope','filtered');params.set('model_mode',modelMode);
+    for(const value of selectedFilterValues('user')){
+      if(!value.startsWith('unowned:'))add('user_id',value);
+      else{
+        const name=JSON.parse(value.slice(8));
+        if(name===null)params.set('missing_user','1');else add('unowned_user',name);
+      }
+    }
+    for(const value of selectedFilterValues('model')){
+      if(value==='null')params.set('missing_model','1');else add('model',value.slice(6));
+    }
+  }
+  const full=new URLSearchParams(params);
+  for(const [key,values] of Object.entries(lists))for(const value of values)full.append(key,value);
+  // Large selections must not be truncated by a reverse proxy's request-line limit.
+  if(full.toString().length<6000)return {params:full,options:{}};
+  return {params,options:{method:'POST',headers:{'Content-Type':'application/json','X-Statistics-Request':'1'},body:JSON.stringify(lists)}};
+}
+async function readReport(path,params,options,fallback){
+  const response=await Scope.request('/cockpit/api/statistics/usage'+path+'?'+params,options);
+  if(!response.ok){let msg=fallback;try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
+  const result=await response.json();
+  if(!Array.isArray(result.rows)||result.start!==params.get('start')||result.end!==params.get('end')||
+     (result.scope&&String(result.scope.id)!==String(Scope.current.id)))throw new Error('报表范围不匹配，请重新查询。');
+  return result;
+}
+async function detailPart(report,failures,mode,choice,signal){
+  const filtered=hasRemote(choice);
+  if(!filtered&&mode!=='token')return null;
+  if(!filtered&&report===snapshot&&tokenSnapshot)return tokenSnapshot;
+  const base=reportParams(report,failures);base.set('details','lazy');
+  const {params,options}=selectionRequest(base,choice,mode);
+  return readReport(filtered?'/by-selection':'/by-token',params,{...options,signal},filtered?'筛选查询失败，请重试':'分令牌查询失败，请重试');
+}
+function commitDetail(mode,choice,part){
+  appliedChoice=choice;
+  filteredSelectionSnapshot=hasRemote(choice)?part:null;
+  if(!hasRemote(choice)&&mode==='token')tokenSnapshot=part;
+  setDetailMode(mode);
+  viewVersion++;
+}
+async function fetchOptions(path,params,signal){
   try{
-    const response=await Scope.request('/cockpit/api/statistics/usage/'+path+'?'+params);
-    if(response.ok){
-      const result=await response.json();
-      if(Array.isArray(result.rows))return result.rows;
-    }
-  }catch{/* Aborted ledgers and failed reads are handled by the owning snapshot. */}
-  return null;
+    const result=await readReport('/'+path,params,{signal},'筛选项加载失败。');
+    return result.rows;
+  }catch{return null;}
 }
-function attachOptions(id,promise,populate,report,ticket){
+function attachOptions(id,promise,populate,report){
   const options=$(id+'-options');
-  options.replaceChildren();
-  options.textContent='正在加载…';
-  options.setAttribute('aria-busy','true');
+  options.replaceChildren();options.textContent='正在加载…';options.setAttribute('aria-busy','true');
   promise.then(rows=>{
-    if(ticket!==Scope.epoch||snapshot!==report)return;
+    if(snapshot!==report)return;
     options.setAttribute('aria-busy','false');
-    if(rows===null){
-      options.textContent='加载失败，请重新查询。';
-      return;
-    }
+    if(rows===null){options.textContent='加载失败，请重新查询。';return;}
     populate(rows);
   });
 }
-async function loadFilteredSelection(){
-  const ticket=Scope.epoch;
-  const tokenIds=[...selectedFilterValues('token')].sort(),groups=[...selectedFilterValues('group')].sort();
-  if(!tokenIds.length&&!groups.length){filteredSelectionSnapshot=null;return;}
-  const report=snapshot,expected=`${detailMode}\n${tokenIds.join(',')}\n${groups.join(',')}`;
-  const params=reportParams();
-  tokenIds.forEach(id=>params.append('token_id',id));
-  groups.forEach(group=>params.append('group',group));
-  if(detailMode==='token')params.set('by_token','1');
-  const response=await Scope.request('/cockpit/api/statistics/usage/by-selection?'+params+'&details=lazy');
-  if(!response.ok){let msg='筛选查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-  const result=await response.json();Scope.guard(ticket);
-  const current=`${detailMode}\n${[...selectedFilterValues('token')].sort().join(',')}\n${[...selectedFilterValues('group')].sort().join(',')}`;
-  if(report===snapshot&&expected===current)filteredSelectionSnapshot=result;
-}
-async function refreshSelection(){
-  const ticket=Scope.epoch;
-  filteredSelectionSnapshot=null;
-  if(!snapshot)return;
+async function refreshSelection(mode=activeDetail?.mode||detailMode){
+  if(!snapshot||activeQuery)return;
+  const choice=remoteChoice(),key=JSON.stringify([mode,choice]);
+  if(activeDetail?.key===key)return;
+  activeDetail?.cancel();
+  const task=activeDetail={...job(),key,mode};
+  updateExports();
   $('status').className='';$('status').textContent='正在应用筛选…';
-  try{await loadFilteredSelection();Scope.guard(ticket);renderDetailView();}
-  catch(error){if(ticket!==Scope.epoch)return;$('status').className='error';$('status').textContent=error.message;}
-}
-document.querySelectorAll('[data-detail-mode]').forEach(button=>button.addEventListener('click',async()=>{
-  const ticket=Scope.epoch;
-  const mode=button.dataset.detailMode;
-  if(mode===detailMode)return;
-  setDetailMode(mode);
-  filteredSelectionSnapshot=null;
-  document.querySelectorAll('[data-detail-mode]').forEach(item=>item.disabled=true);
-  $('status').className='';$('status').textContent='正在切换明细…';
   try{
-    if(selectedFilterValues('token').size||selectedFilterValues('group').size)await loadFilteredSelection();
-    else if(mode==='token')await loadTokenDetails();
-    Scope.guard(ticket);renderDetailView();
+    const part=await detailPart(snapshot,snapshotIncludesFailures,mode,choice,task.signal);
+    if(activeDetail!==task||task.epoch!==Scope.epoch)return;
+    commitDetail(mode,choice,part);renderDetailView();
+  }catch(error){
+    if(activeDetail!==task||task.epoch!==Scope.epoch)return;
+    restoreRemote();$('status').className='error';$('status').textContent=error.message;
+  }finally{
+    if(activeDetail===task){activeDetail=null;updateExports();}
   }
-  catch(error){if(ticket!==Scope.epoch)return;setDetailMode('summary');renderDetails();$('status').className='error';$('status').textContent=error.message;}
-  finally{if(ticket===Scope.epoch)document.querySelectorAll('[data-detail-mode]').forEach(item=>item.disabled=false);}
+}
+document.querySelectorAll('[data-detail-mode]').forEach(button=>button.addEventListener('click',()=>{
+  const mode=button.dataset.detailMode;
+  if(mode!==detailMode||activeDetail)return refreshSelection(mode);
 }));
 document.querySelectorAll('[data-model-mode]').forEach(button=>button.addEventListener('click',()=>{
   const mode=button.dataset.modelMode;
-  if(mode===modelMode)return;
+  if(mode===modelMode||activeQuery)return;
+  viewVersion++;
   setModelMode(mode);
   if(snapshot)renderDetailView();
   else applyColumnVisibility();
@@ -448,7 +503,6 @@ tabs.forEach((tab,i)=>{
     $('chart').setAttribute('aria-labelledby',tab.id);
     if(ranking!=='channel_flow')window.CockpitChannelFlow?.hide();
     if(snapshot){
-      if(ranking==='channel_flow'&&$('submit').disabled){$('chart').textContent='正在查询…';return;}
       return renderRanking(snapshot.rows.filter(row=>Number(row.request_count)>0));
     }
   });
@@ -462,48 +516,55 @@ tabs.forEach((tab,i)=>{
   });
 });
 async function query(event,range){
-  event?.preventDefault();if(!Scope.current||$('submit').disabled)return;
-  const ticket=Scope.epoch,includeFailures=failureMode();
-  window.CockpitChannelFlow?.reset();
-  if(ranking==='channel_flow'){$('chart').replaceChildren();$('chart').textContent='正在查询…';}
-  $('submit').disabled=true;document.querySelectorAll('[data-preset]').forEach(b=>b.disabled=true);
-  $('column-failure-requests').disabled=true;
-  $('export').disabled=true;$('status').className='';$('status').textContent='正在查询…';
+  event?.preventDefault();if(!Scope.current)return;
+  const includeFailures=failureMode();
   const params=new URLSearchParams(range||{start:$('start').value,end:$('end').value});
   if(includeFailures)params.set('include_failures','1');
+  const key=params.toString();
+  if(activeQuery?.key===key)return;
+  activeQuery?.cancel();
+  if(activeDetail){activeDetail.cancel();activeDetail=null;restoreRemote();}
+  const current=activeQuery={...job(),key},choice=remoteChoice(),mode=detailMode;
+  const valid=()=>activeQuery===current&&Scope.epoch===current.epoch;
+  $('detail-panel').inert=true;
+  $('query').setAttribute('aria-busy','true');
+  $('column-failure-requests').disabled=true;
+  updateExports();$('status').className='';$('status').textContent='正在查询…';
   try{
-    const report=Scope.request('/cockpit/api/statistics/usage?'+params+'&details=lazy');
-    const tokens=fetchOptions('tokens',params),groups=fetchOptions('groups',params);
-    const response=await report;
-    if(!response.ok){let msg='查询失败，请重试';try{msg=(await response.json()).error||msg;}catch{}throw new Error(msg);}
-    const result=await response.json();Scope.guard(ticket);
-    // An active filter must be reconciled before displaying a different
-    // interval. Never silently replace a filtered table with unfiltered data.
-    const selected=selectedFilterValues('token').size||selectedFilterValues('group').size;
-    if(selected){
-      const [tokenRows,groupRows]=await Promise.all([tokens,groups]);
-      Scope.guard(ticket);
-      if(!tokenRows||!groupRows)throw new Error('筛选项加载失败，请重新查询。');
-      populateTokenFilter(tokenRows);populateGroupFilter(groupRows);
-    }
-    snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;filteredSelectionSnapshot=null;
-    if(!selected){
-      attachOptions('token',tokens,populateTokenFilter,result,ticket);
-      attachOptions('group',groups,populateGroupFilter,result,ticket);
-    }
-    const userNames=[...new Set(snapshot.rows.map(r=>r.username))].sort();
-    const displayNames=new Map(snapshot.rows.map(r=>[r.username,r.display_name]));
-    populateFilter('user','全部用户',userNames,name=>displayNames.get(name)?`${name}（${displayNames.get(name)}）`:name);
-    populateFilter('model','全部模型',[...new Set(snapshot.rows.map(r=>r.model_name))].sort(),name=>name);
-    if(selectedFilterValues('token').size||selectedFilterValues('group').size)await loadFilteredSelection();
-    else if(detailMode==='token')await loadTokenDetails();
-    Scope.guard(ticket);$('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';render();$('export').disabled=currency.rate===null;
+    const report=readReport('',new URLSearchParams(key+'&details=lazy'),{signal:current.signal},'查询失败，请重试');
+    const tokens=fetchOptions('tokens',params,current.signal),groups=fetchOptions('groups',params,current.signal);
+    const result=await report;
+    if(!valid())return;
+    if(!result.totals||!result.updated_at)throw new Error('报表不完整，请重新查询。');
+    // Do not publish any part of the new interval until every required read
+    // succeeded. Optional pickers can finish later without blocking totals.
+    const [part,tokenRows,groupRows]=await Promise.all([
+      detailPart(result,includeFailures,mode,choice,current.signal),
+      choice.token.length?tokens:null,choice.group.length?groups:null
+    ]);
+    if(!valid())return;
+    if((choice.token.length&&!tokenRows)||(choice.group.length&&!groupRows))throw new Error('筛选项加载失败，请重新查询。');
+    snapshot=result;snapshotIncludesFailures=includeFailures;tokenSnapshot=null;
+    commitDetail(mode,choice,part);
+    if(tokenRows)populateTokenFilter(tokenRows);else attachOptions('token',tokens,populateTokenFilter,result);
+    if(groupRows)populateGroupFilter(groupRows);else attachOptions('group',groups,populateGroupFilter,result);
+    populateLocalFilters(result.rows);
+    $('updated').textContent='更新于 '+snapshot.updated_at.replace('T',' ').slice(0,19)+' 北京时间';
+    window.CockpitChannelFlow?.reset();render();
   }catch(error){
-    if(ticket!==Scope.epoch)return;
-    if(snapshot){$('column-failure-requests').checked=snapshotIncludesFailures;saveVisibleColumns();render();$('export').disabled=currency.rate===null;}
-    $('status').className='error';$('status').textContent=error.message;
+    if(!valid())return;
+    current.cancel();
+    if(snapshot){
+      $('column-failure-requests').checked=snapshotIncludesFailures;saveVisibleColumns();applyColumnVisibility();
+    }
+    $('status').className='error';
+    $('status').textContent=error.message+(snapshot?' 仍显示 '+snapshot.start.replace('T',' ')+' 至 '+snapshot.end.replace('T',' ')+' 的结果。':'');
+  }finally{
+    if(valid()){
+      activeQuery=null;$('detail-panel').inert=false;
+      $('query').setAttribute('aria-busy','false');$('column-failure-requests').disabled=false;updateExports();
+    }
   }
-  finally{if(ticket===Scope.epoch){$('submit').disabled=false;$('column-failure-requests').disabled=false;document.querySelectorAll('[data-preset]').forEach(b=>b.disabled=false);}}
 }
 document.querySelectorAll('[data-preset]').forEach(button=>button.addEventListener('click',()=>{
   const range=presetRange(button.dataset.preset);$('start').value=range.start;$('end').value=range.end;
@@ -522,21 +583,49 @@ document.querySelectorAll('[data-column-toggle]').forEach(input=>input.addEventL
   return columnSelectionChanged();
 }));
 $('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged();});
-$('export').addEventListener('click',async()=>{if(!snapshot)return;try{await window.CockpitAuth?.ensure();if(snapshot)window.location.assign(Scope.url('/cockpit/api/statistics/export?'+new URLSearchParams({start:snapshot.start,end:snapshot.end})));}catch(error){$('status').className='error';$('status').textContent=error.message;}});
+async function downloadReport(filtered){
+  if(!snapshot||activeQuery||currency.rate===null||(filtered&&activeDetail))return;
+  const version=viewVersion,epoch=Scope.epoch;
+  const valid=()=>version===viewVersion&&epoch===Scope.epoch&&!activeQuery&&(!filtered||!activeDetail);
+  const params=reportParams(snapshot);
+  params.set('export_scope','ledger');
+  const request=filtered?selectionRequest(params,appliedChoice,detailMode,true):{params,options:{}};
+  const url=Scope.url('/cockpit/api/statistics/export?'+request.params);
+  try{
+    await window.CockpitAuth?.ensure();
+    if(!valid())return;
+    if(!request.options.body){window.location.assign(url);return;}
+    const response=await fetch(url,request.options);
+    if(!response.ok||!response.headers.get('Content-Type')?.includes('spreadsheetml'))throw new Error('明细导出失败，请检查筛选项。');
+    const blob=await response.blob();
+    if(!valid())return;
+    const link=document.createElement('a');
+    link.download='usage_'+Scope.current.id+'_'+snapshot.start.slice(0,10)+'_筛选明细_RMB.xlsx';
+    link.href=URL.createObjectURL(blob);link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+  }catch(error){if(valid()){$('status').className='error';$('status').textContent=error.message;}}
+}
+$('export').addEventListener('click',()=>downloadReport(false));
+$('export-filtered').addEventListener('click',()=>downloadReport(true));
 loadVisibleColumns();applyColumnVisibility();
 // Reset every ledger-dependent view before starting requests for the next ledger.
 window.addEventListener('scopechange',()=>{
+  activeQuery?.cancel();activeDetail?.cancel();activeQuery=activeDetail=null;
+  appliedChoice={token:[],group:[]};viewVersion++;
+  window.CockpitChannelFlow?.reset();
   hideMoneyTooltip();
   detailAmounts.clear();delete $('amount').dataset.usd;
   snapshot=null;snapshotIncludesFailures=false;tokenSnapshot=null;filteredSelectionSnapshot=null;
-  for(const key of ['user','model','token','group'])populateFilter(key,{user:'全部用户',model:'全部模型',token:'全部令牌',group:'全部分组'}[key],[],x=>x);
+  for(const key of Object.keys(filterTitle)){
+    $(key+'-options').replaceChildren();populateFilter(key,filterTitle[key],[],x=>x);
+  }
+  $('usage-exchange-rate').textContent='';
   for(const id of ['rows','totals','chart'])$(id).replaceChildren();
   document.querySelectorAll('.metrics strong').forEach(el=>el.textContent='—');
-  $('updated').textContent='北京时间';$('export').disabled=true;$('submit').disabled=false;
+  $('updated').textContent='北京时间';updateExports();
   document.querySelectorAll('[data-detail-mode]').forEach(el=>el.disabled=false);
   query();
 });
-$('export').disabled=true;
+updateExports();
 // A deferred script already has a complete DOM. Start the ledger read now;
 // scopechange is dispatched asynchronously after the remaining handlers bind.
 if(document.readyState==='interactive'||document.readyState==='complete')Scope.init();

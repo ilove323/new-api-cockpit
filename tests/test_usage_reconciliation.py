@@ -248,3 +248,113 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(
             [row["user_id"] for row in r.json["rankings"]["user_tokens"]], [1]
         )
+
+    def test_export_range_vs_multi_selection_and_split_modes(self):
+        from io import BytesIO
+
+        self.add(1, name="=not a formula")
+        self.add(2, model="other", name="=not a formula")
+        self.add(3, user=2, token=9)
+        self.add(4, user=3, token=10)
+        self.add(5, kind=5, quota=123456789)
+        self.add(6, model="not selected", name="=not a formula")
+        self.add(7, token=11)
+        self.add(8, name="=not a formula")
+        self.add(9, user=1, token=7, channel=2, name="=not a formula")
+        self.add(10, user=None, username=None, model=None, token=None, other="not json")
+        with self.connect() as conn:
+            conn.execute("""UPDATE logs SET "group"='other' WHERE id=8;
+                            UPDATE logs SET "group"='' WHERE id=3;
+                            UPDATE logs SET quota=0 WHERE id=3""")
+        client = app.test_client()
+        url = f"/cockpit/api/statistics/export?start={DAY}&end={DAY}&scope_id=7&currency=USD&include_failures=1"
+        auth = session_auth("test_admin")
+
+        def workbook(suffix, body=None):
+            with (
+                patch(
+                    "new_api_cockpit.app.scope_context",
+                    return_value=dict(id=7, kind="tag", tag_value="one"),
+                ),
+                patch(
+                    "new_api_cockpit.app.report_scope_kwargs",
+                    return_value={"channel_ids": [1]},
+                ),
+            ):
+                if body:
+                    res = client.post(
+                        url + suffix,
+                        auth=auth,
+                        json=body,
+                        headers={"X-Statistics-Request": "1"},
+                    )
+                else:
+                    res = client.get(url + suffix, auth=auth)
+            self.assertEqual(res.status_code, 200, res.json if res.is_json else None)
+            book = load_workbook(BytesIO(res.data))
+            res.close()
+            return book
+
+        def total(sheet):
+            return sum(sheet.cell(i, 16).value for i in range(3, sheet.max_row))
+
+        full = workbook("&export_scope=ledger")
+        self.assertEqual(full.active.max_column, 16)
+        self.assertIn("整个账本区间", full.active["C1"].value)
+        self.assertEqual(total(full.active), 49)
+        mode = "&export_scope=filtered&by_token=1"
+        filters = "&user_id=1&user_id=2&token_id=7&token_id=9&token_id=10&model=model&model=other&group=group&group="
+        filtered = workbook(mode + filters)
+        sheet = filtered.active
+        self.assertEqual(total(sheet), 14)
+        self.assertIn("筛选明细", sheet["C1"].value)
+        self.assertIn("读取于", sheet["C1"].value)
+        self.assertEqual(
+            [sheet.cell(i, 17).value for i in range(3, sheet.max_row)], [7, 7, 9]
+        )
+        self.assertEqual(sheet["R3"].value, "=not a formula")
+        self.assertEqual(sheet["R3"].data_type, "s")
+        self.assertEqual(sheet["L3"].value, 14)
+        self.assertEqual(sheet["P5"].value, 0)
+        self.assertNotIn("失败请求", list(sheet.values)[1])
+        body = dict(
+            user_id=["2", "1"],
+            model=["model", "other"],
+            group=["", "group"],
+            token_id=["7", "9", "10"],
+        )
+        summary = workbook(mode + "&model_mode=summary", body)
+        self.assertEqual(total(summary.active), 14)
+        self.assertEqual(summary.active.max_row, 5)
+        self.assertEqual(summary.active["C3"].value, 2)
+        self.assertIsNone(summary.active["L3"].value)
+        self.assertEqual(summary["模型消费"].max_row, 5)
+        self.assertEqual(summary["用户消费"]["D3"].value, 14)
+        missing = workbook(mode + "&missing_user=1&missing_model=1&missing_token=1")
+        self.assertEqual(total(missing.active), 7)
+        self.assertIsNone(missing.active["Q3"].value)
+        self.assertIsNone(missing.active["I4"].value)
+        # Never silently widen a malformed selection, or accept a body scope.
+        for suffix in (
+            "&export_scope=filtered&user_id=-1",
+            "&export_scope=filtered&token_id=99999999999999999999",
+            "&export_scope=ledger&model=other",
+            "&export_scope=undefined",
+            "&export_scope=filtered&by_token=2",
+        ):
+            self.assertEqual(client.get(url + suffix, auth=auth).status_code, 400)
+        for body in (
+            {"scope_id": ["1"]},
+            {"model": []},
+            {"user_id": [1]},
+            {"group": "x"},
+        ):
+            self.assertEqual(
+                client.post(
+                    url + mode,
+                    json=body,
+                    auth=auth,
+                    headers={"X-Statistics-Request": "1"},
+                ).status_code,
+                400,
+            )

@@ -24,7 +24,7 @@
   {% include "partials/sidebar.html" %}
   <main class="statistics-page">
     <section class="page-panel" aria-labelledby="statistics-title">
-    <div class="page-heading"><h1 id="statistics-title">用量统计</h1><div class="page-actions"><button id="export" class="button-small" type="button" disabled>{{ icon('download') }}导出 Excel（RMB）</button></div></div>
+    <div class="page-heading"><h1 id="statistics-title">用量统计</h1><div class="page-actions"><button id="export" class="button-small" type="button" disabled>{{ icon('download') }}导出整个账本区间（RMB）</button></div></div>
     <nav id="scope-tabs" class="scope-tabs" role="tablist" aria-label="上游账本"></nav>
     <p id="scope-status" role="status">正在读取账本…</p>
     <form id="query">
@@ -74,7 +74,7 @@
       </div>
       <div id="chart" role="tabpanel" aria-labelledby="tab-model"></div>
     </section>
-    <section class="page-panel"><div class="table-heading"><div class="detail-title"><h2>用户模型明细</h2><div class="detail-mode" role="group" aria-label="令牌展示方式">
+    <section class="page-panel" id="detail-panel"><div class="table-heading"><div class="detail-title"><h2>用户模型明细</h2><button id="export-filtered" class="button-small" type="button" disabled title="按当前筛选和汇总方式导出全部匹配的消费记录">{{ icon('download') }}导出筛选明细（RMB）</button><div class="detail-mode" role="group" aria-label="令牌展示方式">
       <button type="button" data-detail-mode="summary" aria-pressed="true">令牌汇总</button><button type="button" data-detail-mode="token" aria-pressed="false">分令牌</button>
     </div><div class="detail-mode" role="group" aria-label="模型展示方式">
       <button type="button" data-model-mode="summary" aria-pressed="false">模型汇总</button><button type="button" data-model-mode="model" aria-pressed="true">分模型</button>
@@ -119,6 +119,7 @@
         <button id="show-all-columns" type="button">全部显示</button>
       </div></details>
     </div></div>
+      <p class="usage-currency-note">筛选仅影响明细。两种 Excel 均按已查询时段重新读取消费记录，不含失败请求。</p>
       <p id="usage-exchange-rate" class="usage-currency-note" role="status"></p>
       <div class="table-wrap" tabindex="0" aria-label="用户模型用量表，可横向滚动">
         <table id="usage-table"><thead><tr><th data-column="username">用户名</th><th data-token-column hidden>令牌</th><th data-column="request_count">消费请求数</th><th data-column="model_name">模型</th><th data-column="tier_name">档位</th><th data-column="total_tokens">总 Token</th><th data-column="input_tokens">输入 Token</th><th data-column="output_tokens">输出 Token</th><th data-column="cache_read_tokens">缓存读取 Token</th><th data-column="cache_write_tokens">缓存写入 Token</th><th data-column="group_ratio">倍率</th><th data-column="input_price">输入价格</th><th data-column="output_price">输出价格</th><th data-column="cache_price">缓存读价格</th><th data-column="write_price">缓存写价格</th><th data-column="amount">消费金额</th><th data-column="cache_hit_rate" hidden>缓存命中率</th><th data-column="amount_per_million" hidden>每百万 Token 金额</th><th data-column="failure_requests" hidden>失败请求</th><th data-column="logs">日志</th></tr></thead><tbody id="rows"></tbody><tfoot id="totals"></tfoot></table>

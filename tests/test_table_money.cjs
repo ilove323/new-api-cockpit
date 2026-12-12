@@ -239,9 +239,9 @@ test('failure column uses explicit flags on all queries and displayed dates, pre
   assert.equal(h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='failure_requests').textContent,'429 3次\n502 1次');
   for(const [id,value] of Object.entries(metrics))assert.equal(h.elements.get(id).textContent,value,id);
   assert.equal(h.elements.get('chart').children.length,charts);
-  await h.run("setDetailMode('token');loadTokenDetails()");
-  for(const [id,value] of [['user','tester'],['model','gpt'],['token','1'],['group','default']])h.select(id,value);
-  await h.run("loadFilteredSelection()");h.run("setModelMode('summary');renderDetails()");
+  await h.run("refreshSelection('token')");
+  for(const [id,value] of [['user','1'],['model','model:gpt'],['token','1'],['group','default']])h.select(id,value);
+  await h.run("refreshSelection()");h.run("setModelMode('summary');renderDetails()");
   const requests=h.requests.slice(before);
   for(const path of ['/usage','/usage/tokens','/usage/groups','/usage/by-token','/usage/by-selection'])assert.ok(requests.some(url=>new URL(url,'https://fixture.invalid').pathname.endsWith(path)),path);
   for(const url of requests){const params=new URL(url,'https://fixture.invalid').searchParams;
@@ -251,7 +251,7 @@ test('failure column uses explicit flags on all queries and displayed dates, pre
   assert.equal(h.headers.get('failure_requests').hidden,true);assert.equal(toggle.disabled,false);
   assert.ok(h.requests.slice(off).every(url=>!url.includes('include_failures')));
   assert.equal(h.run('detailMode'),'token');assert.equal(h.run('modelMode'),'summary');
-  for(const [id,value] of [['user','tester'],['model','gpt'],['token','1'],['group','default']])assert.equal(h.run(`selectedFilterValues('${id}').has('${value}')`),true);
+  for(const [id,value] of [['user','1'],['model','model:gpt'],['token','1'],['group','default']])assert.equal(h.run(`selectedFilterValues('${id}').has('${value}')`),true);
   assert.equal(h.elements.get('rows').children.length,1);
   assert.equal(h.run('snapshot.start'),start);assert.equal(h.elements.get('start').value,'2026-10-01T00:00:00');
   await h.elements.get('export').fire('click');assert.ok(!h.context.exportURL.includes('include_failures'));
@@ -269,13 +269,13 @@ test('failed diagnostic reload restores the prior column selection and data',asy
   h.respond(()=>({ok:false,json:async()=>({error:'fixture failure'})}));
   const toggle=h.columns.get('failure_requests');toggle.checked=true;await toggle.fire('change');
   assert.equal(toggle.checked,false);assert.equal(toggle.disabled,false);assert.equal(h.headers.get('failure_requests').hidden,true);
-  assert.equal(h.elements.get('status').textContent,'fixture failure');
+  assert.match(h.elements.get('status').textContent,/fixture failure.*仍显示 2026-09/);
   assert.equal(h.run('snapshot.rows[0].amount'),row.amount);
 });
 test('a delayed token response cannot overwrite the same-date snapshot after failure column changes',async()=>{
   const h=harness();await h.run('query()');let release;
   h.respond(url=>url.includes('/by-token?')?{ok:true,json:()=>new Promise(resolve=>{release=resolve;})}:h.defaultResponse(url));
-  const pending=h.run('loadTokenDetails()');for(let i=0;i<5;i++)await Promise.resolve();assert.equal(typeof release,'function');
+  const pending=h.run("refreshSelection('token')");for(let i=0;i<5;i++)await Promise.resolve();assert.equal(typeof release,'function');
   const toggle=h.columns.get('failure_requests');toggle.checked=true;await toggle.fire('change');
   release({rows:[{...row,username:'stale'}]});await pending;
   assert.equal(h.run('tokenSnapshot'),null);
@@ -476,4 +476,71 @@ test('same name does not pool different owners; anonymous and free consumption s
   await h.context.document.querySelectorAll('[data-ranking]').find(b=>b.dataset.ranking==='user_amount').fire('click');
   assert.deepEqual(lines(),[['1. tester（ID 1）','5'],['2. tester（ID 2）','1'],['3. 未知用户（ID 3）','0']]);
   assert.equal(h.elements.get('counts').textContent,'3 / 3');
+});
+
+test('last successful report owns cards, rows, logs and both RMB download ranges, even after a slow request',async()=>{
+  const h=harness(),el=id=>h.elements.get(id);
+  await h.run('query()');
+  let release;
+  h.respond(url=>{
+    const response=h.defaultResponse(url);
+    const p=new URL(url,'https://fixture.invalid').searchParams;
+    if(!url.includes('/usage?'))return response;
+    if(p.get('start').startsWith('2026-10'))return new Promise(resolve=>{release=()=>resolve(response);});
+    return {ok:true,json:async()=>({...await response.json(),rows:[{...row,amount:555}]})};
+  });
+  el('start').value='2026-10-01T00:00:00';el('end').value='2026-10-31T23:59:59';
+  const slow=h.run('query()');
+  el('start').value='2026-11-01T00:00:00';el('end').value='2026-11-30T23:59:59';
+  await h.run('query()');release();await slow;
+  h.select('user','1');h.select('model','model:gpt');h.run('renderDetailView()');
+  h.respond(()=>({ok:false,json:async()=>({error:'offline'})}));
+  el('start').value='2026-12-01T00:00:00';el('end').value='2026-12-06T23:59:59';
+  await h.run('query()');
+  assert.match(el('status').textContent,/仍显示 2026-11/);
+  assert.equal(el('amount').textContent,'¥ 555');
+  const cells=el('rows').children[0].children;
+  assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'555');
+  assert.equal(new URL(cells.at(-1).children[0].href,'https://fixture.invalid').searchParams.get('startTime'),String(Date.parse('2026-11-01T00:00:00+08:00')));
+  for(const id of ['export','export-filtered']){
+    await el(id).fire('click');
+    const params=new URL(h.context.exportURL,'https://fixture.invalid').searchParams;
+    assert.equal(params.get('start'),'2026-11-01T00:00:00');assert.equal(params.get('end'),'2026-11-30T23:59:59');
+    assert.equal(params.get('export_scope'),id==='export'?'ledger':'filtered');
+    assert.deepEqual(params.getAll('user_id'),id==='export'?[]:['1']);
+    assert.deepEqual(params.getAll('model'),id==='export'?[]:['gpt']);
+    assert.equal(params.has('currency'),false);
+  }
+});
+
+test('a failed dependent query cannot publish a new month; clearing the last filter loads split data once',async()=>{
+  const h=harness(),el=id=>h.elements.get(id);
+  await h.run('query()');
+  h.select('group','default');await h.run('refreshSelection()');
+  const split=h.context.document.querySelectorAll('[data-detail-mode]').find(b=>b.dataset.detailMode==='token');
+  await split.fire('click');assert.equal(h.requests.filter(url=>url.includes('/by-token?')).length,0);
+  h.respond(url=>url.includes('/by-selection?')?{ok:false,json:async()=>({error:'超时'})}:h.defaultResponse(url));
+  el('start').value='2026-10-01T00:00:00';el('end').value='2026-10-31T23:59:59';
+  await h.run('query()');
+  assert.match(el('status').textContent,/超时.*仍显示 2026-09/);
+  await el('export-filtered').fire('click');
+  const p=new URL(h.context.exportURL,'https://fixture.invalid').searchParams;
+  assert.equal(p.get('by_token'),'1');assert.equal(p.get('group'),'default');assert.match(p.get('start'),/^2026-09/);
+  h.select('token','1');await h.run('refreshSelection()');
+  assert.equal(el('token-options').querySelectorAll('input:checked').length,0,'failed new filter is rolled back');
+  const all=el('group-options').children.find(n=>n.tag==='button');
+  await all.fire('click');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.requests.filter(url=>url.includes('/by-token?')).length,1);
+  assert.equal(el('rows').children[0].children.find(c=>c.className==='token-name').textContent,'key');
+  await el('export-filtered').fire('click');
+  assert.equal(new URL(h.context.exportURL,'https://fixture.invalid').searchParams.has('group'),false);
+});
+
+test('an export interrupted by ledger change or another session never uses a new ledger with old rows',async()=>{
+  const h=harness();await h.run('query()');
+  let next;
+  h.context.window.CockpitAuth={ensure:()=>new Promise(resolve=>{next=resolve;})};
+  const pending=h.elements.get('export-filtered').fire('click');
+  h.context.Scope.epoch++;h.context.Scope.current={id:33};next();await pending;
+  assert.equal(h.context.exportURL,undefined);
 });

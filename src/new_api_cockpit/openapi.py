@@ -189,6 +189,46 @@ USER_MODEL = [
 ]
 
 
+DETAIL_MODE = [
+    query(
+        "missing_token", choice("1"), "同时选择令牌 ID 为 NULL 的日志（与 0 不同）。"
+    ),
+    query("by_token", choice("1"), "过滤后按令牌拆行。"),
+]
+TOKEN_FILTERS = [
+    query("token_id", array(integer(), maxItems=500), "重复参数，按令牌 ID 筛选。"),
+    query(
+        "group", array(text(maxLength=128), maxItems=500), "重复参数；空值匹配空分组。"
+    ),
+]
+EXPORT_MODE = [
+    query("export_scope", choice("ledger", "filtered"), "整个账本区间或筛选明细。"),
+    query(
+        "model_mode",
+        choice("summary", "model"),
+        "筛选明细按模型汇总或分模型，默认分模型。",
+    ),
+    query(
+        "missing_user", choice("1"), "同时选择无用户 ID 且用户名为 NULL 的历史记录。"
+    ),
+    query("missing_model", choice("1"), "同时选择模型名为 NULL 的历史记录。"),
+]
+EXPORT_FILTERS = [
+    query("user_id", array(integer(), maxItems=500), "重复参数，按用户 ID 筛选。"),
+    query(
+        "unowned_user",
+        array(text(maxLength=256), maxItems=500),
+        "无用户 ID 时精确匹配日志名。",
+    ),
+    query(
+        "model",
+        array(text(maxLength=512), maxItems=500),
+        "筛选明细可多选；不指定范围时只接受单一模型。",
+    ),
+    *TOKEN_FILTERS,
+]
+
+
 def ledger_amounts(*keys):
     amounts = obj({key: {"type": ["string", "null"]} for key in keys})
     return obj(
@@ -278,12 +318,12 @@ SCHEMAS = {
     ),
     "UsageRow": obj(
         {
-            "user_id": integer(),
-            "username": text(),
+            "user_id": NULL_COUNT,
+            "username": {"type": ["string", "null"]},
             "display_name": text(),
-            "model_name": text(),
+            "model_name": {"type": ["string", "null"]},
             "tier_name": text(),
-            "token_id": integer(),
+            "token_id": NULL_COUNT,
             "token_name": text(),
             "request_count": integer(),
             **{
@@ -1335,7 +1375,7 @@ def document():
             "列出区间令牌选项",
             obj(
                 {
-                    "rows": array(obj({"token_id": integer(), "token_name": text()})),
+                    "rows": array(obj({"token_id": NULL_COUNT, "token_name": text()})),
                     "scope": ref("Scope"),
                     "start": text(),
                     "end": text(),
@@ -1362,19 +1402,7 @@ def document():
             "/by-selection",
             "按令牌或日志分组筛选",
             ref("Usage"),
-            [
-                query(
-                    "token_id",
-                    array(integer(), maxItems=500),
-                    "重复参数；0 为历史无有效令牌 ID。",
-                ),
-                query(
-                    "group",
-                    array(text(maxLength=128), maxItems=500),
-                    "重复参数；空值匹配空分组。",
-                ),
-                query("by_token", choice("1"), "过滤后按令牌拆行。"),
-            ],
+            [*TOKEN_FILTERS, *DETAIL_MODE],
             DIAGNOSTICS,
         ),
     ):
@@ -1459,8 +1487,15 @@ def document():
             "下载消费 Excel",
             "用量统计",
             text(format="binary"),
-            params=[*DATES, SCOPE, *USER_MODEL],
-            description="返回仅 RMB 的 XLSX 附件；独立实时查询，四类单价和所有金额按本次站点 USDExchangeRate 换算并注明汇率，不跟随网页 USD 切换。无效汇率返回 400。不支持令牌/分组筛选、分令牌或失败次数导出。",
+            params=[
+                *DATES,
+                SCOPE,
+                USER_MODEL[0],
+                *EXPORT_MODE,
+                *EXPORT_FILTERS,
+                *DETAIL_MODE,
+            ],
+            description="返回仅 RMB 的 XLSX 附件；独立实时查询，四类单价和所有金额按本次站点 USDExchangeRate 换算并注明汇率，不跟随网页 USD 切换。无效汇率返回 400。ledger 不带筛选；filtered 可按用户 ID、模型、令牌和分组取交集，同类多选取并集。省略范围保留原单用户/模型查询。均不导出失败记录。",
         ),
         operation(
             "GET",
@@ -2505,18 +2540,53 @@ def document():
                     },
                 }
             }
+    for path, title, schema, filters, extra in (
+        (
+            "usage/by-selection",
+            "按令牌或分组筛选（长名单）",
+            ref("Usage"),
+            TOKEN_FILTERS,
+            DIAGNOSTICS,
+        ),
+        (
+            "export",
+            "下载筛选明细 Excel（长名单）",
+            text(format="binary"),
+            EXPORT_FILTERS,
+            EXPORT_MODE,
+        ),
+    ):
+        ops.append(
+            operation(
+                "POST",
+                "/cockpit/api/statistics/" + path,
+                title,
+                "用量统计",
+                schema,
+                params=[*DATES, SCOPE, *DETAIL_MODE, *extra],
+                body=obj(
+                    {
+                        item["name"]: array(text(), minItems=1, maxItems=500)
+                        for item in filters
+                    }
+                ),
+                description="与同路径 GET 含义相同；多选项全部放在 JSON 请求体中，ID 也用字符串。导出需指定 export_scope=filtered。至少传一个非空列表。",
+                header=stat,
+                testable=False,
+            )
+        )
     ops.extend(studio_ops)
     from .features.chat.openapi import paths as chat_paths
 
     paths = chat_paths()
     for path, method, spec in ops:
         paths.setdefault(path, {})[method] = spec
-    export_response = paths["/cockpit/api/statistics/export"]["get"]["responses"]["200"]
-    export_response["content"] = {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
-            "schema": text(format="binary")
+    for spec in paths["/cockpit/api/statistics/export"].values():
+        spec["responses"]["200"]["content"] = {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": text(format="binary")
+            }
         }
-    }
     paths["/cockpit/api/intelligence/preview"]["post"]["responses"]["200"][
         "content"
     ] = {"text/html": {"schema": text()}}
