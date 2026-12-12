@@ -229,8 +229,9 @@ function optionalCells(tr,row){
   cell(tr,lines.length?lines.join('\n'):'—','failure-requests','failure_requests');
 }
 function sumRows(data) {
-  const total={amount:0,request_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,0]))};
+  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,0]))};
   data.forEach(r=>{
+    total.metadata_error_count+=Number(r.metadata_error_count||0);
     total.amount=currency.addAmounts(total.amount,r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
     tokenFields.forEach(k=>total[k]=total[k]===null||r[k]===null?null:total[k]+Number(r[k]));
     for(const [code,count] of Object.entries(r.failure_codes||{}))total.failure_codes[code]=(total.failure_codes[code]||0)+Number(count);
@@ -279,11 +280,9 @@ function showDetailPage(index){
     }
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
     cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name||(modelMode==='summary'?'':'未知模型'),'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
-    const unsplit=r.pricing_mode==='expression'&&!(r.pricing_buckets||r.has_pricing_buckets||r.price_tiers?.length||r.price_tier_count);
     for(const key of numericDetailColumns){
       if(priceFields.includes(key)){
-        if(unsplit)cell(tr,'无法拆分','price-breakdown',key);
-        else moneyCell(tr,key,r[key],'price-breakdown');
+        moneyCell(tr,key,r[key],'price-breakdown');
       }else if(key==='amount'){
         bindMoneyTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
       }else cell(tr,number(r[key],tokenFields.includes(key)?0:6),'',key);
@@ -329,10 +328,10 @@ function updateReportStatus(rows=selectedRows()){
   const label=modelMode==='summary'?(detailMode==='token'?'用户令牌汇总':'用户汇总'):(detailMode==='token'?'用户令牌模型汇总':'用户模型汇总');
   $('status').className='';
   $('status').textContent=`${snapshot.start.replace('T',' ')} 至 ${snapshot.end.replace('T',' ')} · ${rows.length} 条${label}`;
-  if(snapshot.rows.some(r=>r.metadata_error_count))$('status').textContent+=' · 部分日志元数据损坏：金额保留，无法确认的用量显示为 —';
-  if(modelMode==='model'&&snapshot.rows.some(r=>(r.pricing_buckets||r.has_pricing_buckets)&&r.input_price===null))$('status').textContent+=' · 部分请求的历史价格无法还原，显示为 —';
-  else if(modelMode==='model'&&snapshot.rows.some(r=>!(r.pricing_buckets||r.has_pricing_buckets)&&r.pricing_mode==='expression'&&!(r.price_tiers?.length||r.price_tier_count)))$('status').textContent+=' · 部分表达式无法拆分价格';
-  else if(modelMode==='model'&&snapshot.rows.some(r=>!(r.pricing_buckets||r.has_pricing_buckets)&&r.pricing_mode!=='expression'&&r.pricing_mode!=='unknown'&&priceFields.some(k=>r[k]===null)))$('status').textContent+=' · 部分当前价格未配置，显示为 —';
+  if(rows.some(r=>r.metadata_error_count))$('status').textContent+=' · 部分日志元数据损坏：金额保留，无法确认的用量显示为 —';
+  if(modelMode==='model'&&rows.some(r=>r.request_count>0&&!r.metadata_error_count&&r.input_price===null)){
+    $('status').textContent+=' · 部分请求没有可核对的历史价格，单价显示为 —';
+  }
 }
 function renderDetailView(){
   const rows=selectedRows();
@@ -540,25 +539,11 @@ function rankingsForSelection(data,type){
   }
   return [...users].map(([id,value])=>({username:labels.get(id),[field]:value})).sort((a,b)=>(a[field]===null)-(b[field]===null)||(b[field]||0)-(a[field]||0)||a.username.localeCompare(b.username));
 }
-const tabs=[...document.querySelectorAll('[data-ranking]')];
-tabs.forEach((tab,i)=>{
-  tab.addEventListener('click',()=>{
-    ranking=tab.dataset.ranking;
-    tabs.forEach(t=>{t.setAttribute('aria-selected',String(t===tab));t.tabIndex=t===tab?0:-1;});
-    $('chart').setAttribute('aria-labelledby',tab.id);
-    if(ranking!=='channel_flow')window.CockpitChannelFlow?.hide();
-    if(snapshot){
-      return renderRanking(snapshot.rows.filter(row=>Number(row.request_count)>0));
-    }
-  });
-  tab.addEventListener('keydown',event=>{
-    let target;
-    if(event.key==='ArrowRight')target=tabs[(i+1)%tabs.length];
-    if(event.key==='ArrowLeft')target=tabs[(i+tabs.length-1)%tabs.length];
-    if(event.key==='Home')target=tabs[0];
-    if(event.key==='End')target=tabs[tabs.length-1];
-    if(target){event.preventDefault();target.focus();target.click();}
-  });
+bindTabList(document.querySelectorAll('[data-ranking]'),tab=>{
+  ranking=tab.dataset.ranking;
+  $('chart').setAttribute('aria-labelledby',tab.id);
+  if(ranking!=='channel_flow')window.CockpitChannelFlow?.hide();
+  if(snapshot)return renderRanking(snapshot.rows.filter(row=>Number(row.request_count)>0));
 });
 async function query(event,range){
   event?.preventDefault();if(!Scope.current)return;

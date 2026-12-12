@@ -34,14 +34,6 @@ def _access(user, credential):
     )
 
 
-def token_id(body):
-    return personal_tokens.token_id(body)
-
-
-def token_summary(row, user):
-    return personal_tokens.summary(row, user)
-
-
 def list_tokens(user, credential):
     return {
         "tokens": _provider.list_tokens(_access(user, credential)),
@@ -54,4 +46,8 @@ def reveal_key(user, credential, body):
 
 
 def models(user, credential, body):
-    return {"models": _provider.list_models(_access(user, credential), token_id(body))}
+    return {
+        "models": _provider.list_models(
+            _access(user, credential), personal_tokens.token_id(body)
+        )
+    }

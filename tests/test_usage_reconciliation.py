@@ -30,6 +30,10 @@ RATE = {
 
 
 class PriceBoundaryTest(unittest.TestCase):
+    def test_incomplete_query_template_cannot_broaden_the_selected_scope(self):
+        with self.assertRaises(ValueError):
+            report.scoped_sql("SELECT count(*) FROM logs", [7])
+
     def test_invalid_ratios_are_not_free_or_negative_tariffs(self):
         for field, value in (
             ("model_ratio", "1e9999999"),
@@ -269,6 +273,89 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(Decimal(own["totals"]["amount"]), 3)
         self.assertEqual(own["totals"]["request_count"], 3)
         self.assertIsNone(own["totals"]["total_tokens"])
+
+    def test_one_malformed_row_cannot_make_a_nested_price_stop_other_accounts(self):
+        self.add(1, quota=250000, other={**RATE, "model_ratio": {"unexpected": 1.25}})
+        self.add(2, model="priced", user=2, token=8)
+        for fallback in (False, True):
+            if fallback:
+                self.add(3, model="bad-json", other="{bad", quota=125000)
+            with self.subTest(fallback=fallback):
+                rows = report.load_report(DAY, DAY)
+                by_model = {r["model_name"]: r for r in rows}
+                self.assertEqual(
+                    report.totals(rows)["amount"],
+                    Decimal("1.75" if fallback else "1.5"),
+                )
+                unpriced = by_model["model"]
+                self.assertEqual(unpriced["input_tokens"], 5)
+                self.assertEqual(unpriced["cache_read_tokens"], 3)
+                self.assertIsNone(unpriced["input_price"])
+                self.assertIsNone(unpriced["cost_formula"]["calculated"])
+                self.assertEqual(by_model["priced"]["input_price"], 2)
+                self.assertEqual(by_model["priced"]["amount"], 1)
+
+    def test_failure_codes_only_expose_scalars_in_sql_and_fallback(self):
+        self.add(1, kind=5, other={"status_code": {"internal": 1.25}})
+        self.add(2, kind=5, other={"status_code": "429"})
+        self.add(3, kind=5, other={"status_code": 502})
+        self.add(4, kind=5, other={"status_code": True})
+        self.add(5, kind=5, other={"status_code": 429}, channel=9)
+        for fallback in (False, True):
+            if fallback:
+                self.add(6, kind=5, other="bad")
+            with self.subTest(fallback=fallback):
+                rows = report.load_report(
+                    DAY, DAY, include_failures=True, channel_ids=[1]
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(
+                    rows[0]["failure_codes"],
+                    {"429": 1, "502": 1, "未知": 3 if fallback else 2},
+                )
+                self.assertEqual(report.totals(rows)["request_count"], 0)
+
+    def test_unused_metadata_cannot_erase_valid_tariffs_on_fallback(self):
+        import base64
+
+        expr = base64.b64encode(b'tier("real", p * 4 + c * 20)').decode()
+        malformed = {"unexpected": 1.25}
+        cases = [
+            ("ratio", dict(RATE, matched_tier=malformed), 2, None),
+            (
+                "five-minutes",
+                dict(RATE, cache_creation_ratio_5m=2, cache_creation_ratio=malformed),
+                2,
+                4,
+            ),
+            (
+                "expr",
+                dict(RATE, expr_b64=expr, matched_tier="real", model_ratio=malformed),
+                4,
+                None,
+            ),
+            ("bad-tier", dict(RATE, expr_b64=expr, matched_tier=malformed), None, None),
+            ("bad-expr", dict(RATE, expr_b64=malformed), None, None),
+            (
+                "bad-rate",
+                dict(RATE, cache_creation_ratio_5m=malformed, cache_creation_ratio=3),
+                None,
+                None,
+            ),
+        ]
+        for index, (name, data, _, _) in enumerate(cases, 1):
+            self.add(index, model=name, other=data)
+        for fallback in (False, True):
+            if fallback:
+                self.add(7, model="unrelated", other="incomplete")
+            rows = {r["model_name"]: r for r in report.load_report(DAY, DAY)}
+            for name, _, price, write in cases:
+                with self.subTest(model=name, fallback=fallback):
+                    row = rows[name]
+                    self.assertEqual(
+                        (row["input_price"], row["write_price"]), (price, write)
+                    )
+                    self.assertEqual(row["amount"], 1)
 
     def test_free_request_counts_and_failure_only_does_not_reach_kpis(self):
         self.add(1, quota=0)

@@ -126,6 +126,14 @@ def quota_request(*, confirm=False):
 
 
 NULL_MONEY = {**MONEY, "type": ["string", "null"]}
+NULL_REPORT_MONEY = {**REPORT_MONEY, "type": ["string", "null"]}
+REPORT_PRICES = {
+    key: {
+        **NULL_REPORT_MONEY,
+        "description": "请求发生时的 USD / 百万 Token 单价，无法还原时为 null。",
+    }
+    for key in ("input_price", "output_price", "cache_price", "write_price")
+}
 NULL_COUNT = {"type": ["integer", "null"], "minimum": 0}
 TIME = text("ISO 8601 时间，含时区。", format="date-time")
 ID_LIST = array(integer(1), minItems=1, uniqueItems=True)
@@ -315,6 +323,45 @@ SCHEMAS = {
             },
         }
     ),
+    "UsageFormula": obj(
+        {
+            "mode": choice("historical", "unknown"),
+            "prices": obj(REPORT_PRICES),
+            "matched_tier": BOOL,
+            "buckets": array(
+                obj(
+                    {
+                        "ratio": {"type": ["string", "null"]},
+                        "request_count": integer(),
+                        "actual": REPORT_MONEY,
+                        "calculated": NULL_REPORT_MONEY,
+                        "terms": array(
+                            obj(
+                                {
+                                    "label": text(),
+                                    "tokens": integer(),
+                                    "price": {"type": ["string", "null"]},
+                                    "weighted": {"type": ["string", "null"]},
+                                }
+                            )
+                        ),
+                    }
+                )
+            ),
+            "actual": {
+                **REPORT_MONEY,
+                "description": "unknown 模式保留的日志金额（USD）。",
+            },
+            "calculated": NULL_REPORT_MONEY,
+            "difference": {
+                **NULL_REPORT_MONEY,
+                "description": "实际消费减试算金额（USD），无法完整计算时为 null。",
+            },
+            "metadata_error_count": integer(),
+        },
+        ("mode", "calculated", "difference"),
+        description="行金额取 amount。historical 按请求价格和倍率分桶，实际消费见 buckets[].actual。unknown 不试算。精简列表通过详情接口取得同一份公式。",
+    ),
     "UsageRow": obj(
         {
             "user_id": NULL_COUNT,
@@ -335,15 +382,7 @@ SCHEMAS = {
                     "cache_write_tokens",
                 )
             },
-            **{
-                key: {**REPORT_MONEY, "type": ["string", "null"]}
-                for key in (
-                    "input_price",
-                    "output_price",
-                    "cache_price",
-                    "write_price",
-                )
-            },
+            **REPORT_PRICES,
             "group_ratio": {
                 **NULL_MONEY,
                 "description": "请求日志记录的分组倍率；不同倍率分别成行。",
@@ -354,9 +393,7 @@ SCHEMAS = {
             },
             "failure_count": integer(),
             "failure_codes": {"type": "object", "additionalProperties": integer()},
-            "cost_formula": obj(
-                description="请求价格、倍率及用量的试算公式；lazy 模式通过详情接口取得。"
-            ),
+            "cost_formula": ref("UsageFormula"),
             "report_id": text(format="uuid"),
             "row_id": integer(),
         }
@@ -1462,7 +1499,19 @@ def document():
             "/cockpit/api/statistics/usage/details",
             "读取查询快照的公式详情",
             "用量统计",
-            obj({"rows": array(obj({"row_id": integer(), "detail": obj()}))}),
+            obj(
+                {
+                    "rows": array(
+                        obj(
+                            {
+                                "row_id": integer(),
+                                "ttl_ms": integer(),
+                                "detail": obj({"cost_formula": ref("UsageFormula")}),
+                            }
+                        )
+                    )
+                }
+            ),
             params=[SCOPE],
             body=obj(
                 {

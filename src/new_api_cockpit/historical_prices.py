@@ -12,6 +12,16 @@ from .expression_prices import extract_prices
 
 
 PRICE_FIELDS = ("input_price", "output_price", "cache_price", "write_price")
+EXPRESSION_KEYS = ("expr_b64", "matched_tier")
+RATIO_KEYS = (
+    "model_price",
+    "model_ratio",
+    "completion_ratio",
+    "cache_ratio",
+)
+WRITE_SHORT = "cache_creation_ratio_5m"
+WRITE_DEFAULT = "cache_creation_ratio"
+SNAPSHOT_KEYS = (*EXPRESSION_KEYS, *RATIO_KEYS, WRITE_SHORT, WRITE_DEFAULT)
 USAGE_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -37,6 +47,17 @@ def number(value, *, allow_sentinel=False):
     ):
         return None
     return result if result >= 0 or (allow_sentinel and result == -1) else None
+
+
+def _write_key(snapshot):
+    return WRITE_DEFAULT if snapshot.get(WRITE_SHORT) in (None, "") else WRITE_SHORT
+
+
+def active_keys(snapshot):
+    """A malformed unused field cannot invalidate a separate pricing method."""
+    if snapshot.get("expr_b64") not in (None, ""):
+        return EXPRESSION_KEYS
+    return (*RATIO_KEYS, _write_key(snapshot))
 
 
 def request_prices(snapshot):
@@ -68,9 +89,7 @@ def request_prices(snapshot):
     if model is None or model <= 0 or completion is None or cache is None:
         return None
     base = model * 2
-    raw_write = snapshot.get("cache_creation_ratio_5m")
-    if raw_write in (None, ""):
-        raw_write = snapshot.get("cache_creation_ratio")
+    raw_write = snapshot.get(_write_key(snapshot))
     write = number(raw_write)
     if raw_write not in (None, "") and write is None:
         return None

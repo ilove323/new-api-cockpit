@@ -477,7 +477,6 @@ class ChatStore:
             or state.tail
         ):
             state.storage_state = "corrupt"
-        state.commit_seq = commit["seq"]
         state.unpublished = len(raw) != commit["byte_offset"]
         if identity == self._journal_identity(scope):
             self._cache_read(scope, key, signature, state, raw)
@@ -885,7 +884,6 @@ class ChatStore:
             state.events.append(event)
             state.projection = proposed
             state.offset += len(line)
-            state.commit_seq = state.seq
             if run_id is not None:
                 lease.event_bytes[run_id] += len(line)
             # If projection publication fails, the event is still committed;

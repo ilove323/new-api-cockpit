@@ -133,26 +133,49 @@ class TokenProviderTest(unittest.TestCase):
             return upstream(path, *args, **kwargs)
 
         self.provider.upstream = policy
+
+        def routes():
+            models, groups, _ = self.provider.routed_models(self.access, 7)
+            self.assertEqual([r["id"] for r in models], ["allowed"] if groups else [])
+            return groups
+
         for group in ("海外模型", "default", "GPT", "生图专用"):
             self.row["group"] = group
-            self.assertEqual(self.provider.routing_groups(self.access, 7), [group])
+            self.assertEqual(routes(), [group])
         self.row["group"] = ""
-        self.assertEqual(self.provider.routing_groups(self.access, 7), ["用户默认组"])
+        self.assertEqual(routes(), ["用户默认组"])
         self.row["group"] = "auto"
-        self.assertEqual(
-            self.provider.routing_groups(self.access, 7), ["海外模型", "备用"]
-        )
+        self.assertEqual(routes(), ["海外模型", "备用"])
         self.row["auto_groups"] = None
-        self.assertEqual(
-            self.provider.routing_groups(self.access, 7), ["海外模型", "备用"]
-        )
+        self.assertEqual(routes(), ["海外模型", "备用"])
         self.row["auto_groups"] = ["无权组"]
-        self.assertEqual(self.provider.routing_groups(self.access, 7), [])
+        self.assertEqual(routes(), [])
         self.row["auto_groups"] = ["无权组", "自选", "备用", "海外模型"]
-        self.assertEqual(self.provider.routing_groups(self.access, 7), ["自选", "备用"])
+        self.assertEqual(routes(), ["自选", "备用"])
         self.row["auto_groups"] = []
-        self.assertEqual(self.provider.routing_groups(self.access, 7), [])
+        self.assertEqual(routes(), [])
+        self.assertEqual(self.calls.count("/api/token/7/key"), 1)
+
+    def test_known_empty_policy_never_requests_a_secret_or_model_catalogue(self):
+        self.row.update(model_limits_enabled=True, model_limits=" , ")
+        self.assertEqual(self.provider.list_models(self.access, 7), [])
+        self.assertEqual(self.provider.routed_models(self.access, 7)[0], [])
+        self.row.update(group="auto", model_limits="allowed")
+        original = self.provider.upstream
+
+        def empty(path, *args, **kwargs):
+            if path == "/api/token/auto-groups":
+                return {"data": {"groups": [], "max_count": 2}}
+            return original(path, *args, **kwargs)
+
+        self.provider.upstream = empty
+        models, groups, version = self.provider.routed_models(self.access, 7)
+        self.assertEqual((models, groups), ([], []))
+        with self.assertRaises(TokenError):
+            with self.provider.lease_routed_key(self.access, 7, "allowed", version):
+                self.fail("no route should lease a key")
         self.assertNotIn("/api/token/7/key", self.calls)
+        self.assertNotIn("/v1/models", self.calls)
 
     def test_repeated_catalogues_and_agent_leases_read_the_secret_once(self):
         for _ in range(30):

@@ -41,7 +41,7 @@ function harness(){
     addEventListener:(name,fn)=>(events[name]??=[]).push(fn),dispatchEvent:event=>{for(const fn of events[event.type]||[])fn(event);},
     fetch:async(url,options={})=>{calls.push({url,options});return {ok:true,json:async()=>url==='/cockpit/api/statistics/scopes'?{rows:rows.map(r=>({...r}))}:state()};},
     $:id=>elements.get(id),number:n=>String(n),cell:(tr,value)=>{const el=new Element();el.textContent=value;tr.append(el);return el;}};
-  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/report-currency.js'),ctx);vm.runInContext(read('static/scopes.js'),ctx);
+  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/tabs.js'),ctx);vm.runInContext(read('static/report-currency.js'),ctx);vm.runInContext(read('static/scopes.js'),ctx);
   const scope=vm.runInContext('Scope',ctx);
   return {ctx,scope,elements,calls,run:code=>vm.runInContext(code,ctx),balance:()=>vm.runInContext(read('static/balance.js'),ctx)};
 }

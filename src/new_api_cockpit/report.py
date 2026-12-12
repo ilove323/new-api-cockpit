@@ -19,39 +19,23 @@ from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 
 from . import metadata_fallback
 from . import currency_display as display_currency
-from .usage_queries import SITE_USAGE_SQL
+from .usage_queries import (
+    FAILURE_SQL,
+    SITE_USAGE_SQL,
+    GROUP_OPTIONS_SQL,
+    TOKEN_OPTIONS_SQL,
+    scoped_sql,
+)
 from .expression_prices import extract_prices, PRICE_VARS
 from .historical_prices import (
     PRICE_FIELDS,
+    SNAPSHOT_KEYS,
     matching_current_price,
     number,
     price_key,
     request_prices,
 )
 
-FAILURE_SQL = """WITH errors AS MATERIALIZED (
-    SELECT id,created_at,user_id,username,token_id,token_name,model_name,
-           COALESCE(NULLIF(COALESCE(NULLIF(btrim(other), ''), '{}')::jsonb
-             ->>'status_code', ''), '未知') AS status_code
-    FROM logs
-    WHERE type=5 AND created_at >= %(start)s AND created_at < %(end)s
-      /* scope_channels */
-      AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[])
-           OR (token_id IS NULL AND array_position(%(token_ids)s::bigint[],NULL) IS NOT NULL))
-      AND (%(groups)s::text[] IS NULL OR COALESCE("group", '') = ANY(%(groups)s::text[]))
-), grouped AS (
-    SELECT user_id,username,
-           CASE WHEN %(by_token)s THEN token_id ELSE 0 END AS token_id,
-           model_name,status_code,COUNT(*) AS failure_count,MAX(created_at) AS latest_at,
-           (max(ARRAY[created_at,id]))[2] AS latest_id,
-           (array_agg(COALESCE(NULLIF(btrim(token_name), ''), '未知令牌')
-             ORDER BY created_at DESC,id DESC))[1] AS token_name
-    FROM errors
-    GROUP BY user_id,username,CASE WHEN %(by_token)s THEN token_id ELSE 0 END,
-             model_name,status_code
-)
-SELECT * FROM grouped
-ORDER BY username,user_id,token_id,model_name,status_code"""
 TZ = ZoneInfo("Asia/Shanghai")
 TOKEN_FIELDS = [
     "input_tokens",
@@ -253,9 +237,7 @@ def expand_historical_rows(source, details, prices_by_snapshot):
     for raw in usage:
         bucket = dict(raw)
         snapshot = bucket.get("price_snapshot") or {}
-        signature = tuple(
-            snapshot.get(field) for field in metadata_fallback.SNAPSHOT_KEYS
-        )
+        signature = tuple(snapshot.get(field) for field in SNAPSHOT_KEYS)
         if signature in prices_by_snapshot:
             historical = prices_by_snapshot[signature]
         else:
@@ -563,27 +545,6 @@ def merge_failures(rows, failures, by_token):
     return rows
 
 
-def scoped_sql(query, channel_ids, excluded_channel_ids=None, *, predicates=""):
-    """Restrict logs by channel IDs, never by the unrelated logs.group field.
-
-    None means all channels; an empty array deliberately returns no records.
-    The caller resolves channel IDs from the balance channel-tag inventory.
-    """
-    # Empty ledgers are not unfiltered ledgers. A parameterized ANY + NULL
-    # arm can still force a sequential scan under a generic PostgreSQL plan.
-    if channel_ids is not None and not channel_ids:
-        return query.replace("/* scope_channels */", "AND FALSE")
-    clause = (
-        "AND (channel_id = ANY(%(channel_ids)s::bigint[]) OR "
-        "(channel_id IS NULL AND array_position(%(channel_ids)s::bigint[], NULL) IS NOT NULL))"
-        if channel_ids is not None
-        else ""
-    )
-    if excluded_channel_ids is not None:
-        clause += " AND (channel_id IS NULL OR NOT (channel_id = ANY(%(excluded_channel_ids)s::bigint[])))"
-    return query.replace("/* scope_channels */", clause + predicates)
-
-
 def load_report(
     start,
     end,
@@ -746,12 +707,7 @@ def load_token_options(
 ):
     """Return the latest name of each token used in the selected interval."""
     return _load_usage_options(
-        """SELECT DISTINCT ON (token_id) token_id,
-                  COALESCE(NULLIF(btrim(token_name), ''), '未知令牌') AS token_name
-           FROM logs
-           WHERE type = ANY(%(types)s) AND created_at >= %(start)s AND created_at < %(end)s
-             /* scope_channels */
-           ORDER BY token_id, created_at DESC, id DESC""",
+        TOKEN_OPTIONS_SQL,
         start,
         end,
         include_failures=include_failures,
@@ -772,11 +728,7 @@ def load_group_options(
 ):
     """Return groups used in the selected interval."""
     return _load_usage_options(
-        """SELECT DISTINCT COALESCE("group", '') AS group_name
-           FROM logs
-           WHERE type = ANY(%(types)s) AND created_at >= %(start)s AND created_at < %(end)s
-             /* scope_channels */
-           ORDER BY group_name""",
+        GROUP_OPTIONS_SQL,
         start,
         end,
         include_failures=include_failures,

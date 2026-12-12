@@ -305,10 +305,12 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 | request_count | 消费请求数，不含失败请求 |
 | total_tokens / input_tokens / output_tokens / cache_read_tokens / cache_write_tokens | 展示口径用量；无法确认时可为 null，不以零替代损坏的元数据 |
 | group_ratio | 请求日志记录的分组倍率，十进制字符串；无法确认时可为 null |
-| input_price / output_price / cache_price / write_price | 请求价格，元/百万 Token，字符串或 null；缓存写按 5 分钟档 |
-| amount | 日志实际消费，十进制字符串，不用当前价格覆盖历史账单 |
+| input_price / output_price / cache_price / write_price | 请求价格，USD / 百万 Token，字符串或 null；缓存写按 5 分钟档 |
+| amount | 日志实际消费（USD），十进制字符串，不用当前价格覆盖历史账单 |
 | failure_count / failure_codes | 勾选失败查询时提供；例如 `3` / `{"429":2,"502":1}`，无法解析错误码为 `未知` |
-| cost_formula | 完整公式对象，含 `calculated`、`actual`、`difference` 等详情；lazy 模式通过详情接口取 |
+| cost_formula | 公式对象；`details=lazy` 时通过详情接口读取 |
+
+行的实际金额始终取 `amount`。公式 `mode=historical` 时，`prices` 是单价，`buckets[].actual` 是按日志倍率拆分的实际消费，`calculated` 为试算合计，`difference` 为实际消费减试算合计。试算依据不足时后两项为 null。`mode=unknown` 时不提供分桶，`actual` 保留日志金额，`calculated` 与 `difference` 均为 null。
 
 相同用户、模型、价格、日志分组倍率（以及分令牌模式的令牌）合并，不同价格或倍率分别成行。
 所有日期的 Token 用量取日志统计值，倍率不随当前分组配置改变。

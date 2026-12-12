@@ -108,20 +108,9 @@ async function refreshBalance(live=false){
   }catch(e){if(ticket===Scope.epoch){$('balance-status').textContent=e.message;$('balance-status').className='error';$('balance-bell').title='余额监控查询失败';}throw e;}
 }
 const settingsTabs=[...document.querySelectorAll('[data-settings-tab]')];
-function setSettingsTab(tab){
+const setSettingsTab=bindTabList(settingsTabs,selected=>{
   settingsTabs.forEach(button=>{
-    const active=button.dataset.settingsTab===tab;
-    button.setAttribute('aria-selected',String(active));button.tabIndex=active?0:-1;
-    $(`settings-panel-${button.dataset.settingsTab}`).hidden=!active;
-  });
-}
-settingsTabs.forEach((button,index)=>{
-  button.addEventListener('click',()=>setSettingsTab(button.dataset.settingsTab));
-  button.addEventListener('keydown',event=>{
-    const length=settingsTabs.length;
-    const next={ArrowRight:(index+1)%length,ArrowLeft:(index+length-1)%length,Home:0,End:length-1}[event.key];
-    if(typeof next!=='number')return;
-    event.preventDefault();settingsTabs[next].focus();settingsTabs[next].click();
+    $(button.getAttribute('aria-controls')).hidden=button!==selected;
   });
 });
 function renderUsageChannels(rows){
@@ -144,7 +133,7 @@ async function openBalanceSettings(){
   if(!Scope.current)return;
   const ticket=Scope.epoch;
   balanceVersion=null;budgetSettings=null;budgetEdits.clear();
-  setSettingsTab('balance');$('balance-settings').showModal();
+  setSettingsTab($('settings-tab-balance'));$('balance-settings').showModal();
   $('balance-save').disabled=true;$('balance-recalculate').disabled=true;
   $('balance-settings-status').textContent='正在读取当前账本设置…';
   $('usage-channel-options').replaceChildren();

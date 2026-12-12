@@ -434,7 +434,6 @@ class ResponsesSSE(_SSE):
         super().__init__(tools)
         self.emitted_text = ""
         self.emitted_reasoning = {"raw": "", "summary": ""}
-        self.ended = False
 
     def _frame(self, data):
         if data == "[DONE]":

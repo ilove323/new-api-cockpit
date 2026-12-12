@@ -5,7 +5,7 @@
 ## 分组账本与余额监控
 
 - 顶部提供“全部”、各渠道标签、以及“未分组”标签页。标签分组直接显示 New API `channels.tag`，与消费日志的用户/令牌分组不是同一概念。
-- 当前标签页决定统计、排行、明细、筛选选项、Excel 导出、余额、报警记录及月度归档的范围。“全部”汇总所有渠道，不把各分组账本重复叠加。
+- 当前账本决定区间统计、前三个排行榜、明细、筛选选项、两种 Excel 导出、余额、报警及月度归档的范围。“全部”汇总所有渠道，不把各分组账本重复叠加。第四项“渠道分流”仅跟随查询时间，列出全站所有启用渠道。
 - 齿轮中的“余额设置”属于当前账本：独立的总额度、报警阈值、起始月份和“启用余额监控”复选框。新分组默认关闭监控，未配置时仍可查看用量和导出。总额度是独立预算，不修改 New API 用户配额；“全部”的额度也不自动累加其他账本的额度。
 - 齿轮中的“报警渠道 · 全局”共用通知配置。先选择渠道，再设置其“启用渠道通知”；飞书、钉钉、企业微信、邮件的开关互不影响，可以同时启用。配置不随账本切换，通知包含站点和账本名称。邮件支持 SMTP、STARTTLS、SMTPS，以及认证或匿名发信，详见[通知渠道](notifications.md)。
 - 渠道列表显示 ID、名称及启用/禁用/已删除状态，不需要逐个勾选；禁用渠道仍计入消费。
@@ -24,12 +24,12 @@
 - 点击铃铛手动检查当前账本，不占用每日定时检查。关闭该账本余额监控后不进行余额告警检查或发送通知，用量统计和导出不受影响。
 - 剩余额度严格小于阈值时报警，比较使用未按页面精度舍入的账本原值。每个账本最多保留一条当前报警，下次检查恢复至阈值以上或等于阈值则删除。外发通知使用站点币种，不跟随浏览器内临时选择。
 - 查询失败保留旧结果并显示失败状态，不显示为零消费。月度归档取决于原日志保留情况，无法恢复已经删除且从未归档的数据。
-- 余额设置、警报、月度归档不混入用量 Excel 导出。导出仅包含当前账本的用量数据。
+- 余额设置、警报、月度归档不混入用量 Excel 导出。可导出整个账本区间或当前筛选的全部明细，均为 RMB，见[统计口径](calculation.md)。
 
 ### 表结构与初始化
 
 程序启动入口通过 `schema_migrations` 自动顺序应用未执行的迁移；正常 API 请求不执行迁移。
-监控库保存账本和渠道库存、各账本预算/审计/检查状态、逐渠道月度费用、通知配置、
+监控库保存账本和渠道库存、各账本预算/审计/检查状态、逐渠道月度费用与修正记录、通知配置和投递结果、
 定时配额规则与执行记录，以及限时展示快照。完整表职责见[架构说明](architecture.md#数据库职责)。
 账本数值列为固定精度的额度单位（1 账本单位 = 500000 quota），不代表固定的人民币或美元价格。按原始额度汇总后再换算，避免逐渠道舍入误差。旧费用归档不变。旧版手填预算和阈值在升级时按人民币换算一次，之后按站点配置显示，详见[旧版人民币设置](upgrading.md#旧版人民币设置)。
 余额与配额定时器独立调度，但同属一个应用容器；余额检查时间为每天 10:00。
@@ -77,15 +77,18 @@ NOTIFICATION_ENCRYPTION_KEY=<上一步生成的值>
 
 `PG*` 仍指向 New API 原库，查询使用只读事务。`MONITOR_DATABASE_URL` 必须指向新建的独立库；服务账号不需要建库权限。新库由容器启动入口自动建表，需可创建表及读写自己拥有的表。管理员登录复用 New API 官方会话，不读取密码、不建立另一套登录账号。
 
+首次部署按[部署手册](deployment.md)启动全部组件。已有安装补配监控库时，先备份、确认当前 Compose 的发布镜像版本和服务名，并确保数据库等依赖已运行。以下命令只重建网页池和内置定时器：
+
 ```bash
 chmod 600 .env
-docker compose up -d --build statistics
+docker compose pull statistics
+docker compose up -d --no-deps --no-build --pull never statistics
 docker compose ps
 docker compose logs --tail=50 statistics
 ```
 
 首次启动后，应用会自动创建监控表。可使用 PostgreSQL 管理员验证，正常应能看到
-`balance_*`、`notification_settings`、`notification_feishu_settings` 和
+`balance_*`、`notification_settings`、`notification_deliveries`、`notification_feishu_settings`、
 `notification_dingtalk_webhook_settings`、`notification_wecom_webhook_settings`、`notification_email_settings`、`quota_schedule_*` 表，以及
 `user_management_*`、`channel_catalog_sync_state`、`report_snapshots`、`report_snapshot_rows`：
 

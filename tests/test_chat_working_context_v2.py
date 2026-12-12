@@ -182,7 +182,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertIn("CURRENT_PERSONAL", encoded)
         self.assertEqual(history, original)
 
-    def test_recent_strategy_newest_whole_budget_without_changing_legacy(self):
+    def test_recent_strategy_keeps_an_independent_copy_at_the_exact_budget(self):
         first, old = round_events("old" * 100)
         second, recent = round_events("new" * 100, tools=True)
         req = request(context_strategy="recent")
@@ -193,9 +193,10 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(result["messages"], latest)
         self.assertFalse(result["compact_required"])
         self.assertNotIn(first, result["included_run_ids"])
-        legacy, ids = context.build_messages(old + recent, snapshot(), req, size)
-        self.assertEqual(legacy, result["messages"])
-        self.assertEqual(ids, [second])
+        self.assertEqual(result["recent_run_ids"], [second])
+        self.assertEqual(result["recent_messages"], latest)
+        result["messages"][-1]["content"] = "modified by dispatcher"
+        self.assertEqual(result["recent_messages"], latest)
         self.assertEqual(
             wc.plan(old + recent, snapshot(), req, policy(max_input_bytes=size - 1))[
                 "included_run_ids"

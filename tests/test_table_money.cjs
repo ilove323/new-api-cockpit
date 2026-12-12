@@ -69,6 +69,7 @@ function harness({search='',preferences,site='CNY',rate='1',usageRows=[row]}={})
   vm.runInContext(fs.readFileSync(path.join(root,'report-currency.js'),'utf8'),context);
   context.window.CockpitReportCurrency.configure({default_currency:site,usd_cny_rate:rate,rate_source:'USDExchangeRate'});
   vm.runInContext(fs.readFileSync(path.join(root,'presets.js'),'utf8'),context);
+  vm.runInContext(fs.readFileSync(path.join(root,'tabs.js'),'utf8'),context);
   vm.runInContext(fs.readFileSync(path.join(root,'app.js'),'utf8'),context);
   return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),open:id=>{
     const picker=get(id+'-filter');picker.open=true;return picker.fire('toggle');
@@ -484,13 +485,24 @@ test('USD site: summary, model, user and detail switches are independent and tem
   assert.equal(bar(),'¥ 8,888.89');
   assert.equal(h.requests.length,requests);assert.equal(h.storage.size,0);
 });
-test('unknown expression prices stay unknown when changing the detail currency',async()=>{
-  const h=harness({rate:'7'});await h.run('query()');
-  h.run("renderDetails([{...snapshot.rows[0],pricing_mode:'expression',price_tiers:[]}])");
+test('historical prices never borrow a current tier, and filtering removes unrelated warnings',async()=>{
+  const missing={...row,model_name:'old',pricing_mode:'expression',has_pricing_buckets:true,price_tier_count:2,
+    input_price:null,output_price:null,cache_price:null,write_price:null};
+  const h=harness({rate:'7',usageRows:[missing,{...row,model_name:'known',has_pricing_buckets:true}]});
+  await h.run('query()');
+  const el=id=>h.elements.get(id);
+  assert.match(el('status').textContent,/历史价格/);
+  const price=()=>el('rows').children[0].children.find(c=>c.dataset.column==='input_price').textContent;
+  assert.equal(price(),'—');
   await switchButton(h,'detail','USD').fire('click');
-  const cells=h.elements.get('rows').children[0].children;
-  assert.equal(cells.find(c=>c.dataset.column==='input_price').textContent,'无法拆分');
-  assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
+  assert.equal(price(),'—');
+  assert.equal(el('rows').children[0].children.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
+  h.select('model','model:known');
+  await el('model-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(el('rows').children.length,1);
+  assert.equal(price(),'2');
+  assert.doesNotMatch(el('status').textContent,/历史价格|未配置/);
+  assert.equal(h.requests.length,1);
 });
 test('same name does not pool different owners; anonymous and free consumption still render',async()=>{
   const h=harness({usageRows:[

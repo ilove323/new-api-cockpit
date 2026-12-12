@@ -63,10 +63,6 @@ class TokenProvider:
             group=group,
         )
 
-    def routing_groups(self, access, token_id):
-        """Resolve current New API routing policy without granting model access."""
-        return self._groups(access, self._row(access, token_id, None))
-
     def _groups(self, access, row):
         def names(value):
             if (
@@ -210,7 +206,8 @@ class TokenProvider:
         return limits
 
     def list_models(self, access, token_id, *, group=None):
-        return self._models(access, self._row(access, token_id, group), group)
+        row = self._row(access, token_id, group)
+        return self._models(access, row, self._limits(row), group=group)
 
     def _route_version(self, access, row, groups):
         # This value is internal to one request. It can only veto a lease.
@@ -225,8 +222,10 @@ class TokenProvider:
     def routed_models(self, access, token_id):
         """Resolve a catalogue and routing groups from one owner check."""
         row = self._row(access, token_id, None)
-        models = self._models(access, row, None)
+        limits = self._limits(row)
         groups = self._groups(access, row)
+        # Do not fetch a secret and catalogue when no group can use them.
+        models = self._models(access, row, limits) if groups else []
         return models, groups, self._route_version(access, row, groups)
 
     @contextmanager
@@ -237,13 +236,14 @@ class TokenProvider:
         if limits is not None and model not in limits:
             raise TokenError("当前令牌无权使用该模型。", 403)
         groups = self._groups(access, row)
-        if version != self._route_version(access, row, groups):
+        if not groups or version != self._route_version(access, row, groups):
             raise TokenError("令牌或路由分组已变化，请重新加载。", 409)
         with self._lease_checked(access, row) as key:
             yield key, groups
 
-    def _models(self, access, row, group):
-        limits = self._limits(row)
+    def _models(self, access, row, limits, *, group=None):
+        if limits is not None and not limits:
+            return []
         with self._lease_checked(access, row, group=group) as key:
             reply = self.upstream(
                 "/v1/models", key, access.principal.user_id, model_key=True

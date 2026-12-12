@@ -9,7 +9,8 @@ import json
 from decimal import Decimal, DecimalException
 
 from .money import QUOTA_PER_USD
-from .historical_prices import number as price_number
+from .usage_queries import REPORT_FALLBACK_SQL
+from .historical_prices import SNAPSHOT_KEYS, active_keys, number as price_number
 
 TOKENS = (
     "raw_input_tokens",
@@ -20,23 +21,6 @@ TOKENS = (
     "pricing_input_tokens",
     "total_tokens",
 )
-SNAPSHOT_KEYS = (
-    "expr_b64",
-    "matched_tier",
-    "model_price",
-    "model_ratio",
-    "completion_ratio",
-    "cache_ratio",
-    "cache_creation_ratio_5m",
-    "cache_creation_ratio",
-)
-RAW_SQL = """SELECT id,created_at,user_id,username,token_id,token_name,model_name,
-    COALESCE("group",'') AS group_name,quota,prompt_tokens,completion_tokens,other
-    FROM logs WHERE type=%(kind)s AND created_at >= %(start)s AND created_at < %(end)s
-    /* scope_channels */
-    AND (%(token_ids)s::bigint[] IS NULL OR token_id = ANY(%(token_ids)s::bigint[])
-           OR (token_id IS NULL AND array_position(%(token_ids)s::bigint[],NULL) IS NOT NULL))
-    AND (%(groups)s::text[] IS NULL OR COALESCE("group",'')=ANY(%(groups)s::text[]))"""
 
 
 def metadata(raw):
@@ -59,9 +43,26 @@ def text(value):
     # Match jsonb ->> representation for scalar snapshot fields.
     if value is None:
         return None
-    if isinstance(value, (str, Decimal)):
-        return str(value)
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if type(value) not in (str, int, Decimal):
+        raise ValueError("Expected a scalar log field")
+    raw = str(value)
+    if "\x00" in raw:
+        raise ValueError("Invalid log text")
+    raw.encode("utf-8")  # Unpaired surrogates cannot be stored in snapshots.
+    return raw
+
+
+def price_snapshot(record):
+    """Keep all valid fields, but never use a different price in place of a malformed one."""
+    snapshot = {}
+    for key in SNAPSHOT_KEYS:
+        try:
+            snapshot[key] = text(record.get(key))
+        except ValueError:
+            if key in active_keys(record):
+                return {}
+            snapshot[key] = None
+    return snapshot
 
 
 def numeric(value, default, integer=False):
@@ -156,7 +157,7 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
             try:
                 o = metadata(r["other"])
                 code = text(o.get("status_code")) or "未知"
-            except (ValueError, TypeError, RecursionError):
+            except (ValueError, TypeError, DecimalException, RecursionError):
                 code = "未知"
             # Failure SQL groups by token ID, not its changing name.
             key = (r["user_id"], r["username"], token_id, r["model_name"], code)
@@ -212,8 +213,8 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
             if o.get("group_ratio") not in (None, "")
             else Decimal(1)
         )
-        matched = text(o.get("matched_tier")) or ""
-        snapshot = {key: text(o.get(key)) for key in SNAPSHOT_KEYS}
+        snapshot = price_snapshot(o)
+        matched = snapshot.get("matched_tier") or ""
         bucket_key = (matched, r["group_name"], ratio, tuple(snapshot.items()))
         entry = groups.setdefault(
             dimension, {"buckets": {}, "latest": (-1, -1), "ratio": None}
@@ -290,7 +291,9 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
 
 
 def load(conn, params, scope_sql, *, failures=False):
-    query = scope_sql(RAW_SQL, params["channel_ids"], params["excluded_channel_ids"])
+    query = scope_sql(
+        REPORT_FALLBACK_SQL, params["channel_ids"], params["excluded_channel_ids"]
+    )
     with conn.cursor(name="metadata_fallback") as cursor:
         cursor.itersize = 1000
         cursor.execute(query, dict(params, kind=5 if failures else 2))

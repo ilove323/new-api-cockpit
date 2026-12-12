@@ -5,8 +5,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from psycopg.errors import DuplicateTable
+
 from database import isolated_schema
-from new_api_cockpit import balance, ledger_money
+from new_api_cockpit import balance, ledger_money, notifications
 
 MIGRATIONS = sorted(Path(balance.__file__).with_name("migrations").glob("[0-9]*.sql"))
 
@@ -84,6 +86,73 @@ class MigrationTest(unittest.TestCase):
                         ),
                         "12.345678",
                     )
+
+    def test_016_upgrade_is_atomic_and_does_not_resend_an_unconfirmed_delivery(self):
+        with (
+            isolated_schema() as connect,
+            patch.object(balance, "connect", connect),
+            patch.object(
+                ledger_money,
+                "load",
+                return_value=ledger_money.LedgerMoney.from_options({}),
+            ),
+            patch.object(notifications.CHANNELS["email"], "send") as send,
+        ):
+            self.apply_prefix(connect, 16)
+            with connect() as c:
+                c.execute("""UPDATE balance_settings SET enabled=true,threshold=5;
+                    UPDATE notification_settings SET enabled=true,version=7 WHERE channel='email';
+                    INSERT INTO balance_alerts(scope_id,spent,budget,threshold,remaining)
+                        VALUES(1,1233,1234,5,1);
+                    CREATE TABLE notification_deliveries (fixture boolean)""")
+            # Force a failure late in 018, after the 017 migration and both ALTERs.
+            with self.assertRaises(DuplicateTable):
+                balance.initialize()
+            with connect() as c:
+                self.assertIsNone(
+                    c.execute(
+                        "SELECT to_regclass('balance_history_revisions') AS r"
+                    ).fetchone()["r"]
+                )
+                self.assertEqual(
+                    c.execute("SELECT count(*) AS n FROM schema_migrations").fetchone()[
+                        "n"
+                    ],
+                    16,
+                )
+                c.execute("DROP TABLE notification_deliveries")
+            self.verify(connect, expected_budget=1234)
+            with connect() as c:
+                alert = c.execute(
+                    "SELECT notification_event_id,remaining FROM balance_alerts WHERE scope_id=1"
+                ).fetchone()
+                self.assertEqual(alert["remaining"], 1)
+                self.assertIsNotNone(alert["notification_event_id"])
+                self.assertEqual(
+                    c.execute("SELECT * FROM notification_deliveries").fetchall(), []
+                )
+            send.assert_not_called()
+            # Losing the receipt after a successful handoff must not make
+            # restarting an upgrade a way to reissue that event.
+            send.side_effect = TimeoutError
+            notifications.deliver(event_id=alert["notification_event_id"])
+            send.assert_called_once()
+            balance.initialize()
+            notifications.deliver(event_id=alert["notification_event_id"])
+            send.assert_called_once()
+            with connect() as c:
+                self.assertEqual(
+                    c.execute(
+                        "SELECT event_id,config_version,outcome FROM notification_deliveries"
+                    ).fetchall(),
+                    [
+                        {
+                            "event_id": alert["notification_event_id"],
+                            "config_version": 7,
+                            "outcome": "unknown",
+                        }
+                    ],
+                )
 
     def test_trial_preserves_later_edits_and_converts_old_inputs_once(self):
         ledger = ledger_money.LedgerMoney.from_options(
