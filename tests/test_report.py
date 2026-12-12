@@ -573,6 +573,66 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(ws.max_column, 16)
         self.assertNotIn("计价非缓存输入Token", [c.value for c in ws[2]])
 
+    def test_export_external_text_merging_and_formula_boundaries_across_sheets(self):
+        rows = []
+        for owner, count in [(11, 2), (12, 1), (13, 3)]:
+            for index in range(count):
+                rows.append(
+                    dict(
+                        self.rows[0],
+                        user_id=owner,
+                        username=f"=account-{owner}",
+                        display_name="#N/A",
+                        model_name=f"=provider-{index}",
+                        tier_name="=1+1",
+                        token_id=owner,
+                        token_name="=SUM(A1:A2)",
+                        pricing_mode="expression",
+                        price_tiers=[
+                            dict(
+                                name="=tier",
+                                condition="=condition",
+                                input_price=Decimal("0.125"),
+                                output_price=Decimal("3"),
+                                cache_price=None,
+                                write_price=None,
+                            )
+                        ],
+                        input_price=Decimal("0.125"),
+                        amount=Decimal("0.000012"),
+                    )
+                )
+        book = load_workbook(
+            export_excel(
+                rows,
+                "2026-01-01",
+                "2026-01-31",
+                usd_cny_rate=Decimal("7.3"),
+                filtered=True,
+                by_token=True,
+            )
+        )
+        details = book.active
+        self.assertEqual(
+            {str(r) for r in details.merged_cells.ranges},
+            {"C1:R1", "A3:A4", "B3:B4", "A6:A8", "B6:B8"},
+        )
+        self.assertEqual(details.auto_filter.ref, "A2:R8")
+        self.assertEqual(details.freeze_panes, "F3")
+        for cell in ("A3", "B3", "D3", "E3", "R3"):
+            self.assertEqual(details[cell].data_type, "s")
+        self.assertEqual(details["B3"].value, "#N/A")
+        self.assertEqual(details["P9"].value, "=SUM(P3:P8)")
+        self.assertEqual(details["P9"].data_type, "f")
+        self.assertEqual(details["P3"].value, 0.0000876)
+        self.assertEqual(details["L3"].value, 0.9125)
+        for title in ("模型消费", "用户消费", "用户Token用量"):
+            self.assertEqual(book[title]["B3"].data_type, "s")
+        for cell in ("A3", "B3", "C3"):
+            self.assertEqual(book["表达式价格"][cell].data_type, "s")
+        self.assertEqual(book["表达式价格"]["D3"].value, 0.9125)
+        self.assertEqual(book["区间汇总"]["B3"].value, "='用户模型用量'!P9")
+
     def test_excel_ranking_sheets(self):
         wb = load_workbook(
             export_excel(

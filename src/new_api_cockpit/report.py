@@ -4,14 +4,18 @@ import json
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import dict_row
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 
 from . import metadata_fallback
 from . import currency_display as display_currency
@@ -780,11 +784,16 @@ def rankings(rows):
 
 
 def append_literal(sheet, values):
-    """All external strings are Excel text, never workbook formulas."""
-    sheet.append(values)
-    for cell in sheet[sheet.max_row]:
-        if isinstance(cell.value, str):
-            cell.data_type = "s"
+    """Tag external text *before* append; sheet.max_row scans the entire sheet."""
+
+    def literal(value):
+        if not isinstance(value, str):
+            return value
+        cell = WriteOnlyCell(sheet, value=ILLEGAL_CHARACTERS_RE.sub("�", value))
+        cell.data_type = "s"
+        return cell
+
+    sheet.append(literal(value) for value in values)
 
 
 def _model_summary(rows, by_token):
@@ -860,37 +869,32 @@ def export_excel(
         ws["C1"] = (
             f"{ws['C1'].value} · {label} · 读取于 {read_at:%Y-%m-%d %H:%M:%S}（北京时间）"
         )
-    ws.merge_cells(f"C1:{right}1")
+    # All spans are disjoint and the subordinate cells are intentionally
+    # empty. Install the ranges together instead of openpyxl's per-range
+    # membership scan, quadratic when thousands of users each have two models.
+    spans = [CellRange(f"C1:{right}1")]
     ws.append(headers)
-    for r in rows:
-        values = [excel_value(r, f) for f in fields]
-        append_literal(ws, values)
-        # Treat database names literally, including strings starting with '='.
-        for col in (1, 2, 4, 5):
-            ws.cell(ws.max_row, col).data_type = "s"
-    last = ws.max_row
+    last = 2
+    for _, items in groupby(rows, key=_user_key):
+        begin = last + 1
+        for item in items:
+            last += 1
+            values = [excel_value(item, f) for f in fields]
+            if last > begin:
+                values[0] = values[1] = None
+            append_literal(ws, values)
+        if last > begin:
+            spans.extend(CellRange(f"{col}{begin}:{col}{last}") for col in ("A", "B"))
+    ws.merged_cells = MultiCellRange(spans)
     ws.append(["总计"])
     for col in (3, 6, 7, 8, 9, 10, 16):
         letter = get_column_letter(col)
         if col == 16 or all(r[FIELDS[col - 1]] is not None for r in rows):
             ws.cell(last + 1, col, f"=SUM({letter}3:{letter}{last})" if rows else 0)
-    begin = 3
-    for i in range(1, len(rows) + 1):
-        if i == len(rows) or (rows[i]["user_id"], rows[i]["username"]) != (
-            rows[i - 1]["user_id"],
-            rows[i - 1]["username"],
-        ):
-            if i + 2 > begin:
-                ws.merge_cells(
-                    start_row=begin, end_row=i + 2, start_column=1, end_column=1
-                )
-                ws.merge_cells(
-                    start_row=begin, end_row=i + 2, start_column=2, end_column=2
-                )
-            begin = i + 3
-    for cells in ws.iter_rows(min_row=3):
+    centered = Alignment(vertical="center")
+    for cells in ws.iter_rows(min_row=3, max_row=last + 1, max_col=len(fields)):
         for c in cells:
-            c.alignment = Alignment(vertical="center")
+            c.alignment = centered
             if c.column not in (1, 2, 4, 5, 17, 18):
                 c.number_format = (
                     "#,##0" if c.column in (3, 6, 7, 8, 9, 10) else "#,##0.######"
@@ -946,10 +950,7 @@ def export_excel(
             append_literal(
                 sheet, [rank, *[excel_value(row, field) for _, field in columns]]
             )
-            for col, (_, field) in enumerate(columns, 2):
-                if field in ("username", "display_name"):
-                    sheet.cell(sheet.max_row, col).data_type = "s"
-        end_row = sheet.max_row
+        end_row = 2 + len(ranked[key])
         sheet.append(["总计"])
         for col, (_, field) in enumerate(columns, 2):
             if field not in ("username", "display_name", "model_name") and all(
@@ -965,7 +966,7 @@ def export_excel(
             sheet.column_dimensions[get_column_letter(col)].width = (
                 36 if field == "username" else 24
             )
-            for line in range(3, sheet.max_row + 1):
+            for line in range(3, end_row + 2):
                 sheet.cell(line, col).number_format = (
                     "#,##0.######" if field == "amount" else "#,##0"
                 )
@@ -1034,7 +1035,10 @@ def export_excel(
                 "拆分状态",
             ]
         )
-        for model, row in sorted(expression_rows.items()):
+        line = 2
+        for model, row in sorted(
+            expression_rows.items(), key=lambda item: item[0] or ""
+        ):
             for tier in row["price_tiers"] or [None]:
                 append_literal(
                     prices,
@@ -1058,16 +1062,16 @@ def export_excel(
                         "已拆分" if tier else "表达式无法安全拆分",
                     ],
                 )
-                prices.cell(prices.max_row, 1).data_type = "s"
+                line += 1
                 for column in range(4, 8):
-                    prices.cell(prices.max_row, column).number_format = "#,##0.######"
+                    prices.cell(line, column).number_format = "#,##0.######"
         for cell_ in prices[2]:
             cell_.font = Font(bold=True, color="FFFFFF")
             cell_.fill = PatternFill("solid", fgColor="156B59")
         for column in range(1, 9):
             prices.column_dimensions[get_column_letter(column)].width = 26
         prices.freeze_panes = "D3"
-        prices.auto_filter.ref = f"A2:H{prices.max_row}"
+        prices.auto_filter.ref = f"A2:H{line}"
     result = BytesIO()
     wb.save(result)
     result.seek(0)
