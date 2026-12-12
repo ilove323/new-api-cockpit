@@ -231,7 +231,7 @@ test('upload to an existing chat never creates a different chat', async t => {
 test('over-50-MB and unsupported files do not create an empty chat or send an upload', async t => {
   for (const file of [{name: 'source.txt', size: 50 * 1048576 + 1}, {name: 'source.exe', size: 2}]) {
     const f = await fixture(t); f.$('chat-upload').files = [file]; await f.$('chat-upload').fire('change');
-    assert.equal(f.creates.length, 0); assert.equal(f.uploads.length, 0); assert.equal(f.starts.length, 0); assert.ok(f.$('chat-status').textContent);
+    assert.equal(f.creates.length, 0); assert.equal(f.uploads.length, 0); assert.equal(f.starts.length, 0); assert.match(f.$('chat-file-status').textContent, file.name.endsWith('.exe') ? /不支持/ : /50 MB/);
   }
 });
 test('pending auto-create disables the picker and cannot create duplicate chats/uploads', async t => {
