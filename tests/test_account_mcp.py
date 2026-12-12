@@ -439,12 +439,8 @@ class AccountMcpServiceTest(unittest.TestCase):
             )
             sql, params = connection.execute.call_args.args
             self.assertEqual(params["user_id"], 12)
-            self.assertIn("AND user_id = %(user_id)s", sql)
             self.assertNotIn(PAT, sql)
-            self.assertLess(
-                sql.index("AND user_id = %(user_id)s"),
-                sql.index("parts AS MATERIALIZED"),
-            )
+            self.assertEqual(sql.count("AND user_id = %(user_id)s"), 1)
             self.assertEqual(params["end"] - params["start"], 86400)
             self.assertIn(
                 "end_timestamp=" + str(params["end"] - 1), read.call_args.args[0]
@@ -487,6 +483,9 @@ class AccountMcpPostgresTest(unittest.TestCase):
                     .joinpath("account_mcp.sql")
                     .read_text()
                 )
+                # A filter applied only after aggregation would also parse this
+                # other user's malformed log and break the caller's report.
+                setup.execute("UPDATE logs SET other='invalid json' WHERE user_id=99")
 
                 def connect():
                     return psycopg.connect(

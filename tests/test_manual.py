@@ -63,6 +63,14 @@ class ManualTest(unittest.TestCase):
             self.assertEqual(client.get("/cockpit").location, "/cockpit/manual")
             # Enumerate all real endpoints, not only a selected list of pages.
             for rule in app.url_map.iter_rules():
+                if rule.endpoint == "statistics_asset":
+                    for ext, mime in (("css", "text/css"), ("js", "text/javascript")):
+                        asset = client.get("/cockpit/static/statistics." + ext)
+                        self.assertEqual(
+                            (asset.status_code, asset.mimetype), (200, mime)
+                        )
+                        self.assertNotIn("Set-Cookie", asset.headers)
+                    continue
                 if not rule.rule.startswith(
                     "/cockpit"
                 ) or rule.endpoint in USER_ENDPOINTS | {"static", "login_page"}:

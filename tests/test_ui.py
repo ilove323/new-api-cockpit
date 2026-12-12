@@ -75,15 +75,21 @@ class UITest(unittest.TestCase):
                 self.assertEqual(page.errors, [])
                 self.assertEqual(page.stack, [])
                 links = [node for node in page.nodes if node["tag"] == "link"]
-                self.assertEqual(links[0]["attrs"]["href"], "/cockpit/static/ui.css")
-                self.assertEqual(
-                    sum(
-                        node["tag"] == "script"
-                        and node["attrs"].get("src") == "/cockpit/static/dropdowns.js"
-                        for node in page.nodes
-                    ),
-                    1,
-                )
+                # Statistics bundles the common theme and dropdown handler.
+                # Verify the served bytes, irrespective of the asset names.
+                with self.client.get(links[0]["attrs"]["href"]) as css:
+                    self.assertEqual(css.status_code, 200)
+                    self.assertTrue(
+                        css.data.startswith((ROOT / "static/ui.css").read_bytes())
+                    )
+                dropdowns = (ROOT / "static/dropdowns.js").read_bytes()
+                copies = 0
+                for node in page.nodes:
+                    if node["tag"] == "script" and "src" in node["attrs"]:
+                        with self.client.get(node["attrs"]["src"]) as script:
+                            self.assertEqual(script.status_code, 200)
+                            copies += script.data.count(dropdowns)
+                self.assertEqual(copies, 1)
                 ids = [
                     node["attrs"]["id"] for node in page.nodes if "id" in node["attrs"]
                 ]
