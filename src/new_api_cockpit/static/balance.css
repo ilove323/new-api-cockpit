@@ -7,6 +7,9 @@
 .balance-dialog .balance-toggle { flex-direction: row; align-items: center; color: var(--ui-foreground); font-size: 14px; }
 .balance-toggle input { width: 16px; }
 .balance-dialog p { font-size: 12px; line-height: 1.6; }
+.ledger-currency { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; font-size: 12px; color: var(--ui-muted-text); }
+.balance-dialog .ledger-currency .currency-switch { flex: none; }
+.ledger-currency span { overflow-wrap: anywhere; }
 #balance-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0; padding: 18px 0; border-block: 1px solid var(--ui-border); }
 #balance-summary dt { font-size: 12px; color: var(--ui-muted-text); margin-bottom: 6px; }
 #balance-summary dd { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0; overflow-wrap: anywhere; }
@@ -14,7 +17,8 @@
 .balance-alert strong { font-size: 14px; color: var(--ui-danger); }
 .balance-alert p { margin: 6px 0; }
 .balance-dialog table { min-width: 0; }
-.balance-dialog td, .balance-dialog th { white-space: normal; }
+.balance-dialog td, .balance-dialog th { white-space: normal; font-variant-numeric: tabular-nums; }
+@media (min-width:701px) { #balance-history-preview td { white-space: nowrap; } }
 .balance-dialog td:not(:first-child), .balance-dialog th:not(:first-child) { text-align: right; }
 #balance-alert-list:empty::after { content: '暂无警报'; color: var(--ui-muted-text); font-size: 12px; }
 .settings-tabs { display: flex; gap: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--ui-border); }
@@ -29,5 +33,7 @@
 .usage-channel-status.disabled { color: var(--ui-warning); background: color-mix(in oklch, var(--ui-warning) 10%, white); }
 .usage-channel-status.deleted { color: var(--ui-muted-text); background: var(--ui-muted); }
 .usage-channel-empty { color: var(--ui-muted-text); font-size: 12px; }
-.usage-channel-fieldset .danger-button { width: 100%; margin-top: 12px; }
-@media (max-width:700px) { #balance-summary dd { font-size: 20px; } }
+#balance-recalculate { width: 100%; margin-top: 12px; }
+@media (max-width:700px) {
+  #balance-summary dd { font-size: 20px; }
+}

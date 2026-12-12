@@ -142,8 +142,8 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `PUT` | `/cockpit/api/statistics/balance/settings` | 保存当前账本设置 |
 | `GET` | `/cockpit/api/statistics/balance/usage-channels` | 当前账本的渠道库存 |
 | `POST` | `/cockpit/api/statistics/balance/check` | 手工余额检查与报警 |
-| `POST` | `/cockpit/api/statistics/balance/recalculate-history/preview` | 追溯预览 |
-| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 确认重建归档 |
+| `POST` | `/cockpit/api/statistics/balance/recalculate-history/preview` | 只读核对历史消费 |
+| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 暂停覆盖归档，返回 409 |
 | `GET` | `/cockpit/api/statistics/balance/channel` | 读取指定通知渠道的配置与状态 |
 | `PUT` | `/cockpit/api/statistics/balance/channel` | 保存指定通知渠道的配置与开关 |
 | `POST` | `/cockpit/api/statistics/balance/channel/test` | 发送测试通知 |
@@ -207,7 +207,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/statistics/balance?scope_id=3" \
 
 | 字段 | 含义 |
 |---|---|
-| site / currency | 站点名 / `CNY` |
+| site / currency | 站点名 / 本次金额单位（`CNY` 或 `USD`），跟随站点；人民币汇率无效时使用 `USD` |
 | scope | 仅显式传 `scope_id` 时返回账本标识 |
 | total_quota | 账本设置的总额度 |
 | used_quota | 起始月份以来已归档费用 + 本月实时费用 |
@@ -234,7 +234,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/statistics/alert?scope_id=3" \
 返回 `{"has_alert":false,"alert":null}`，或 `{"has_alert":true,"alert":{...}}`。
 `alert` 含 `title`、`scope_id`、`scope_name`、`site_name`、`budget`、`spent`、`remaining`、
 `threshold`、`currency`、`checked_at`、`timezone`；金额为 number，时间带时区，`timezone` 为 `Asia/Shanghai`。
-显式选择账本时响应顶层也带 `scope`。并发检查冲突返回 409。
+显式选择账本时响应顶层也带 `scope`。币种与实时余额接口一致，以 `currency` 为准。并发检查冲突返回 409。
 剩余额度严格小于阈值且账本监控启用时记录余额报警，并分别发送到所有已启用的通知渠道。
 关闭账本监控后不发送该账本余额报警；关闭某个通知渠道不影响其他已启用渠道。
 各渠道的发送状态通过通知配置接口查询，HTTP 200 不等于消息平台已送达。
@@ -373,12 +373,14 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
 ### 状态、渠道与检查
 
 `GET /cockpit/api/statistics/balance/status` 返回 `configured`、`scope`、`settings`、`state`、
-`months`、`alerts`、`valid`、`stale`。未配置监控库时仅返回 `{"configured":false}`。
+`months`、`alerts`、`currency_display`、`valid`、`stale`。未配置监控库时仅返回 `{"configured":false}`。
 默认读取最近检查状态；加 `live=1` 实时计算余额，不发送通知。
 `valid` 表示状态版本/月份有效，`stale` 表示过旧或异常；不要把无效状态当作真实零余额。
 
+`currency_display` 与用量列表使用同一组站点配置。读取金额请使用各对象的 `amounts.USD` 和 `amounts.CNY`（汇率无效时无 CNY），例如 `settings.amounts.CNY.budget`、`state.amounts.USD.remaining`、`months[0].amounts.CNY.amount`。金额为十进制字符串，先按原始额度汇总，再按当前站点配置换算。对象原有的直接金额字段保持账本单位（1 单位 = 500000 quota），不要直接标为元。
+
 - `settings`：`enabled`、`budget`、`threshold`、`start_month`、`version` 等。月份在响应中为 `YYYY-MM-01`。
-- `state`：`current_month`、`current_amount`、`archived_amount`、`remaining`、`checked_at`、`last_error` 等，可能为 null。
+- `state`：`current_month`、`current_amount`、`archived_amount`、`spent`（累计消费）、`remaining`、`checked_at`、`last_error` 等，可能为 null。
 - `months`：每月 `month`、`amount` 等归档字段；金额按渠道当前归属汇总，原始逐渠道费用一直保留。
 - `alerts`：当前账本保存的报警记录，不是全站操作记录。
 
@@ -397,33 +399,23 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
 curl --fail-with-body -X PUT "$BASE_URL/cockpit/api/statistics/balance/settings?scope_id=3" \
   -H "Authorization: Bearer $ADMIN_PAT" -H 'Content-Type: application/json' \
   -H 'X-Statistics-Request: 1' \
-  --data '{"enabled":true,"budget":"10000.00","threshold":"2000.00","start_month":"2026-01","version":1}'
+  --data '{"enabled":true,"budget":{"amount":"6800.00","currency":"CNY"},"threshold":null,"quote":{"quota_per_unit":"500000","usd_cny_rate":"6.8"},"start_month":"2026-01","version":1}'
 ```
 
-所有示例中的版本号都应替换为刚读取的实际值。
-`enabled` 为布尔值；金额非负、最多两位小数、最大 999999999999；`start_month` 为 `YYYY-MM`，
-范围从 1970-01 至本月；`version` 为当前设置正整数版本。成功返回 `{"saved":true}`，版本冲突 409。
-关闭监控会清除当前账本报警，不删除费用；保存可以补齐缺失归档，但不等于重建已有历史。
+先读 `/balance/status`，将 `settings.version`、`currency_display.quota_per_unit`、`currency_display.usd_cny_rate` 代入示例。
+`budget` 和 `threshold` 分别传原始金额字符串和币种（`USD` / `CNY`），或传 `null` 保留该字段。上例只修改总额度，阈值不变。
+输入金额非负，最多两位小数，最大 999999999999。保存时以本站配置折算为账本单位，最后按六位小数舍入一次。换算配置变化返回 409 和 `BALANCE_QUOTE_CHANGED`，需重新读取。
+旧调用不传 `quote` 时，两个字段都必须是原来的账本单位数值，不与币种对象混用。
 
-### 追溯历史计费
+`enabled` 为布尔值，`start_month` 为 `YYYY-MM`（1970-01 至本月）。成功返回 `{"saved":true}`，版本冲突 409。
+关闭监控会清除当前账本报警，不删除费用；保存可以补齐缺失归档，不覆盖已有历史。
 
-1. `POST /cockpit/api/statistics/balance/recalculate-history/preview`：请求体与保存余额设置一致。
-2. 核对返回 `rows` 的逐月 `before`、`after`。响应另含 `version`、`scope_id`、
-   `rebuild_scope: "all"`、`affects_all_scopes: true`、`warning`。
-3. `POST /cockpit/api/statistics/balance/recalculate-history`：提交原设置及原预览行：
+### 核对历史消费
 
-```json
-{
-  "settings":{"enabled":true,"budget":"10000.00","threshold":"2000.00","start_month":"2026-01","version":1},
-  "preview":[{"month":"2026-01","before":"120.00","after":"125.00"}]
-}
-```
-
-`preview` 必须是前一步返回的**完整 rows 数组**，不是整个响应对象；这里仅展示一个月的结构。
-成功返回 `{"recalculated":true,"version":2,"months":1}`。会同时保存这次设置并递增版本。
-预览后数据/版本变化、没有可追溯数据或重算总额少于已有归档基线，返回 409，原归档不覆盖。
-预览行无效为 400。不能恢复 New API 已删除的日志。
-**重建的是这些月份所有渠道的原始归档，会影响所有账本，不仅查询参数选择的账本。**
+`POST /cockpit/api/statistics/balance/recalculate-history/preview` 请求体与保存余额设置一致，只读。
+读取 `rows[].amounts.CNY` 或 `rows[].amounts.USD` 中的 `before`、`after` 和 `difference`。差额为日志重算减原归档，先相减再换算。
+仅核对当前账本从起始月份到上月的数据；缺归档或日志的值及对应差额为 null。全区间无消费数据或设置版本冲突返回 409。
+`POST /cockpit/api/statistics/balance/recalculate-history` 暂停写入，返回 409，不改变设置或归档。
 
 ### 全局通知渠道
 
@@ -557,6 +549,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/23/action" \
 
 响应包括 `mode`、`amount`、`currency`、`total_amount`、`amount_units`（每人增减的正整数额度）和 `quote`（每美元额度、汇率以及本次预览的 `check` 校验值）。
 `users` 含每个目标的 `id`、`username`、`before`、`estimated_after`，金额按输入币种返回。
+另一币种的每人金额和总额见 `equivalent_amount`、`equivalent_total_amount`，各用户的余额见 `equivalent_before`、`equivalent_after`。这些字段按本次预览的实际整数额度换算，汇率无效时为 null。仅供显示，不作为执行参数。
 预览不扣款、不冻结账户、不产生操作记录。USD 金额乘每美元额度；CNY 金额先除汇率再乘每美元额度，最后四舍五入。
 输入必须大于 0 且不超过 1000000000，取整前的精确额度须在 1 至 500000000000000 之间。
 
@@ -904,11 +897,12 @@ curl -N --fail-with-body "$BASE_URL/cockpit/api/intelligence/test" \
 
 | 方法 | 地址 | 用途 |
 | --- | --- | --- |
-| `GET` | `/cockpit/api/manual/tokens` | 列出本人令牌，返回 `tokens`、`token_manager_path`；KEY 始终脱敏 |
+| `GET` | `/cockpit/api/manual/tokens` | 列出本人令牌，返回 `tokens`、`token_manager_path`、`currency_display`；KEY 始终脱敏 |
 | `POST` | `/cockpit/api/manual/models` | 按所选 KEY 查询 `/v1/models`，返回 `models: [{id, protocols}]`，不生成内容、不返回 KEY |
 | `POST` | `/cockpit/api/manual/key` | 明确复制时读取本人模型 KEY，返回 `key`（含 `sk-` 前缀）；响应敏感且禁止缓存 |
 
 启用的普通用户会话可用，管理页面仍要求管理员。管理员 PAT 也只读取该管理员自己的令牌。
+有限令牌保留原始整数 `remain_quota`，另提供 `remain_quota_usd` 供按站点汇率换算。不限额看 `unlimited_quota`，不把剩余额度当作账户余额。没有有限令牌或无法读取换算配置时，`currency_display` 为 null，省略 `remain_quota_usd`，仍可按权限读取模型和复制配置。
 POST 使用 JSON、`X-Cockpit-Manual: 1`，请求体仅接受 `{"token_id": 123}`；最多 1024 字节。
 后台先读取官方本人令牌详情，验证归属、状态、有效期和额度，再调用官方 KEY 读取接口。
 模型目录调用受 KEY 的分组、模型限制和 IP 允许列表约束，不修改设置、不回退到全站目录。

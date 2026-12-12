@@ -65,10 +65,15 @@
     </section>
   </main>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">
-    <h2 id="confirm-title">确认额度变更</h2>
+    <div class="dialog-heading">
+      <h2 id="confirm-title">确认额度变更</h2>
+      <div id="preview-currency" class="detail-mode currency-switch" role="group" aria-label="调额预览显示币种" hidden>
+        <button type="button" data-preview-currency="CNY" disabled>RMB</button><button type="button" data-preview-currency="USD" disabled>USD</button>
+      </div>
+    </div>
     <p id="confirm-summary"></p>
     <p id="execution-progress" role="status" aria-live="polite"></p>
-    <div class="preview-wrap"><table><thead><tr><th>用户</th><th id="preview-before">当前剩余</th><th id="preview-change">调整金额</th><th id="preview-after">预计余额</th><th>执行结果</th></tr></thead><tbody id="preview-rows"></tbody></table></div>
+    <div class="preview-wrap"><table class="money-comparison"><thead><tr><th>用户</th><th id="preview-before">当前剩余</th><th id="preview-change">调整金额</th><th id="preview-after">预计余额</th><th>执行结果</th></tr></thead><tbody id="preview-rows"></tbody></table></div>
     <p class="warning">预览仅供核对；最终按提交时的实际余额增减，不会覆盖余额。确认后请勿重复提交。</p>
     <div class="dialog-actions"><button id="cancel" type="button">取消</button><button id="apply" type="button">确认执行</button></div>
   </dialog>

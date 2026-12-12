@@ -42,8 +42,8 @@
     const original=Number(units).toLocaleString('zh-CN')+' 额度';
     if(!(divisor>0)||!Number.isFinite(divisor))return original+'（未记录换算配置）';
     const usd=Number(units)/divisor;
-    if(unit==='CNY'&&(!(rate>0)||!Number.isFinite(rate)))return currency.formatValue(usd,'USD')+'（未记录汇率）';
-    return currency.formatValue(unit==='CNY'?usd*rate:usd,unit);
+    if(unit==='CNY'&&(!(rate>0)||rate>1000000))return currency.formatValue(usd,'USD')+'（未记录汇率）';
+    return unit==='CNY'?currency.formatAtRate(usd,quote.usd_cny_rate):currency.formatValue(usd,'USD');
   }
   function summary(value,quote,header=false){
     const v=safe(value),parts=[];

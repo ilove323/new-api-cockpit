@@ -19,17 +19,29 @@ class Element {
   focus(){}
 }
 const rows=[{id:1,kind:'all',tag_value:''},{id:3,kind:'tag',tag_value:'<img src=x onerror=alert(1)>'},{id:2,kind:'ungrouped',tag_value:''}];
-const state=(enabled=false)=>({configured:true,settings:{enabled,budget:100,threshold:20,start_month:'2026-01',version:1},state:{remaining:10,current_amount:30,archived_amount:60,checked_at:'2026-09-22T10:00:00+08:00'},valid:true,alerts:[{remaining:10,threshold:20,updated_at:'2026-09-22T10:00:00+08:00'}],months:[{month:'2026-08',amount:60}]});
+const display={default_currency:'CNY',quota_per_unit:'500000',usd_cny_rate:'1',rate_source:'USDExchangeRate'};
+const quoted=(usd,cny=usd)=>({amounts:{USD:usd,CNY:cny}});
+const state=(enabled=false)=>({configured:true,currency_display:display,
+  settings:{enabled,...quoted({budget:'100',threshold:'20'}),start_month:'2026-01',version:1},
+  state:{...quoted({remaining:'10',current_amount:'30',archived_amount:'60',spent:'90'}),checked_at:'2026-09-22T10:00:00+08:00'},
+  valid:true,alerts:[{...quoted({remaining:'10',threshold:'20'}),updated_at:'2026-09-22T10:00:00+08:00'}],
+  months:[{month:'2026-08',...quoted({amount:'60'})}]});
 function harness(){
   const elements=new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Element()]));
-  const events={},calls=[];
+  const events={},calls=[],switches={};
+  for(const group of ['balance','budget','history']){
+    elements.set(group+'-rate',new Element());
+    switches['[data-'+group+'-currency]']=['CNY','USD'].map(unit=>{
+      const button=new Element();button.dataset[group+'Currency']=unit;elements.set(group+'-'+unit,button);return button;
+    });
+  }
   const ctx={URL,URLSearchParams,AbortController,DOMException,Event,console,Number,Date,Option:class extends Element {constructor(label,value){super();this.textContent=label;this.value=value;}},
     location:{origin:'https://example.test',href:'https://example.test/cockpit/statistics/?scope_id=1',search:'?scope_id=1'},history:{replaceState(){}},
-    document:{getElementById:id=>elements.get(id),createElement:()=>new Element(),querySelectorAll:selector=>selector==='#scope-tabs button'?elements.get('scope-tabs').children:[]},
+    document:{getElementById:id=>elements.get(id),createElement:()=>new Element(),querySelectorAll:selector=>selector==='#scope-tabs button'?elements.get('scope-tabs').children:switches[selector]||[]},
     addEventListener:(name,fn)=>(events[name]??=[]).push(fn),dispatchEvent:event=>{for(const fn of events[event.type]||[])fn(event);},
     fetch:async(url,options={})=>{calls.push({url,options});return {ok:true,json:async()=>url==='/cockpit/api/statistics/scopes'?{rows:rows.map(r=>({...r}))}:state()};},
     $:id=>elements.get(id),number:n=>String(n),cell:(tr,value)=>{const el=new Element();el.textContent=value;tr.append(el);return el;}};
-  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/scopes.js'),ctx);
+  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/report-currency.js'),ctx);vm.runInContext(read('static/scopes.js'),ctx);
   const scope=vm.runInContext('Scope',ctx);
   return {ctx,scope,elements,calls,run:code=>vm.runInContext(code,ctx),balance:()=>vm.runInContext(read('static/balance.js'),ctx)};
 }
@@ -71,6 +83,7 @@ test('enabled monitor checks only current scope; notification API is global',asy
 });
 test('settings store enabled flag and read-only channels, without exclusions',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
+  await h.elements.get('balance-gear').fire('click');
   h.elements.get('balance-enabled').checked=true;
   const body=h.run('balanceSettingsBody()');assert.equal(body.enabled,true);assert.ok(!('excluded_channel_ids' in body));
   h.run("renderUsageChannels([{channel_id:4,channel_name:'<script>',channel_status:1,deleted:false}])");
@@ -95,7 +108,7 @@ test('template static IDs, script order, scoped reports/export and global notifi
 });
 test('old balance settings save cannot reopen dialogs in the new ledger',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
-  h.run('balanceVersion=1');h.elements.get('balance-save').disabled=false;
+  await h.elements.get('balance-gear').fire('click');
   let release;
   const before=h.ctx.fetch;
   h.ctx.fetch=async(url,options={})=>options.method==='PUT'?{ok:true,json:()=>new Promise(resolve=>release=resolve)}:before(url,options);
@@ -109,15 +122,10 @@ test('scope switching preserves global notification form and settings',async()=>
   await h.elements.get('scope-tabs').children[1].fire('click');await settle();
   assert.equal(h.elements.get('channel-app-id').value,'global-app');assert.equal(h.run('channelVersion'),7);assert.equal(h.run('channelDirty'),true);
 });
-test('history overwrite explicitly warns about all-ledger impact',()=>{
-  const balance=read('static/balance.js');assert.ok(balance.includes('其他账本的历史金额和余额也可能变化'));
-  assert.ok(html.includes('以下仅展示当前账本的逐月金额对比，不代表全部影响范围'));
-  assert.ok(html.includes('确认重建所有账本归档'));
-});
 test('disabling and saving monitor retains selected ledger and all navigation',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
   await h.elements.get('scope-tabs').children[1].fire('click');await settle();
-  h.run('balanceVersion=1');h.elements.get('balance-save').disabled=false;
+  await h.elements.get('balance-gear').fire('click');
   h.elements.get('balance-enabled').checked=false;
   await h.elements.get('balance-form').fire('submit');
   const put=h.calls.find(c=>c.options.method==='PUT');
@@ -131,25 +139,101 @@ test('disabling and saving monitor retains selected ledger and all navigation',a
   assert.ok(!h.calls.some(c=>c.url.includes('/check')));
   assert.equal(h.elements.get('balance-months').children[0].children[1].textContent,'¥ 60.00');
 });
-test('monthly archive tables format money without changing source values or non-table formatter',()=>{
-  const h=harness();h.balance();
-  h.run(`balanceData=${JSON.stringify({...state(),months:[{month:'2026-08',amount:1234.567891},{month:'2026-07',amount:0.0049}]})};renderBalance()`);
-  const rows=h.elements.get('balance-months').children;
-  assert.equal(rows[0].children[1].textContent,'¥ 1,234.57');
-  assert.equal(rows[1].children[1].textContent,'¥ 0.00');
-  assert.equal(h.run('balanceData.months[0].amount'),1234.567891);
-  assert.equal(h.run('balanceMoney(1234.567891)'),'¥ 1234.567891');
-});
-test('history comparison table formats before, after and difference without rounding preview data',async()=>{
+test('budget, spent, remaining, alerts and months switch locally from unrounded amounts',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
-  const row={month:'2026-08',before:1234.567891,after:1240.123456};
-  h.ctx.confirm=()=>true;
-  h.ctx.fetch=async()=>({ok:true,json:async()=>({rows:[row]})});
-  await h.elements.get('balance-recalculate').fire('click');
-  const cells=h.elements.get('balance-history-preview-rows').children[0].children;
-  assert.deepEqual(cells.map(c=>c.textContent),['2026-08','¥ 1,234.57','¥ 1,240.12','¥ 5.56']);
-  assert.equal(h.run('historyPreview.rows[0].before'),row.before);
-  assert.equal(h.run('historyPreview.rows[0].after'),row.after);
+  const data=state(true);
+  data.currency_display={...display,usd_cny_rate:'6.8'};
+  data.settings={...data.settings,...quoted({budget:'1250',threshold:'300'},{budget:'8500',threshold:'2040'})};
+  data.state={...data.state,...quoted({spent:'1000.004',remaining:'249.996',current_amount:'100',archived_amount:'900.004'},
+    {spent:'6800.0272',remaining:'1699.9728',current_amount:'680',archived_amount:'6120.0272'})};
+  data.alerts=[quoted({remaining:'249.996',threshold:'300'},{remaining:'1699.9728',threshold:'2040'})];
+  data.months=[{month:'2026-08',...quoted({amount:'900.004'},{amount:'6120.0272'})}];
+  h.ctx.fetch=async(url,options)=>{h.calls.push({url,options});return {ok:true,json:async()=>data}};
+  const el=id=>h.elements.get(id);
+  const cards=()=>el('balance-summary').children.map(e=>e.children[1].textContent);
+  await el('balance-bell').fire('click');
+  const count=h.calls.length;
+  for(let i=0;i<4;i++){
+    assert.deepEqual(cards(),['¥ 8,500.00','¥ 2,040.00','¥ 6,120.03','¥ 680.00','¥ 6,800.03','¥ 1,699.97']);
+    await el('balance-USD').fire('click');
+    assert.deepEqual(cards(),['$ 1,250.00','$ 300.00','$ 900.00','$ 100.00','$ 1,000.00','$ 250.00']);
+    assert.match(el('balance-alert-list').children[0].children[1].textContent,/剩余 \$ 250.00，低于阈值 \$ 300.00/);
+    assert.equal(el('balance-months').children[0].children[1].textContent,'$ 900.00');
+    await el('balance-CNY').fire('click');
+  }
+  assert.equal(h.calls.length,count);
+  assert.equal(h.run('window.CockpitReportCurrency.currency'),'USD');
+});
+test('amount drafts keep their original unit, empty stays empty, untouched budget is not round-tripped',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const data=state();
+  data.currency_display={...display,usd_cny_rate:'6.8'};
+  data.settings={...data.settings,...quoted({budget:'1234.567891',threshold:'20'},{budget:'8395.0616588',threshold:'136'})};
+  h.ctx.fetch=async(url,options={})=>{h.calls.push({url,options});return {ok:true,json:async()=>data}};
+  const el=id=>h.elements.get(id);
+  await el('balance-gear').fire('click');
+  const count=h.calls.length;
+  assert.equal(el('balance-budget').value,'8395.06');
+  const field=el('balance-threshold');
+  field.value='';await field.fire('input');await el('budget-USD').fire('click');
+  assert.equal(field.value,'');
+  assert.equal(el('balance-budget').value,'1234.57');
+  await el('budget-CNY').fire('click');
+  field.value='100.01';await field.fire('input');
+  await el('budget-USD').fire('click');
+  assert.equal(field.value,'14.71');
+  await el('budget-CNY').fire('click');
+  assert.equal(field.value,'100.01');
+  await el('budget-USD').fire('click');
+  assert.equal(h.calls.length,count);
+  await el('balance-form').fire('submit');
+  const sent=JSON.parse(h.calls.find(c=>c.options.method==='PUT').options.body);
+  assert.equal(sent.budget,null);
+  assert.deepEqual(sent.threshold,{amount:'100.01',currency:'CNY'});
+  assert.deepEqual(sent.quote,{quota_per_unit:'500000',usd_cny_rate:'6.8'});
+});
+test('history displays exact differences, missing months and independent switches; never writes',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const el=id=>h.elements.get(id);
+  await el('balance-gear').fire('click');
+  const rows=[{month:'2026-08',...quoted(
+    {before:'1.004',after:'1.006',difference:'0.002'},
+    {before:'6.8272',after:'6.8408',difference:'0.0136'})},
+    {month:'2026-09',...quoted({before:null,after:'0.25',difference:null},{before:null,after:'1.7',difference:null})}];
+  const calls=[];
+  h.ctx.fetch=async url=>{calls.push(url);return {ok:true,json:async()=>({rows,currency_display:{...display,usd_cny_rate:'6.8'}})}};
+  await el('balance-recalculate').fire('click');
+  const cells=i=>el('balance-history-preview-rows').children[i].children.map(x=>x.textContent);
+  assert.deepEqual(cells(0),['2026-08','¥ 6.8272','¥ 6.8408','¥ 0.0136']);
+  assert.deepEqual(cells(1),['2026-09','—','¥ 1.70','—']);
+  await el('history-USD').fire('click');
+  assert.deepEqual(cells(0),['2026-08','$ 1.004','$ 1.006','$ 0.002']);
+  assert.equal(el('budget-CNY').attrs['aria-pressed'],'true');
+  assert.deepEqual(calls,['/cockpit/api/statistics/balance/recalculate-history/preview?scope_id=1']);
+});
+test('unusable RMB rate defaults to USD and leaves the RMB switch disabled',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const data={...state(),currency_display:{...display,usd_cny_rate:null}};
+  h.ctx.fetch=async()=>({ok:true,json:async()=>data});
+  await h.elements.get('balance-gear').fire('click');
+  for(const name of ['balance','budget'])assert.equal(h.elements.get(name+'-CNY').disabled,true);
+  assert.match(h.elements.get('balance-budget-label').textContent,/USD/);
+});
+test('a switch preserves mixed-unit edits and rounds a half-cent only for display',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const data={...state(),currency_display:{...display,default_currency:'USD',usd_cny_rate:'7.3'}};
+  h.ctx.fetch=async()=>({ok:true,json:async()=>data});
+  const el=id=>h.elements.get(id);
+  await el('balance-gear').fire('click');
+  el('balance-budget').value='0.35';await el('balance-budget').fire('input');
+  await el('budget-CNY').fire('click');
+  assert.equal(el('balance-budget').value,'2.56');
+  el('balance-threshold').value='0.73';await el('balance-threshold').fire('input');
+  await el('budget-USD').fire('click');
+  assert.equal(el('balance-threshold').value,'0.10');
+  const body=JSON.parse(h.run('JSON.stringify(balanceSettingsBody())'));
+  assert.deepEqual(body.budget,{amount:'0.35',currency:'USD'});
+  assert.deepEqual(body.threshold,{amount:'0.73',currency:'CNY'});
 });
 test('delayed old balance read cannot overwrite new ledger monthly data',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();

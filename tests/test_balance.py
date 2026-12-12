@@ -7,12 +7,27 @@ from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 
-from new_api_cockpit import balance
+from new_api_cockpit import balance, ledger_money
 from new_api_cockpit import timers
 from new_api_cockpit.app import app
 
 
 class BalanceTest(unittest.TestCase):
+    def setUp(self):
+        self.ledger = self.enterContext(
+            patch.object(
+                ledger_money,
+                "load",
+                return_value=ledger_money.LedgerMoney.from_options(
+                    {
+                        "SystemName": "三生AI网关",
+                        "general_setting.quota_display_type": "CNY",
+                        "USDExchangeRate": "1",
+                    }
+                ),
+            )
+        )
+
     def test_external_balance_api_uses_bearer_and_live_snapshot(self):
         snapshot = {
             "configured": True,
@@ -31,7 +46,6 @@ class BalanceTest(unittest.TestCase):
                 return_value={"id": 1, "username": "test_admin", "role": 100},
             ) as verify,
             patch("new_api_cockpit.balance.snapshot", return_value=snapshot) as load,
-            patch("new_api_cockpit.app.load_site_name", return_value="三生AI网关"),
             patch("new_api_cockpit.balance.check_once") as check,
         ):
             response = app.test_client().get(
@@ -86,6 +100,109 @@ class BalanceTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.get_json()["code"], 503)
 
+    def test_replay_one_quota_total_under_each_site_quote_without_repricing(self):
+        raw = ledger_money.stored_quota(500002000)
+        self.assertEqual(raw, Decimal("1000.004"))
+        snapshot = dict(
+            configured=True,
+            valid=True,
+            settings=dict(budget=Decimal("1250"), threshold=Decimal("300")),
+            state=dict(
+                archived_amount=Decimal("990.004"),
+                current_amount=Decimal("10"),
+                remaining=Decimal("1250") - raw,
+                checked_at=datetime.now(balance.TZ),
+            ),
+            alerts=[],
+            months=[dict(amount=Decimal("990.004"))],
+        )
+        client = app.test_client()
+        for default, rate, unit, expected in [
+            ("CNY", "1", "500000", "1000.004"),
+            ("CNY", "6.8", "500000", "6800.0272"),
+            ("USD", "6.8", "1000000", "500.002"),
+            ("CNY", "6.8", "1000000", "3400.0136"),
+        ]:
+            self.ledger.return_value = ledger_money.LedgerMoney.from_options(
+                {
+                    "general_setting.quota_display_type": default,
+                    "QuotaPerUnit": unit,
+                    "USDExchangeRate": rate,
+                }
+            )
+            with (
+                self.subTest(default=default, rate=rate, unit=unit),
+                patch(
+                    "new_api_cockpit.app.verify_pat",
+                    return_value={"id": 1, "username": "fixture", "role": 100},
+                ),
+                patch.object(balance, "snapshot", return_value=snapshot),
+            ):
+                res = client.get(
+                    "/cockpit/api/statistics/balance",
+                    headers={"Authorization": "Bearer fixture"},
+                )
+                self.assertEqual(res.status_code, 200)
+                data = res.json["data"]
+                self.assertEqual(data["currency"], default)
+                self.assertEqual(Decimal(str(data["used_quota"])), Decimal(expected))
+                self.assertEqual(data["usage_percent"], 80.00)
+                view = ledger_money.status(snapshot)
+                self.assertEqual(
+                    view["state"]["amounts"][default]["spent"], Decimal(expected)
+                )
+                self.assertEqual(
+                    view["settings"]["amounts"][default]["budget"] - Decimal(expected),
+                    view["state"]["amounts"][default]["remaining"],
+                )
+                self.assertEqual(snapshot["months"], [dict(amount=Decimal("990.004"))])
+
+    def test_budget_writes_use_both_original_currencies_and_fail_closed_on_stale_quote(
+        self,
+    ):
+        options = {"QuotaPerUnit": "1000000", "USDExchangeRate": "6.8"}
+        ledger = ledger_money.LedgerMoney.from_options(options)
+        self.ledger.return_value = ledger
+        body = self.body(
+            quote=ledger.site.quote(),
+            budget={"amount": "100.01", "currency": "CNY"},
+            threshold={"amount": "5.01", "currency": "USD"},
+        )
+        values = balance.validate_settings(body)
+        self.assertEqual(values["budget"], Decimal("29.414706"))
+        self.assertEqual(values["threshold"], Decimal("10.02"))
+        self.ledger.assert_called_once_with()
+        with self.assertRaises(ledger_money.QuoteChanged):
+            balance.validate_settings(
+                dict(body, quote={"quota_per_unit": "500000", "usd_cny_rate": "6.8"})
+            )
+        with self.assertRaises(ledger_money.QuoteChanged):
+            balance.validate_settings(
+                dict(body, quote={"quota_per_unit": "1000000", "usd_cny_rate": "7"})
+            )
+        for invalid in [
+            dict(budget="100"),
+            dict(threshold={"amount": "10", "currency": "GBP"}),
+            dict(quote=None),
+            dict(budget={"amount": "", "currency": "USD"}),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                balance.validate_settings({**body, **invalid})
+        self.ledger.return_value = ledger_money.LedgerMoney.from_options(
+            {
+                **options,
+                "general_setting.quota_display_type": "CNY",
+                "USDExchangeRate": "0",
+            }
+        )
+        self.assertEqual(self.ledger.return_value.currency, "USD")
+        with self.assertRaises(ValueError):
+            balance.validate_settings(body)
+        self.assertEqual(
+            balance.validate_settings(dict(body, budget=None))["threshold"],
+            Decimal("10.02"),
+        )
+
     def test_balance_recalculates_each_time_without_alert_side_effects(self):
         fixture = {
             "configured": True,
@@ -104,7 +221,6 @@ class BalanceTest(unittest.TestCase):
                 return_value={"id": 1, "username": "test_admin", "role": 100},
             ),
             patch("new_api_cockpit.balance.snapshot", return_value=fixture) as load,
-            patch("new_api_cockpit.app.load_site_name", return_value="fixture"),
             patch("new_api_cockpit.balance.check_once") as check,
             patch("new_api_cockpit.notifications.notify_safely") as notify,
         ):
@@ -131,12 +247,38 @@ class BalanceTest(unittest.TestCase):
             timers.next_balance_run(after), datetime(2026, 9, 17, 10, tzinfo=balance.TZ)
         )
 
+    def test_changed_rate_rejects_write_before_touching_monitor_database(self):
+        with (
+            patch("new_api_cockpit.app.request_identity", side_effect=fixture_identity),
+            patch.object(balance, "connect") as monitor,
+        ):
+            res = app.test_client().put(
+                "/cockpit/api/statistics/balance/settings",
+                auth=session_auth("test_admin"),
+                headers={"X-Statistics-Request": "1"},
+                json=self.body(
+                    quote=dict(quota_per_unit="500000", usd_cny_rate="6.8"),
+                    budget=dict(amount="680", currency="CNY"),
+                    threshold=None,
+                ),
+            )
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.json["code"], "BALANCE_QUOTE_CHANGED")
+        monitor.assert_not_called()
+
     def test_manual_check_endpoint(self):
         with (
             patch("new_api_cockpit.app.request_identity", side_effect=fixture_identity),
             patch("new_api_cockpit.balance.check_once", return_value=True) as check,
             patch(
-                "new_api_cockpit.balance.snapshot", return_value={"configured": True}
+                "new_api_cockpit.balance.snapshot",
+                return_value={
+                    "configured": True,
+                    "settings": {"budget": 45, "threshold": 7},
+                    "state": None,
+                    "alerts": [],
+                    "months": [],
+                },
             ) as snapshot,
         ):
             client = app.test_client()
@@ -255,21 +397,8 @@ class BalanceTest(unittest.TestCase):
                 auth=session_auth("test_admin"),
                 headers={"X-Statistics-Request": "1"},
             )
-            self.assertEqual(
-                response.get_json(),
-                {"recalculated": True, "version": 2, "months": 1},
-            )
-            recalculate.assert_called_once_with(body, preview_rows, "test_admin")
-            recalculate.side_effect = balance.HistoryPreviewChanged()
-            self.assertEqual(
-                client.post(
-                    apply_url,
-                    json=payload,
-                    auth=session_auth("test_admin"),
-                    headers={"X-Statistics-Request": "1"},
-                ).status_code,
-                409,
-            )
+            self.assertEqual(response.status_code, 409)
+            recalculate.assert_not_called()
 
     def test_month_boundaries(self):
         self.assertEqual(

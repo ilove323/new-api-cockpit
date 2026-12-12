@@ -142,6 +142,16 @@ dialog p { overflow-wrap: anywhere; }
 .dialog-heading, .schedule-heading { justify-content: space-between; margin-bottom: 16px; }
 .dialog-heading h2, .schedule-heading h2 { margin: 0; }
 .preview-wrap { max-height: 420px; }
+@media (max-width:700px) {
+  .money-comparison thead { display: none; }
+  table.money-comparison, .money-comparison tbody { display: block; }
+  .money-comparison tr { display: grid; height: auto; padding: 10px 14px; }
+  .money-comparison tr + tr { border-top: 1px solid var(--ui-border); }
+  .money-comparison td { padding: 4px 0; border: 0; overflow-wrap: anywhere; }
+  .money-comparison td:first-child { font-weight: 600; }
+  .money-comparison td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .money-comparison td[data-label]::before { content: attr(data-label); flex: none; color: var(--ui-muted-text); }
+}
 .preview-wrap td:nth-child(2), .preview-wrap td:nth-child(3), .preview-wrap th:nth-child(2), .preview-wrap th:nth-child(3) { text-align: right; }
 @media (max-width: 767px) {
   input:not([type=checkbox]), select, textarea, .search-control > input { font-size: 16px; }

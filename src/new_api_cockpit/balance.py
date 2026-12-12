@@ -8,6 +8,7 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
+from new_api_cockpit import ledger_money
 from new_api_cockpit.report import TZ
 from new_api_cockpit.locks import BALANCE_LOCK
 
@@ -198,13 +199,30 @@ def usage_channels_snapshot(scope_id=1):
     return result
 
 
-def validate_settings(body, today=None):
+def validate_settings(body, today=None, *, ledger=None):
     if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
         raise ValueError("请填写有效的监控设置。")
+    if "currency" in body:
+        raise ValueError("请分别指定总额度和报警阈值的币种。")
+    explicit = "quote" in body
+    if explicit and (
+        not isinstance(body["quote"], dict)
+        or not {"quota_per_unit", "usd_cny_rate"} <= body["quote"].keys()
+    ):
+        raise ValueError("请重新读取账本换算配置。")
     values = {}
     for key in ("budget", "threshold"):
+        raw = body.get(key)
+        if explicit:
+            # A null field explicitly keeps its full-precision stored value.
+            if key in body and raw is None:
+                values[key] = None
+                continue
+            if not isinstance(raw, dict) or not isinstance(raw.get("amount"), str):
+                raise ValueError("请填写金额和币种，未编辑的金额请传 null。")
+            raw = raw["amount"]
         try:
-            value = Decimal(str(body.get(key)))
+            value = Decimal(str(raw))
         except InvalidOperation:
             raise ValueError("额度和阈值必须是非负金额。") from None
         if (
@@ -213,6 +231,10 @@ def validate_settings(body, today=None):
             or value != value.quantize(Decimal(".01"))
         ):
             raise ValueError("额度和阈值最多两位小数，且不能为负数或过大。")
+        if explicit:
+            if ledger is None:
+                ledger = ledger_money.load()
+            value = ledger.setting(value, body[key].get("currency"), body["quote"])
         values[key] = value
     try:
         month = datetime.strptime(body["start_month"], "%Y-%m").date()
@@ -254,8 +276,8 @@ class HistoryPreviewChanged(Exception):
 
 def update_settings(conn, values, username, scope_id=1):
     row = conn.execute(
-        """UPDATE balance_settings SET budget=%(budget)s,
-        threshold=%(threshold)s,start_month=%(start_month)s,enabled=%(enabled)s,
+        """UPDATE balance_settings SET budget=COALESCE(%(budget)s,budget),
+        threshold=COALESCE(%(threshold)s,threshold),start_month=%(start_month)s,enabled=%(enabled)s,
         version=version+1,updated_at=now(),updated_by=%(username)s
         WHERE scope_id=%(scope_id)s AND version=%(version)s RETURNING *""",
         dict(values, username=username, scope_id=scope_id),
@@ -284,9 +306,9 @@ def audit_settings(conn, row, username):
 def save_settings(body, username, scope_id=1):
     from new_api_cockpit import scopes
 
+    values = validate_settings(body)
     scopes.refresh_scopes()
     scope_id = scopes.get_scope(scope_id)["id"]
-    values = validate_settings(body)
     with connect() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (BALANCE_LOCK,))
         row = update_settings(conn, values, username, scope_id)
@@ -297,9 +319,21 @@ def save_settings(body, username, scope_id=1):
     return row
 
 
-def history_calculation(conn, body, now, scope_id=1):
+def require_archive_coverage(conn, months, details):
+    """Guard archive writes, not comparisons: a reduction needs to be visible."""
+    baseline = conn.execute(
+        "SELECT month,amount FROM balance_months WHERE month=ANY(%s::date[])",
+        (months,),
+    ).fetchall()
+    for row in baseline:
+        total = sum((r["amount"] for r in details.get(row["month"], [])), Decimal(0))
+        if total < row["amount"]:
+            raise ArchiveDataMissing()
+
+
+def history_calculation(conn, body, now, scope_id=1, *, ledger=None):
     """Read complete per-channel history and build a protected monthly comparison."""
-    values = validate_settings(body)
+    values = validate_settings(body, ledger=ledger)
     current = now.date().replace(day=1)
     months = month_list(values["start_month"], current)
     if not months:
@@ -316,19 +350,7 @@ def history_calculation(conn, body, now, scope_id=1):
         )
     }
     details = source_channel_amounts(months, now)
-    baseline = {
-        r["month"]: r["amount"]
-        for r in conn.execute(
-            "SELECT month,amount FROM balance_months WHERE month=ANY(%s::date[])",
-            (months,),
-        ).fetchall()
-    }
-    raw = {
-        m: sum((r["amount"] for r in details.get(m, [])), Decimal(0)) for m in months
-    }
-    if any(m in baseline and raw[m] < baseline[m] for m in months) or not any(
-        details.values()
-    ):
+    if not any(details.values()):
         raise ArchiveDataMissing()
     mapping = {
         r["channel_id"]: r["scope_id"]
@@ -352,31 +374,40 @@ def history_calculation(conn, body, now, scope_id=1):
 
 
 def history_preview(body, now=None, scope_id=1):
-    """Return the complete monthly comparison that an administrator must confirm."""
+    """Compare the selected ledger without refreshing or writing its inventory."""
     from new_api_cockpit import scopes
 
-    scopes.refresh_scopes()
-    scope_id = scopes.get_scope(scope_id)["id"]
     now = (now or datetime.now(TZ)).astimezone(TZ)
+    ledger = ledger_money.load()
     with connect() as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (BALANCE_LOCK,))
-        values, months, archived, _, amounts = history_calculation(
-            conn, body, now, scope_id
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        scope_id = scopes.get_scope(scope_id, conn)["id"]
+        values, months, archived, details, amounts = history_calculation(
+            conn, body, now, scope_id, ledger=ledger
+        )
+    rows = []
+    for month in months:
+        before = archived.get(month)
+        after = amounts[month] if details.get(month) else None
+        diff = after - before if before is not None and after is not None else None
+        rows.append(
+            ledger.view(
+                dict(
+                    month=month.strftime("%Y-%m"),
+                    before=str(before) if before is not None else None,
+                    after=str(after) if after is not None else None,
+                    difference=diff,
+                ),
+                "before",
+                "after",
+                "difference",
+            )
         )
     return {
         "version": values["version"],
         "scope_id": scope_id,
-        "rebuild_scope": "all",
-        "affects_all_scopes": True,
-        "warning": "将重建这些月份所有账本的归档，不仅当前账本。",
-        "rows": [
-            {
-                "month": month.strftime("%Y-%m"),
-                "before": str(archived.get(month, Decimal(0))),
-                "after": str(amounts[month]),
-            }
-            for month in months
-        ],
+        "currency_display": ledger.display,
+        "rows": rows,
     }
 
 
@@ -422,6 +453,7 @@ def recalculate_history(body, preview_rows, username, now=None, scope_id=1):
         }
         if expected != actual:
             raise HistoryPreviewChanged()
+        require_archive_coverage(conn, months, details)
         row = update_settings(conn, values, username, scope_id)
         audit_settings(conn, row, username)
         write_channel_archives(conn, months, details)
@@ -474,7 +506,7 @@ def source_channel_amounts(months, now):
                COALESCE(MAX(NULLIF(btrim(channel_name),'')),
                  CASE WHEN channel_id IS NULL THEN '未标记渠道'
                       ELSE '渠道 #' || channel_id::text END) AS channel_name,
-               SUM(quota::numeric)/500000 AS amount
+               SUM(quota::numeric) AS quota
                FROM logs WHERE type=2 AND ("""
             + " OR ".join(ranges)
             + ") GROUP BY 1,channel_id",
@@ -482,6 +514,7 @@ def source_channel_amounts(months, now):
         ).fetchall()
     result = {month: [] for month in months}
     for row in rows:
+        row["amount"] = ledger_money.stored_quota(row.pop("quota"))
         result[row["month"]].append(row)
     return result
 
@@ -545,19 +578,7 @@ def archive_missing(conn, first, now):
     if not missing:
         return
     details = source_channel_amounts(missing, now)
-    baseline = {
-        row["month"]: row["amount"]
-        for row in conn.execute(
-            "SELECT month,amount FROM balance_months WHERE month = ANY(%s::date[])",
-            (missing,),
-        ).fetchall()
-    }
-    raw = {
-        month: sum((row["amount"] for row in details.get(month, [])), Decimal(0))
-        for month in missing
-    }
-    if any(month in baseline and raw[month] < baseline[month] for month in missing):
-        raise ArchiveDataMissing()
+    require_archive_coverage(conn, missing, details)
     write_channel_archives(conn, missing, details)
     sync_channel_inventory(conn, source_channels())
 
@@ -586,14 +607,14 @@ def source_amounts(months, now):
         rows = conn.execute(
             """SELECT date_trunc('month',to_timestamp(created_at)
             AT TIME ZONE 'Asia/Shanghai')::date AS month,
-            SUM(quota::numeric)/500000 AS amount FROM logs
+            SUM(quota::numeric) AS quota FROM logs
             WHERE type=2 AND ("""
             + " OR ".join(ranges)
             + ")"
             + " GROUP BY 1",
             params,
         ).fetchall()
-    found = {row["month"]: row["amount"] for row in rows}
+    found = {row["month"]: ledger_money.stored_quota(row["quota"]) for row in rows}
     return {month: found.get(month, Decimal(0)) for month in months}
 
 

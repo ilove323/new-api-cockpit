@@ -5,9 +5,38 @@ let channelLoaded=null,channelRequest=0;
 const channelInputs=['channel-enabled','channel-app-id','channel-secret','channel-receive-type','channel-receive-id','channel-webhook-url','channel-signing-enabled','channel-signing-secret',
   'channel-wecom-webhook-url','channel-wecom-mentioned-list','channel-wecom-mentioned-mobile-list',
   'channel-email-host','channel-email-port','channel-email-security','channel-email-auth-enabled','channel-email-username','channel-email-password','channel-email-from-address','channel-email-from-name','channel-email-recipients'];
-let historyPreview=null;
-const balanceMoney=value=>value===null||value===undefined?'—':'¥ '+number(value,2);
-const balanceTableMoney=value=>value===null||value===undefined?'—':'¥ '+Number(value).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+let historyPreview=null,budgetSettings=null;
+const budgetFields=['budget','threshold'];
+const budgetEdits=new Map();
+const ledgerFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+const ledgerDetail=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:12});
+const inputFormat=new Intl.NumberFormat('en-US',{useGrouping:false,minimumFractionDigits:2,maximumFractionDigits:2});
+// Each dialog keeps its own selection. A click never fetches, checks or saves.
+function ledgerSelector(area,render){
+  const units=window.CockpitReportCurrency.create();
+  const sync=units.bind(area,render,()=> 'detail');
+  return {
+    get currency(){return units.currency;},
+    oppositeDraft:units.oppositeDraft,
+    configure(display){
+      units.configure(display);
+      sync();
+      $(area+'-rate').textContent=units.rate===null?'本站汇率无效，仅显示 USD':
+        '1 USD = '+display.usd_cny_rate+' RMB'+(units.source==='new_api_default'?'（New API 默认）':'');
+    },
+    format(row,key){
+      const value=row?.amounts?.[units.currency]?.[key];
+      if(value==null)return '—';
+      const magnitude=Math.abs(Number(value));
+      if(area!=='history'&&magnitude>=0.0001&&magnitude<1)return units.formatValue(value,units.currency);
+      const precise=area==='history'||magnitude<0.0001;
+      return units.symbol+' '+(precise?ledgerDetail:ledgerFormat).format(value);
+    },
+  };
+}
+const ledgerView=ledgerSelector('balance',renderBalance);
+const historyView=ledgerSelector('history',renderHistory);
+const budgetView=ledgerSelector('budget',showBudgetInputs);
 const balanceTime=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'—';
 async function balanceRequest(path,options={}){
   const root=!path||path.startsWith('?')?'/cockpit/api/statistics/balance/status':'/cockpit/api/statistics/balance';
@@ -18,13 +47,37 @@ async function balanceRequest(path,options={}){
   return data;
 }
 function balanceWrite(method,body){return {method,headers:{'Content-Type':'application/json','X-Statistics-Request':'1'},body:JSON.stringify(body)};}
+// Keep the typed decimal and its unit, not the rounded text shown after a switch.
+for(const key of budgetFields){
+  const field=$('balance-'+key);
+  field.addEventListener('input',()=>{
+    budgetEdits.set(key,{amount:field.value,currency:budgetView.currency});
+  });
+}
+function showBudgetInputs(){
+  if(!budgetSettings)return;
+  const unit=budgetView.currency;
+  for(const key of budgetFields){
+    const field=$('balance-'+key);
+    const name=key==='budget'?'总额度':'剩余额度报警阈值';
+    $('balance-'+key+'-label').textContent=name+'（'+(unit==='CNY'?'RMB':'USD')+'）';
+    const edit=budgetEdits.get(key);
+    if(!edit)field.value=inputFormat.format(budgetSettings.settings.amounts[unit][key]);
+    else if(edit.amount===''||edit.currency===unit)field.value=edit.amount;
+    else field.value=budgetView.oppositeDraft(edit);
+  }
+}
 function balanceSettingsBody(){
-  return {enabled:$('balance-enabled').checked,budget:$('balance-budget').value,threshold:$('balance-threshold').value,start_month:$('balance-start').value,version:balanceVersion};
+  const {quota_per_unit,usd_cny_rate}=budgetSettings.currency_display;
+  return {enabled:$('balance-enabled').checked,start_month:$('balance-start').value,version:balanceVersion,
+    budget:budgetEdits.get('budget')??null,threshold:budgetEdits.get('threshold')??null,
+    quote:{quota_per_unit,usd_cny_rate}};
 }
 function renderBalance(){
   const data=balanceData;
   $('balance-summary').replaceChildren();$('balance-months').replaceChildren();$('balance-alert-list').replaceChildren();
-  if(!data.configured){$('balance-status').textContent='余额监控数据库尚未配置。';return;}
+  if(!data?.configured){$('balance-status').textContent='余额监控数据库尚未配置。';return;}
+  ledgerView.configure(data.currency_display);
   const s=data.settings,state=data.state;
   $('balance-bell').classList.toggle('alert-active',s.enabled&&data.alerts.some(a=>!a.resolved_at));
   $('balance-bell').setAttribute('aria-label',s.enabled&&data.alerts.some(a=>!a.resolved_at)?'余额警报：余额不足':'余额警报');
@@ -32,18 +85,19 @@ function renderBalance(){
   $('balance-status').textContent=!s.enabled?'监控未启用':!data.valid?'等待定时任务更新':
     `截至 ${balanceTime(state.checked_at)}（北京时间）${data.stale?' · 数据更新延迟':''}`;
   if(s.enabled&&state?.last_error)$('balance-status').textContent+=' · '+state.last_error;
-  for(const [label,value] of [['总额度',s.budget],['已归档消费',data.valid?state.archived_amount:null],['本月消费',data.valid?state.current_amount:null],['剩余额度',data.valid?state.remaining:null]]){
-    const div=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=balanceMoney(value);div.append(dt,dd);$('balance-summary').append(div);
+  const checked=data.valid?state:null;
+  for(const [label,row,key] of [['总额度',s,'budget'],['报警阈值',s,'threshold'],['已归档消费',checked,'archived_amount'],['本月消费',checked,'current_amount'],['累计消费',checked,'spent'],['剩余额度',checked,'remaining']]){
+    const div=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=ledgerView.format(row,key);div.append(dt,dd);$('balance-summary').append(div);
   }
   for(const a of (s.enabled?data.alerts:[])){
     const div=document.createElement('div');div.className='balance-alert';
     const title=document.createElement('strong');title.textContent=a.resolved_at?'余额不足 · 已解除':'余额不足 · 活动中';
-    const detail=document.createElement('p');detail.textContent=`剩余 ${balanceMoney(a.remaining)}，${a.resolved_at?'报警阈值':'低于阈值'} ${balanceMoney(a.threshold)}`;
+    const detail=document.createElement('p');detail.textContent=`剩余 ${ledgerView.format(a,'remaining')}，${a.resolved_at?'报警阈值':'低于阈值'} ${ledgerView.format(a,'threshold')}`;
     const time=document.createElement('p');time.textContent=`检查时间：${balanceTime(a.updated_at)}`;
     div.append(title,detail,time);
     $('balance-alert-list').append(div);
   }
-  for(const m of data.months){const tr=document.createElement('tr');cell(tr,m.month.slice(0,7));cell(tr,balanceTableMoney(m.amount));$('balance-months').append(tr);}
+  for(const m of data.months){const tr=document.createElement('tr');cell(tr,m.month.slice(0,7));cell(tr,ledgerView.format(m,'amount'));$('balance-months').append(tr);}
   if(!data.months.length){const tr=document.createElement('tr');cell(tr,'暂无月度归档').colSpan=2;$('balance-months').append(tr);}
 }
 async function refreshBalance(live=false){
@@ -80,20 +134,26 @@ async function loadUsageChannels(){
 async function openBalanceSettings(){
   if(!Scope.current)return;
   const ticket=Scope.epoch;
+  balanceVersion=null;budgetSettings=null;budgetEdits.clear();
   setSettingsTab('balance');$('balance-settings').showModal();
   $('balance-save').disabled=true;$('balance-recalculate').disabled=true;
   $('balance-settings-status').textContent='正在读取当前账本设置…';
   $('usage-channel-options').replaceChildren();
   $('balance-enabled').checked=false;
-  for(const id of ['balance-budget','balance-threshold','balance-start'])$(id).value='';
+  for(const id of ['balance-budget','balance-threshold','balance-start']){
+    $(id).value='';$(id).disabled=true;
+  }
   // Global notification form is not reset by ledger changes.
   if(channelVersion===null)loadChannel();
   try{
     const data=await refreshBalance();Scope.guard(ticket);
     if(!data?.configured){$('balance-settings-status').textContent='余额监控数据库尚未配置，请稍后重试。';return;}
     const settings=data.settings;balanceVersion=settings.version;
-    $('balance-enabled').checked=settings.enabled;$('balance-budget').value=settings.budget;
-    $('balance-threshold').value=settings.threshold;$('balance-start').value=(settings.start_month||'').slice(0,7);
+    budgetSettings=data;
+    budgetView.configure(data.currency_display);
+    showBudgetInputs();
+    $('balance-enabled').checked=settings.enabled;$('balance-start').value=(settings.start_month||'').slice(0,7);
+    for(const id of ['balance-budget','balance-threshold','balance-start'])$(id).disabled=false;
     await loadUsageChannels();Scope.guard(ticket);
     $('balance-settings-status').textContent='';$('balance-save').disabled=false;$('balance-recalculate').disabled=false;
   }catch(e){if(ticket===Scope.epoch)$('balance-settings-status').textContent=e.message;}
@@ -123,47 +183,36 @@ $('balance-form').addEventListener('submit',async event=>{
   }catch(e){if(ticket===Scope.epoch)$('balance-settings-status').textContent=e.message;}
   finally{if(ticket===Scope.epoch)$('balance-save').disabled=false;}
 });
+function renderHistory(){
+  $('balance-history-preview-rows').replaceChildren();
+  for(const row of historyPreview?.rows||[]){
+    const tr=document.createElement('tr');
+    cell(tr,row.month);
+    for(const [key,label] of [['before','原归档金额'],['after','日志重算金额'],['difference','差额']]){
+      cell(tr,historyView.format(row,key)).dataset.label=label;
+    }
+    $('balance-history-preview-rows').append(tr);
+  }
+}
 $('balance-recalculate').addEventListener('click',async()=>{
+  if(!budgetSettings||$('balance-recalculate').disabled||$('balance-save').disabled)return;
   const ticket=Scope.epoch;
-  const warnings=[
-    '追溯会重建所选起始月份至上月所有渠道、所有分组及“全部”账本的归档，不仅影响当前账本。是否继续？',
-    '渠道启用状态不影响原始归档；如果查询失败或整个区间没有数据，系统会报错并保留旧归档。再次确认？',
-    '预览只展示当前账本的逐月金额对比，但确认写入将影响所有账本。确定生成预览吗？',
-  ];
-  if(warnings.some(message=>!window.confirm(message)))return;
   $('balance-recalculate').disabled=true;$('balance-save').disabled=true;
-  $('balance-settings-status').textContent='正在读取完整历史渠道计费，请勿关闭页面…';
+  $('balance-settings-status').textContent='正在核对历史消费…';
   try{
     const settings=balanceSettingsBody();
     const result=await balanceRequest('/recalculate-history/preview',balanceWrite('POST',settings));
-    Scope.guard(ticket);historyPreview={settings,rows:result.rows,scope_id:Scope.current.id};
-    $('balance-history-preview-rows').replaceChildren();
-    for(const row of result.rows){
-      const tr=document.createElement('tr');
-      cell(tr,row.month);cell(tr,balanceTableMoney(row.before));cell(tr,balanceTableMoney(row.after));cell(tr,balanceTableMoney(Number(row.after)-Number(row.before)));
-      $('balance-history-preview-rows').append(tr);
-    }
-    $('balance-history-preview-status').textContent='';
-    $('balance-settings-status').textContent='预览仅展示当前账本；确认后将重建所选月份的所有渠道及分组归档。';
+    Scope.guard(ticket);
+    if(!$('balance-settings').open||balanceVersion!==settings.version)return;
+    historyPreview=result;
+    historyView.configure(result.currency_display);
+    renderHistory();
+    $('balance-settings-status').textContent='';
     $('balance-history-preview').showModal();
   }catch(e){if(ticket===Scope.epoch)$('balance-settings-status').textContent=e.message;}
   finally{if(ticket===Scope.epoch){$('balance-recalculate').disabled=false;$('balance-save').disabled=false;}}
 });
-$('balance-history-apply').addEventListener('click',async()=>{
-  if(!historyPreview||historyPreview.scope_id!==Scope.current?.id)return;
-  const ticket=Scope.epoch;
-  if(!window.confirm('确认重建所选起始月份至上月所有渠道、所有分组及“全部”账本归档？本页对比仅包含当前账本，其他账本的历史金额和余额也可能变化。'))return;
-  $('balance-history-apply').disabled=true;
-  $('balance-history-preview-status').textContent='正在再次核对并写入完整渠道归档…';
-  try{
-    const result=await balanceRequest('/recalculate-history',balanceWrite('POST',{settings:historyPreview.settings,preview:historyPreview.rows}));
-    Scope.guard(ticket);balanceVersion=result.version;historyPreview=null;
-    $('balance-history-preview').close();$('balance-settings').close();$('balance-alerts').showModal();
-    await refreshBalance(true);
-  }catch(e){if(ticket===Scope.epoch)$('balance-history-preview-status').textContent=e.message;}
-  finally{if(ticket===Scope.epoch)$('balance-history-apply').disabled=false;}
-});
-$('balance-history-preview').addEventListener('close',()=>{historyPreview=null;$('balance-history-preview-status').textContent='';});
+$('balance-history-preview').addEventListener('close',()=>{historyPreview=null;});
 function channelButtons(){
   for(const id of channelInputs){
     $(id).disabled=channelBusy||channelVersion===null;
@@ -259,7 +308,7 @@ $('channel-test').addEventListener('click',async()=>{
   finally{channelBusy=false;channelButtons();}
 });
 window.addEventListener('scopechange',()=>{
-  balanceData=null;balanceVersion=null;historyPreview=null;
+  balanceData=null;balanceVersion=null;historyPreview=null;budgetSettings=null;budgetEdits.clear();
   for(const id of ['balance-settings','balance-alerts','balance-history-preview'])$(id).close();
   for(const id of ['balance-summary','balance-months','balance-alert-list','usage-channel-options','balance-history-preview-rows'])$(id).replaceChildren();
   const name=Scope.name(Scope.current);
@@ -268,7 +317,7 @@ window.addEventListener('scopechange',()=>{
   $('balance-history-preview-title').textContent=name+' · 历史计费对比';
   $('balance-bell').classList.remove('alert-active');$('balance-bell').setAttribute('aria-label','余额警报');
   $('balance-bell').disabled=false;$('balance-gear').disabled=false;
-  $('balance-history-apply').disabled=false;$('balance-save').disabled=true;
+  $('balance-save').disabled=true;
   $('balance-status').textContent='正在读取当前账本…';
   refreshBalance().catch(()=>{});
 });

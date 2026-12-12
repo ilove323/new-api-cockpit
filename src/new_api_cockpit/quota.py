@@ -239,13 +239,16 @@ def preview(username, body, *, pat_credential=None):
                 for i in range(0, len(ids), CONCURRENT_REQUESTS)
             ]
         other = "CNY" if adjustment.currency == "USD" else "USD"
+
+        def equivalent(quota):
+            return str(site.from_quota(quota, other)) if site.usd_cny_rate else None
+
         return {
             **price,
             "mode": mode,
             "total_amount": str(total),
-            "equivalent_amount": str(site.from_quota(units, other))
-            if site.usd_cny_rate
-            else None,
+            "equivalent_amount": equivalent(units),
+            "equivalent_total_amount": equivalent(units * len(ids)),
             "users": [
                 {
                     "id": uid,
@@ -258,6 +261,8 @@ def preview(username, body, *, pat_credential=None):
                             targets[uid]["quota"] + delta, adjustment.currency
                         )
                     ),
+                    "equivalent_before": equivalent(targets[uid]["quota"]),
+                    "equivalent_after": equivalent(targets[uid]["quota"] + delta),
                 }
                 for uid in ids
             ],

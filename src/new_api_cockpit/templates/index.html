@@ -136,6 +136,15 @@
       </div>
     </section>
   </main>
+  {% macro ledger_currency(area, label) %}
+    <div class="ledger-currency">
+      <div class="detail-mode currency-switch" role="group" aria-label="{{ label }}币种">
+        <button type="button" data-{{ area }}-currency="CNY" disabled>RMB</button>
+        <button type="button" data-{{ area }}-currency="USD" disabled>USD</button>
+      </div>
+      <span id="{{ area }}-rate"></span>
+    </div>
+  {% endmacro %}
   <dialog id="balance-settings" class="balance-dialog" aria-labelledby="balance-settings-title">
     <h2 id="balance-settings-title">余额监控设置</h2>
     <div class="settings-tabs" role="tablist" aria-label="监控设置">
@@ -146,15 +155,15 @@
       <form id="balance-form">
         <p id="balance-scope-label"></p>
         <label class="balance-toggle"><input id="balance-enabled" type="checkbox">启用余额监控</label>
-        <label>总额度（元）<input id="balance-budget" type="number" min="0" max="999999999999" step="0.01" required></label>
-        <label>剩余额度报警阈值（元）<input id="balance-threshold" type="number" min="0" max="999999999999" step="0.01" required></label>
+        {{ ledger_currency('budget', '预算与阈值') }}
+        <label><span id="balance-budget-label">总额度</span><input id="balance-budget" type="number" min="0" max="999999999999" step="0.01" required></label>
+        <label><span id="balance-threshold-label">剩余额度报警阈值</span><input id="balance-threshold" type="number" min="0" max="999999999999" step="0.01" required></label>
         <label>累计起始月份（北京时间）<input id="balance-start" type="month" required></label>
         <fieldset class="usage-channel-fieldset">
           <legend>当前账本所属渠道（只读）</legend>
           <p>渠道标签决定所属账本，与用户模型明细的分组筛选无关。</p>
           <div id="usage-channel-options" class="usage-channel-options" aria-label="当前账本所属渠道"></div>
-          <p>追溯历史计费会重建所选起始月份至上月的所有渠道、所有分组及“全部”账本归档，不仅影响当前账本。</p>
-          <button id="balance-recalculate" class="danger-button" type="button">追溯历史计费</button>
+          <button id="balance-recalculate" type="button">核对历史消费</button>
         </fieldset>
         <p id="balance-settings-status" role="status"></p>
         <div class="dialog-actions"><button type="button" data-close="balance-settings">关闭</button><button id="balance-save" type="submit">保存余额设置</button></div>
@@ -205,18 +214,18 @@
   </dialog>
   <dialog id="balance-history-preview" class="balance-dialog balance-wide" aria-labelledby="balance-history-preview-title">
     <div class="dialog-heading"><h2 id="balance-history-preview-title">历史渠道计费对比</h2><button type="button" data-close="balance-history-preview">关闭</button></div>
-    <p>以下仅展示当前账本的逐月金额对比，不代表全部影响范围。确认后会重建所选起始月份至上月的所有渠道、所有分组及“全部”账本归档；其他账本的历史金额和余额也可能变化。额度设置仅保存到当前账本。</p>
-    <div class="balance-table"><table><thead><tr><th>月份</th><th>原归档金额（元）</th><th>重新读取金额（元）</th><th>差额（元）</th></tr></thead><tbody id="balance-history-preview-rows"></tbody></table></div>
-    <p id="balance-history-preview-status" role="status"></p>
-    <div class="dialog-actions"><button type="button" data-close="balance-history-preview">取消</button><button id="balance-history-apply" class="danger-button" type="button">确认重建所有账本归档</button></div>
+    {{ ledger_currency('history', '历史消费对比') }}
+    <p>按本站当前配置核对至上月。缺少归档或消费日志的月份用「—」表示。</p>
+    <div class="balance-table"><table class="money-comparison"><thead><tr><th>月份</th><th>原归档金额</th><th>日志重算金额</th><th>差额</th></tr></thead><tbody id="balance-history-preview-rows"></tbody></table></div>
   </dialog>
   <dialog id="balance-alerts" class="balance-dialog balance-wide" aria-labelledby="balance-alerts-title">
     <div class="dialog-heading"><h2 id="balance-alerts-title">余额与警报</h2><button type="button" data-close="balance-alerts">关闭</button></div>
+    {{ ledger_currency('balance', '余额与警报') }}
     <p id="balance-status" role="status"></p>
     <dl id="balance-summary"></dl>
     <h3>警报记录</h3><div id="balance-alert-list"></div>
     <h3>月度消费归档</h3>
-    <div class="balance-table"><table><thead><tr><th>月份（北京时间）</th><th>消费金额（元）</th></tr></thead><tbody id="balance-months"></tbody></table></div>
+    <div class="balance-table"><table><thead><tr><th>月份（北京时间）</th><th>消费金额</th></tr></thead><tbody id="balance-months"></tbody></table></div>
   </dialog>
 </body>
 </html>

@@ -1,6 +1,7 @@
 """Disposable source and monitor schemas, simulated external writes only."""
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from session_fixture import fixture_identity, session_auth
 from new_api_cockpit import (
     balance,
     currency_display,
+    ledger_money,
     operation_records as records,
     quota,
     quota_schedule as schedules,
@@ -193,6 +195,75 @@ class CurrencyActionsTest(TestCase):
         )
         entries = records.detail("admin", "management", result["operation_id"])
         self.assertEqual([r["user_id"] for r in entries["rows"]], [2, 3, 4, 5, 6])
+
+    def test_same_quota_on_user_key_manual_preview_and_ledger_after_site_changes(self):
+        with self.source() as conn:
+            conn.execute("UPDATE users SET quota=350000 WHERE id=2")
+            conn.execute("UPDATE tokens SET remain_quota=350000 WHERE id=10")
+
+        def own_list(path, credential, user_id):
+            self.assertEqual(path, "/api/token/?p=1&page_size=100")
+            self.assertEqual(user_id, 2)
+            with self.source() as conn:
+                token = conn.execute(
+                    "SELECT id,user_id,remain_quota,unlimited_quota,status,expired_time,name FROM tokens WHERE user_id=%s",
+                    (user_id,),
+                ).fetchone()
+            return {"data": {"items": [token], "total": 1}}
+
+        for unit, rate, usd, cny in [
+            ("500000", "1", "0.7", "0.7"),
+            ("1000000", "7.3", "0.35", "2.555"),
+            ("1000000", "6.8", "0.35", "2.38"),
+            ("1000000", "0", "0.35", None),
+        ]:
+            self.option("QuotaPerUnit", unit)
+            self.option("USDExchangeRate", rate)
+            users = quota.list_users()
+            user = next(row for row in users["rows"] if row["id"] == 2)
+            tokens = keys.list_grouped("admin", {})
+            with (
+                patch(
+                    "new_api_cockpit.app.request_identity",
+                    side_effect=lambda: {**fixture_identity(), "id": 2, "role": 1},
+                ),
+                patch("new_api_cockpit.manual.upstream", side_effect=own_list),
+            ):
+                manual = (
+                    app.test_client()
+                    .get("/cockpit/api/manual/tokens", auth=session_auth("user-2"))
+                    .json
+                )
+            preview = self.post({**self.request, "currency": "USD"}, "preview").json
+            with patch.object(ledger_money.psycopg, "connect", self.source):
+                ledger = ledger_money.load()
+            amounts = ledger.view(
+                {"amount": ledger_money.stored_quota(350000)}, "amount"
+            )["amounts"]
+            for item in (users, tokens, manual):
+                actual = item["currency_display"]["usd_cny_rate"]
+                if cny is None:
+                    self.assertIsNone(actual)
+                else:
+                    self.assertEqual(Decimal(actual), Decimal(rate))
+            for value in (
+                user["quota_usd"],
+                tokens["rows"][0]["tokens"][0]["remain_quota_usd"],
+                manual["tokens"][0]["remain_quota_usd"],
+                preview["users"][0]["before"],
+                amounts["USD"]["amount"],
+            ):
+                self.assertEqual(Decimal(value), Decimal(usd))
+            if cny:
+                self.assertEqual(
+                    Decimal(preview["users"][0]["equivalent_before"]), Decimal(cny)
+                )
+                self.assertEqual(amounts["CNY"]["amount"], Decimal(cny))
+            else:
+                self.assertIsNone(preview["users"][0]["equivalent_before"])
+                self.assertNotIn("CNY", amounts)
+        self.send.assert_not_called()
+        self.key_send.assert_not_called()
 
     def test_key_uses_latest_remaining_value_and_never_credits_account(self):
         self.option("QuotaPerUnit", "1000000")

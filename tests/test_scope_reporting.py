@@ -13,7 +13,7 @@ from unittest.mock import patch
 import psycopg
 from psycopg.rows import dict_row
 from new_api_cockpit.app import app
-from new_api_cockpit import report
+from new_api_cockpit import report, ledger_money
 
 TAG = {"id": 3, "kind": "tag", "tag_value": "esencloud"}
 
@@ -152,7 +152,6 @@ class ScopeReportingTest(unittest.TestCase):
             ("get", "balance/usage-channels", "usage_channels_snapshot", []),
             ("put", "balance/settings", "save_settings", None),
             ("post", "balance/recalculate-history/preview", "history_preview", {}),
-            ("post", "balance/recalculate-history", "recalculate_history", {}),
         ]
         for method, path, function, result in cases:
             with (
@@ -198,7 +197,13 @@ class ScopeReportingTest(unittest.TestCase):
             patch(
                 "new_api_cockpit.app.balance.snapshot", return_value=fixture
             ) as snapshot,
-            patch("new_api_cockpit.app.load_site_name", return_value="test"),
+            patch.object(
+                ledger_money,
+                "load",
+                return_value=ledger_money.LedgerMoney.from_options(
+                    {"SystemName": "test"}
+                ),
+            ),
         ):
             response = self.client.get(
                 "/cockpit/api/statistics/balance?scope_id=3",

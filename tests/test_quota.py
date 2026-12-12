@@ -318,6 +318,40 @@ class QuotaTest(unittest.TestCase):
                 )
         self.assertEqual(opener.open.call_count, 3)
 
+    def test_preview_equivalents_use_integer_delta_and_original_balance_for_each_user(
+        self,
+    ):
+        options = {"USDExchangeRate": "7.3", "QuotaPerUnit": "500000"}
+        conn = FakeConn(
+            dict(operator=self.operator, targets=self.targets, options=options)
+        )
+        with (
+            patch.object(quota, "connect", return_value=conn),
+            patch.object(quota, "_call_manage") as send,
+        ):
+            result = quota.preview(
+                "admin",
+                dict(user_ids=[2, 3], mode="subtract", amount="100", currency="CNY"),
+            )
+            # 6,849,315 raw units per person. Do not multiply a rounded $13.70.
+            self.assertEqual(result["equivalent_amount"], "13.69863")
+            self.assertEqual(result["equivalent_total_amount"], "27.39726")
+            self.assertEqual(
+                [
+                    (r["equivalent_before"], r["equivalent_after"])
+                    for r in result["users"]
+                ],
+                [("1.16", "-12.53863"), ("2.32", "-11.37863")],
+            )
+            options["USDExchangeRate"] = "0"
+            result = quota.preview(
+                "admin", dict(user_ids=[2, 3], mode="add", amount="20", currency="USD")
+            )
+            self.assertIsNone(result["equivalent_total_amount"])
+            self.assertIsNone(result["users"][0]["equivalent_after"])
+            self.assertEqual(result["users"][0]["estimated_after"], "21.16")
+            send.assert_not_called()
+
     def test_page_auth_and_mutation_header(self):
         client = app.test_client()
         self.assertEqual(client.get("/cockpit/users/").status_code, 302)

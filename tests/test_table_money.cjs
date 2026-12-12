@@ -368,6 +368,23 @@ test('CNY site: detail toggle covers prices and totals in place without querying
 function switchButton(h,area,unit){
   return h.context.document.querySelectorAll('[data-'+area+'-currency]').find(b=>b.dataset[area+'Currency']===unit);
 }
+test('site and historical conversion agree on decimal ties, then keep their own rates',()=>{
+  const h=harness({rate:'7.3'}),view=h.context.window.CockpitReportCurrency;
+  for(const value of ['0.35',.35,'35e-2']){
+    assert.equal(view.format(value),'¥ 2.56');
+    assert.equal(view.formatAtRate(value,'7.3'),'¥ 2.56');
+    assert.equal(view.convert(value),2.555);
+  }
+  assert.equal(view.format('-0.35'),'¥ -2.56');
+  assert.equal(view.format('0.3499999999999999999'),'¥ 2.55');
+  view.configure({default_currency:'CNY',usd_cny_rate:'6.8'});
+  assert.equal(view.format('0.35'),'¥ 2.38');
+  assert.equal(view.formatAtRate('0.35','7.3'),'¥ 2.56');
+  view.configure({default_currency:'CNY',usd_cny_rate:null});
+  assert.equal(view.format('0.35'),'$ 0.35');
+  assert.equal(view.formatAtRate('0.35','7.3'),'¥ 2.56');
+  assert.equal(view.formatAtRate('0.35','0'),'—');
+});
 test('invalid exchange rate leaves all three areas in USD, disables CNY and the RMB-only export',async()=>{
   const h=harness({rate:null});await h.run('query()');
   for(const area of ['summary','ranking','detail']){

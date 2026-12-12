@@ -55,13 +55,17 @@ async function harness(settings={}){
   const buttons=[...html.matchAll(/data-detail-currency="([^"]+)"/g)].map(([,unit])=>{
     const button=new Element();button.dataset={detailCurrency:unit};return button;
   });
+  const previews=[...html.matchAll(/data-preview-currency="([^"]+)"/g)].map(([,unit])=>{
+    const button=new Element();button.dataset={previewCurrency:unit};return button;
+  });
   const calls=[];
   let rows=sample.map(r=>({...r}));
   const ctx={window:{},document:{getElementById:id=>elements.get(id),createElement:()=>new Element(),createTextNode:text=>({textContent:text}),
-    querySelectorAll:selector=>selector==='[data-detail-currency]'?buttons:[]},
+    querySelectorAll:selector=>selector==='[data-detail-currency]'?buttons:selector==='[data-preview-currency]'?previews:[]},
     fetch:async url=>{calls.push(url);return listResponse(rows,settings);}};
   vm.createContext(ctx);vm.runInContext(currencyScript,ctx);vm.runInContext(js,ctx);await settle();
   return {ctx,elements,calls,button:unit=>buttons.find(button=>button.dataset.detailCurrency===unit),
+    previewButton:unit=>previews.find(button=>button.dataset.previewCurrency===unit),
     run:code=>vm.runInContext(code,ctx),ids:()=>JSON.parse(vm.runInContext('JSON.stringify([...selected])',ctx)),
     setRows:value=>{rows=value;},change:async(id,checked)=>{elements.get(id).checked=checked;await elements.get(id).fire('change');}};
 }
@@ -149,16 +153,25 @@ test('adjustment currency is independent of the list; preview and confirmation u
     if(url==='/cockpit/api/users')return listResponse(sample);
     calls.push(JSON.parse(options.body));
     if(url.endsWith('/preview'))return {ok:true,json:async()=>({mode:'subtract',currency:'CNY',amount:'73',total_amount:'73',quote,
-      users:[{id:1,username:'alice',before:'7.3',estimated_after:'-65.7'}]})};
+      equivalent_amount:'10',equivalent_total_amount:'10',
+      users:[{id:1,username:'alice',before:'7.3',estimated_after:'-65.7',equivalent_before:'1',equivalent_after:'-9'}]})};
     return {ok:true,json:async()=>waveResponse([1])};
   };
   await el('preview').fire('click');
   assert.deepEqual(calls[0],{user_ids:[1],mode:'subtract',amount:'73',currency:'CNY'});
   assert.match(el('confirm-summary').textContent,/1 USD = 7.3 RMB/);
   assert.deepEqual(el('preview-rows').children[0].children.map(td=>td.textContent),['alice','7.3','−73','-65.7','待执行']);
+  assert.equal(el('preview-currency').hidden,false);
+  await h.previewButton('USD').fire('click');
+  assert.deepEqual(el('preview-rows').children[0].children.map(td=>td.textContent),['alice','1','−10','-9','待执行']);
+  assert.equal(el('amount-currency').value,'CNY');
+  assert.match(el('confirm-summary').textContent,/原输入每人 73 RMB/);
+  assert.equal(calls.length,1);
   await el('apply').fire('click');
   assert.deepEqual(calls[1],{...calls[0],quote});
   assert.equal(el('confirm-dialog').open,true);
+  await h.previewButton('CNY').fire('click');
+  assert.deepEqual(el('preview-rows').children[0].children.map(td=>td.textContent),['alice','7.3','−73','-65.7','成功']);
   assert.equal(el('preview-rows').children[0].children.at(-1).textContent,'成功');
   await el('apply').fire('click');
   assert.equal(calls.length,2);
@@ -174,6 +187,22 @@ test('changing input currency clears the amount and drops the previous in-flight
   unit.value='CNY';await unit.fire('change');
   release({mode:'add',currency:'USD',amount:'10',total_amount:'10',quote,users:[{id:1,username:'alice',before:1,estimated_after:11}]});await request;
   assert.equal(amount.value,'');assert.equal(h.run('pending'),null);assert.equal(h.elements.get('confirm-dialog').open,false);
+});
+test('a one-quota input remains exact when the site has no usable RMB rate',async()=>{
+  const h=await harness({default_currency:'CNY',usd_cny_rate:null});
+  const el=id=>h.elements.get(id);
+  h.run('selected.add(1)');el('amount').value='0.000002';el('mode').value='add';
+  h.ctx.fetch=async(url,options)=>{
+    assert.ok(url.endsWith('/preview'));
+    const body=JSON.parse(options.body);
+    return {ok:true,json:async()=>({...body,quote:{...quote,usd_cny_rate:null},total_amount:body.amount,
+      equivalent_amount:null,equivalent_total_amount:null,
+      users:[{id:1,username:'alice',before:'1',estimated_after:'1.000002'}]})};
+  };
+  await el('preview').fire('click');
+  assert.equal(el('preview-currency').hidden,true);
+  assert.match(el('confirm-summary').textContent,/0\.000002 USD/);
+  assert.equal(el('preview-rows').children[0].children[2].textContent,'+0.000002');
 });
 test('stale quote during a later group marks the whole unsent group and does not repeat the first',async()=>{
   const h=await harness();await confirmPreview(h,[1,2,3,4,5,6,7,8,9,10,11]);

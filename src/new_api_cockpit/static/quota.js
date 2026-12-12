@@ -5,6 +5,9 @@ let balancesAvailable = false;
 const listCurrency = window.CockpitReportCurrency;
 const balanceCells = new Map();
 const syncListCurrency = listCurrency.bind('detail',showBalances);
+const previewCurrency = listCurrency.create();
+const syncPreviewCurrency = previewCurrency.bind('preview',showPreviewMoney);
+let previewDisplay = null;
 let selected = new Set();
 let selectedGroups = new Set();
 let selectedStatuses = new Set(['enabled']);
@@ -50,8 +53,34 @@ const userStatus = user => user.status===1?'enabled':'disabled';
 function eligibleUsers(){return users.filter(user=>selectedStatuses.has(userStatus(user)));}
 function invalidatePreview(){
   if(executing)return;
-  previewVersion++;previewLoading=false;pending=null;
+  previewVersion++;previewLoading=false;pending=null;previewDisplay=null;
   byId('confirm-dialog').close();
+}
+function showPreviewMoney(){
+  if(!previewDisplay)return;
+  const {result,cells}=previewDisplay;
+  const unit=previewCurrency.selected('preview');
+  const converted=unit!==result.currency;
+  const add=result.mode==='add',label=unit==='CNY'?'RMB':'USD';
+  const shown=(value,symbol=true)=>previewCurrency.formatValue(value,unit,symbol);
+  const amount=converted?result.equivalent_amount:result.amount;
+  const total=converted?result.equivalent_total_amount:result.total_amount;
+  const rate=result.quote.usd_cny_rate;
+  const original=converted?` · 原输入每人 ${result.amount} ${result.currency==='CNY'?'RMB':'USD'}`:'';
+  const summary=value=>converted?'约 '+shown(value):value+' '+label;
+  byId('confirm-summary').textContent=`${result.users.length} 人，每人${add?'增加':'减少'} ${summary(amount)}，合计 ${summary(total)}${original}${rate?' · 1 USD = '+rate+' RMB':''}`;
+  byId('preview-before').textContent=`当前剩余（${label}）`;
+  byId('preview-change').textContent=`调整金额（${label}）`;
+  byId('preview-after').textContent=`预计余额（${label}）`;
+  const change=(add?'+':'−')+(converted?shown(amount,false):amount);
+  for(const {user,before,delta,after} of cells){
+    before.setAttribute('data-label',byId('preview-before').textContent);
+    delta.setAttribute('data-label',byId('preview-change').textContent);
+    after.setAttribute('data-label',byId('preview-after').textContent);
+    before.textContent=shown(converted?user.equivalent_before:user.before,false);
+    delta.textContent=change;
+    after.textContent=shown(converted?user.equivalent_after:user.estimated_after,false);
+  }
 }
 function pruneSelection(){
   const allowed=new Set(eligibleUsers().map(user=>user.id));
@@ -184,24 +213,23 @@ byId('preview').addEventListener('click',async()=>{
       throw new Error('预览与所选名单或币种不符，请刷新后重新预览。');
     }
     pending={...body,quote,wave_checks:result.wave_checks};
-    const unit=currency==='CNY'?'RMB':'USD',add=body.mode==='add';
-    const shown=(value,symbol=true)=>listCurrency.formatValue(value,currency,symbol);
-    const rate=quote.usd_cny_rate?` · 1 USD = ${quote.usd_cny_rate} RMB`:'';
-    const other=currency==='CNY'?'USD':'CNY';
-    const equivalent=result.equivalent_amount==null?'':`（约 ${listCurrency.formatValue(result.equivalent_amount,other)}）`;
-    byId('confirm-summary').textContent=`${result.users.length} 人，每人${add?'增加':'减少'} ${shown(result.amount)}${equivalent}，合计 ${shown(result.total_amount)}${rate}`;
-    byId('preview-before').textContent=`当前剩余（${unit}）`;
-    byId('preview-change').textContent=`调整金额（${unit}）`;
-    byId('preview-after').textContent=`预计余额（${unit}）`;
+    // This selector only changes display. Keep the signed submission and each
+    // user's execution status independent of the preview and user-list units.
+    previewCurrency.configure({...quote,default_currency:currency});
+    previewCurrency.select(currency,'preview');syncPreviewCurrency();
+    byId('preview-currency').hidden=previewCurrency.rate===null||result.equivalent_amount==null||
+      result.equivalent_total_amount==null||result.users.some(u=>u.equivalent_before==null||u.equivalent_after==null);
     const rows=byId('preview-rows');rows.replaceChildren();resultCells=new Map();
+    const cells=[];
     for(const user of result.users){
       const tr=document.createElement('tr');
-      for(const value of [user.username,shown(user.before,false),(add?'+':'−')+shown(result.amount,false),shown(user.estimated_after,false)]){
-        const td=document.createElement('td');td.textContent=value;tr.append(td);
-      }
-      const state=document.createElement('td');state.textContent='待执行';tr.append(state);
+      const name=document.createElement('td');name.textContent=user.username;
+      const before=document.createElement('td'),delta=document.createElement('td'),after=document.createElement('td');
+      cells.push({user,before,delta,after});tr.append(name,before,delta,after);
+      const state=document.createElement('td');state.setAttribute('data-label','执行结果');state.textContent='待执行';tr.append(state);
       resultCells.set(user.id,state);rows.append(tr);
     }
+    previewDisplay={result,cells};showPreviewMoney();
     byId('execution-progress').textContent='确认后每组最多 5 人并发，当前组全部返回后再发下一组。';
     byId('apply').disabled=false;byId('cancel').disabled=false;byId('cancel').textContent='取消';
     byId('confirm-dialog').showModal();status('请核对预览，再确认执行。');
@@ -210,7 +238,7 @@ byId('preview').addEventListener('click',async()=>{
 });
 for(const [id,event] of [['amount','input'],['mode','change']])byId(id).addEventListener(event,()=>{if(executing)return;invalidatePreview();render();});
 byId('cancel').addEventListener('click',()=>{if(executing)return;invalidatePreview();render();});
-byId('confirm-dialog').addEventListener('cancel',event=>{if(executing)event.preventDefault();else pending=null;});
+byId('confirm-dialog').addEventListener('cancel',event=>{if(executing)event.preventDefault();else{pending=null;previewDisplay=null;}});
 globalThis.addEventListener?.('beforeunload',event=>{if(executing){event.preventDefault();event.returnValue='';}});
 function setResult(userId,message){const cell=resultCells.get(userId);if(cell)cell.textContent=message;}
 byId('apply').addEventListener('click',async()=>{
@@ -246,7 +274,7 @@ byId('apply').addEventListener('click',async()=>{
   }finally{
     for(const id of body.user_ids.slice(attempted))setResult(id,'未发起');
     const remaining=body.user_ids.length-attempted;
-    const message=failedMessage?`已确认成功 ${succeeded} 人，后续 ${remaining} 人未发起；${failedMessage}`:`完成：${succeeded} 人，每人已${body.mode==='add'?'增加':'减少'} ${listCurrency.formatValue(body.amount,body.currency)}。`;
+    const message=failedMessage?`已确认成功 ${succeeded} 人，后续 ${remaining} 人未发起；${failedMessage}`:`完成：${succeeded} 人，每人已${body.mode==='add'?'增加':'减少'} ${body.amount} ${body.currency==='CNY'?'RMB':'USD'}。`;
     byId('execution-progress').textContent=message;status(message,!!failedMessage);
     executing=false;selected.clear();byId('cancel').disabled=false;byId('cancel').textContent='关闭';
     // Keep per-user results visible; the consumed confirmation cannot be replayed.

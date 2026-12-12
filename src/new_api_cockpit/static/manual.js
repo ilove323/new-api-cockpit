@@ -46,6 +46,8 @@
     node.classList.toggle('error', error);
   };
   const token = () => state.tokens.find(item => String(item.id) === state.tokenId);
+  const limitCurrency = window.CockpitReportCurrency.create();
+  const syncLimit = limitCurrency.bind('limit', showLimit);
   const model = () => state.models.find(item => item.id === state.modelId);
   const baseGuide = () => guides.find(item => item.id === state.guideId);
   const guide = () => typeof module?.resolve === 'function' && baseGuide()
@@ -198,8 +200,25 @@
     $('model').replaceChildren(option('', label));
     $('model').value = '';
   }
+  function showLimit() {
+    const item = token();
+    const value = $('limit-value'), note = $('limit-note');
+    $('limit-switch').hidden = true;
+    note.textContent = '';
+    if (!item || item.unlimited_quota) {
+      value.textContent = item ? '不限额' : '';
+    } else if (item.remain_quota_usd == null) {
+      value.textContent = item.remain_quota == null ? '—' : text(item.remain_quota) + ' 额度';
+      note.textContent = '站点换算配置不可用，显示原始额度。';
+    } else {
+      value.textContent = limitCurrency.format(item.remain_quota_usd, 'limit');
+      $('limit-switch').hidden = false;
+      if (limitCurrency.rate === null) note.textContent = '站点汇率无效，仅显示 USD。';
+    }
+  }
   function tokenDetails() {
     const item = token();
+    showLimit();
     $('token-details').replaceChildren();
     $('token-details').hidden = !item;
     $('token-info').hidden = !item;
@@ -210,7 +229,6 @@
       ['名称', item.name || '未命名令牌'], ['脱敏 KEY', item.key_masked],
       ['分组', item.group || '默认分组'], ['状态', item.usable ? '可用' : item.unavailable_reason || statuses[item.status] || '不可用'],
       ['有效期', expiry > 0 && Number.isFinite(expiry) ? new Date(expiry * 1000).toLocaleString('zh-CN') : '不过期'],
-      ['剩余额度', item.unlimited_quota ? '不限额' : `${text(item.remain_quota) || '—'}（系统额度单位，非金额）`],
     ];
     for (const [label, value] of pairs) {
       const row = element('div'); row.append(element('dt', label), element('dd', value));
@@ -232,10 +250,13 @@
     try {
       const data = await json('/cockpit/api/manual/tokens', undefined, op);
       if (!Array.isArray(data?.tokens)) throw new Error('后台未返回本人令牌列表。');
+      limitCurrency.configure(data.currency_display);
+      syncLimit();
       state.tokens = data.tokens.filter(item => Number.isSafeInteger(Number(item?.id)) && Number(item.id) > 0).map(item => ({
         id: Number(item.id), name: text(item.name), key_masked: masked(item.key_masked),
         group: text(item.group), status: item.status, expired_time: item.expired_time,
         remain_quota: item.remain_quota, unlimited_quota: item.unlimited_quota === true,
+        remain_quota_usd: data.currency_display ? item.remain_quota_usd : null,
         usable: item.usable === true, unavailable_reason: backendError({error: text(item.unavailable_reason)}, ''),
       }));
       // This link is deliberately New API's personal token page, never cockpit/keys.
