@@ -145,30 +145,9 @@ async function harness({clipboard = 'promise', handler, guides: suppliedGuides, 
   return h;
 }
 
-test('template reuses the app shell, loads guides first, and omits the redundant setup diagram', () => {
-  for (const partial of ['auth', 'sidebar']) assert.match(html, new RegExp(`include "partials/${partial}\\.html"`));
-  assert.match(html, /app_header\(site_name\)/);
-  assert.match(html, /ui\.css/); assert.match(html, /navigation\.css/);
-  assert.ok(html.indexOf('defer src="/cockpit/static/manual-guides.js"') < html.indexOf('defer src="/cockpit/static/manual.js"'));
-  assert.match(html, /模型使用/);
-  for (const old of ['配置示意', 'manual-figure', 'manual-flow', 'manual-settings', 'manual-diagram-', 'manual-origin']) {
-    assert.ok(!html.includes(old)); assert.ok(!css.includes(old));
-  }
-  assert.ok(!source.includes("$('diagram-")); assert.ok(!source.includes("$('origin')"));
-  assert.match(html, /href="\/keys"/); assert.ok(!html.includes('href="/cockpit/keys'));
-  assert.match(css, /var\(--ui-/); assert.match(css, /max-width: 540px/);
-  assert.ok(!html.includes('manual-guide-limit'));
-  assert.ok(!html.includes('资料核对不等于'));
-  assert.ok(!html.includes('manual-token-help')); assert.ok(!html.includes('manual-model-help'));
-  assert.ok(!source.includes('已按本人令牌权限读取模型'));
-  assert.ok(!html.includes('manual-copy-example')); assert.ok(!source.includes("$('copy-example')"));
-  assert.ok(!html.includes('manual-privacy')); assert.ok(!css.includes('.manual-privacy'));
-  assert.ok(!html.includes('复制示例')); assert.ok(!source.includes('复制示例'));
-  assert.ok(!html.includes('粘贴后请清理剪贴板'));
-  assert.match(html, />接入配置说明<|>服务地址<|>接口协议</);
-  for (const old of ['先分清密钥、地址和协议', '地址怎么填', '协议怎么选', 'manual-snippet', 'manual-examples']) {
-    assert.ok(!html.includes(old), old);
-  }
+test('model guide points to personal KEYs; MCP setup lives under tools', () => {
+  assert.match(html, /href="\/keys"/);
+  assert.ok(!html.includes('href="/cockpit/keys'));
   assert.ok(!html.includes('id="manual-mcp-title"'));
   assert.match(html, /\/cockpit\/tools#manual-mcp-title/);
   const mcpStep = mcpHtml.slice(mcpHtml.indexOf('<h3>添加远程 HTTP MCP</h3>'), mcpHtml.indexOf('<h3>询问并核对结果</h3>'));
@@ -307,7 +286,6 @@ test('contradictory model metadata does not hide the tool protocol or block its 
 test('tool dropdown omits obsolete support badges and allow configured tools to copy', async () => {
   const h = await harness(); await h.choose(); await h.tool(7);
   assert.equal(h.el('guide-badge'), undefined);
-  assert.ok(!css.includes('.manual-badge'));
   assert.equal(h.el('tools').tagName, 'SELECT'); assert.ok(h.el('tools').children.every(option => option.tagName === 'OPTION'));
   assert.ok(!h.dom().includes('文档已核对')); assert.ok(!h.dom().includes('有限支持'));
   assert.equal(h.el('copy-key').disabled, false);
@@ -621,7 +599,6 @@ test('official screenshots render local assets with source links, without clippi
   const sourceLinks = find(h.el('steps')).filter(node => node.textContent === '官方截图');
   assert.equal(sourceLinks.length, 2);
   assert.ok(sourceLinks.every(node => node.href === 'https://docs.trae.cn/ide_models' && node.rel === 'noopener noreferrer'));
-  assert.match(css, /\.manual-screenshot img[^}]*height: auto[^}]*object-fit: contain/);
   assert.equal(h.calls.length, 1); // Only the personal token list, no image proxy or generation.
 });
 

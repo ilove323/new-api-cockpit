@@ -46,7 +46,25 @@ export function amountToQuota(input: string, unit: number): number {
 }
 
 export class KeysClient {
+  private owner?: number;
   constructor(private readonly connection: Connection) {}
+  acceptsOwner(id: number): boolean {
+    this.owner ??= id;
+    return this.owner === id;
+  }
+  private ownedKey(raw: unknown): ModelKey {
+    const value = readKey(raw);
+    if (!object(raw) || !integer(raw.user_id) || !this.acceptsOwner(raw.user_id)) {
+      throw new BalanceError('KEY 所属账户不一致，已清除旧列表。', 403, 0, 'api_key:read');
+    }
+    return value;
+  }
+  async byId(id: number, signal: AbortSignal): Promise<ModelKey> {
+    const response = success(await this.request('/api/token/' + ident(id), 'GET', 'api_key:read', signal));
+    const result = this.ownedKey(response.data);
+    if (result.id !== id) throw new BalanceError('返回的 KEY 与所选 ID 不一致。');
+    return result;
+  }
   private request(path: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', scope: string, signal: AbortSignal, body?: unknown): Promise<unknown> {
     return requestOwnJson(this.connection, {path, method, scope, signal, body});
   }
@@ -65,7 +83,9 @@ export class KeysClient {
     if (!integer(page) || page < 1 || page > 9999) throw new BalanceError('KEY 页码无效。');
     const value = success(await this.request('/api/token/?p=' + page + '&page_size=50', 'GET', 'api_key:read', signal)), data = value.data;
     if (!object(data) || !Array.isArray(data.items) || data.items.length > 50 || !integer(data.total) || data.total < 0) throw new BalanceError('KEY 分页响应无效。');
-    return {items: data.items.map(readKey), total: data.total, page};
+    const items = data.items.map(raw => this.ownedKey(raw));
+    if (items.length > data.total || new Set(items.map(item => item.id)).size !== items.length) throw new BalanceError('KEY 分页响应不一致。');
+    return {items, total: data.total, page};
   }
   async groups(signal: AbortSignal): Promise<GroupOption[]> {
     const value = success(await this.request('/api/user/self/groups', 'GET', 'profile:read', signal));

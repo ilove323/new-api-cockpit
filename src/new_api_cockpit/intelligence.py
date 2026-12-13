@@ -376,7 +376,11 @@ def _find_token(user_id):
 
 
 def _usable_token(token):
-    if not isinstance(token, dict) or token.get("status") != 1:
+    if (
+        not isinstance(token, dict)
+        or type(token.get("status")) is not int
+        or token["status"] != 1
+    ):
         raise management.Conflict(
             "测试 KEY 已禁用，请在 New API 令牌页面启用后再测试。"
         )
@@ -385,7 +389,10 @@ def _usable_token(token):
         raise management.Conflict(
             "测试 KEY 已过期，请在 New API 令牌页面调整后再测试。"
         )
-    if not token.get("unlimited_quota") and not (token.get("remain_quota", 0) > 0):
+    if type(token.get("unlimited_quota")) is not bool or (
+        not token["unlimited_quota"]
+        and (type(token.get("remain_quota")) is not int or token["remain_quota"] <= 0)
+    ):
         raise management.Conflict(
             "测试 KEY 额度不足，请在 New API 令牌页面调整后再测试。"
         )
@@ -431,14 +438,30 @@ def test_key(operator, choice, *, credential=None, pat_credential=None):
     def owned(token):
         if (
             not isinstance(token, dict)
+            or type(token.get("id")) is not int
+            or type(token.get("user_id")) is not int
             or token.get("id") != token_id
             or token.get("user_id") != operator["id"]
         ):
             raise management.Forbidden("测试 KEY 不属于当前用户。")
         _usable_token(token)
+        if token.get("name") != KEY_NAME:
+            raise management.Conflict(
+                "测试 KEY 已被重命名，请重新核对；尚未发起模型请求。"
+            )
         return token
 
-    if token_id is None:
+    def configured(token):
+        return (
+            token.get("model_limits_enabled") is True
+            and token.get("cross_group_retry") is False
+            and token.get("model_limits") == choice["model"]
+            and token.get("group") == choice["group"]
+            and token.get("auto_groups") in (None, [])
+        )
+
+    created = token_id is None
+    if created:
         write(
             operator["id"],
             {
@@ -457,24 +480,12 @@ def test_key(operator, choice, *, credential=None, pat_credential=None):
                 "测试 KEY 创建结果无法确认，请在 New API 令牌页面核对；未自动重试。"
             )
     token = owned(read(f"/api/token/{token_id}", "api_key:read"))
-    if token.get("name") != KEY_NAME:
-        raise management.Conflict("测试 KEY 已被重命名，请重新核对；尚未发起模型请求。")
-    if any(
-        token.get(key) != value
-        for key, value in changes.items()
-        if key != "auto_groups"
-    ) or token.get("auto_groups"):
+    # The first read is also the creation readback. An unchanged KEY has
+    # no intervening write to verify; editing still requires a fresh read.
+    if not created and not configured(token):
         write(token_id, {"action": "edit", "changes": changes})
-    token = owned(read(f"/api/token/{token_id}", "api_key:read"))
-    if (
-        token.get("name") != KEY_NAME
-        or any(
-            token.get(key) != value
-            for key, value in changes.items()
-            if key != "auto_groups"
-        )
-        or token.get("auto_groups")
-    ):
+        token = owned(read(f"/api/token/{token_id}", "api_key:read"))
+    if not configured(token):
         raise management.Conflict("测试 KEY 配置已变化，请重新核对；尚未发起模型请求。")
     data = read(f"/api/token/{token_id}/key", "api_key:reveal", method="POST", body={})
     key = data.get("key") if isinstance(data, dict) else None

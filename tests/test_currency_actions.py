@@ -324,35 +324,48 @@ class CurrencyActionsTest(TestCase):
         self.key_send.assert_not_called()
         self.send.assert_not_called()
 
+    def execute_at(self, when, run_id=None):
+        if run_id is None:
+            run_id = schedules.claim_due(when)[0]
+        with patch.object(executor, "datetime") as clock:
+            clock.now.return_value = when
+            executor.execute(run_id, lambda: None)
+
     def test_rule_prices_once_per_occurrence_not_at_save_or_per_user(self):
+        with self.source() as conn:
+            conn.execute("""INSERT INTO users(id,username,"group",role,status,quota)
+                SELECT n,'user-'||n,'dev',1,1,0 FROM generate_series(8,13) n""")
         rid = schedules.save_rule(
             "admin", self.rule, now=self.now - timedelta(hours=1)
         )["id"]
         self.assertEqual(schedules.list_rules("admin")["rows"][0]["amount"], "730")
         run_id = schedules.claim_due(self.now)[0]
         self.option("USDExchangeRate", "7.1")
+
+        def change_rate(admin, user_id, mode, units):
+            if user_id == 2:
+                self.option("USDExchangeRate", "8")
+
+        self.send.side_effect = change_rate
         with patch.object(
             currency_display, "read_site", wraps=currency_display.read_site
         ) as read:
-            executor.execute(run_id, lambda: None)
+            self.execute_at(self.now, run_id)
             self.assertEqual(read.call_count, 1)
-        self.assertEqual(self.send.call_count, 6)
+        self.assertEqual(self.send.call_count, 12)
+        self.send.side_effect = None
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {51408451})
         self.option("USDExchangeRate", "7.3")
         self.option("QuotaPerUnit", "1000000")
         self.send.reset_mock()
-        executor.execute(
-            schedules.claim_due(self.now + timedelta(days=1))[0], lambda: None
-        )
+        self.execute_at(self.now + timedelta(days=1))
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {100000000})
         item = records.detail("admin", "schedule", run_id)
         self.assertEqual(item["quote"]["usd_cny_rate"], "7.1")
         self.assertEqual(item["rows"][0]["after_data"]["amount_units"], 51408451)
         self.option("USDExchangeRate", "0")
         self.send.reset_mock()
-        executor.execute(
-            schedules.claim_due(self.now + timedelta(days=2))[0], lambda: None
-        )
+        self.execute_at(self.now + timedelta(days=2))
         self.send.assert_not_called()
         schedules.set_enabled("admin", rid, {"version": 1, "enabled": False})
         self.assertFalse(schedules.list_rules("admin")["rows"][0]["enabled"])
@@ -366,7 +379,7 @@ class CurrencyActionsTest(TestCase):
         rule = schedules.list_rules("admin")["rows"][0]
         self.assertEqual((rule["amount"], rule["currency"]), ("100", "USD"))
         self.option("QuotaPerUnit", "900000")
-        executor.execute(schedules.claim_due(rule["next_run_at"])[0], lambda: None)
+        self.execute_at(rule["next_run_at"])
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {90000000})
 
     def test_pre_currency_schedule_issues_its_original_rmb_at_run_time(self):
@@ -389,7 +402,7 @@ class CurrencyActionsTest(TestCase):
             (rule["currency"], Decimal(rule["amount"])), ("CNY", Decimal(100))
         )
         self.option("USDExchangeRate", "6.8")
-        executor.execute(schedules.claim_due(self.now)[0], lambda: None)
+        self.execute_at(self.now)
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {7352941})
         self.assertEqual(schedules.claim_due(self.now), [])
 
@@ -402,5 +415,5 @@ class CurrencyActionsTest(TestCase):
         )
         self.option("USDExchangeRate", "0")
         self.option("QuotaPerUnit", "1000000")
-        executor.execute(schedules.claim_due(self.now)[0], lambda: None)
+        self.execute_at(self.now)
         self.assertEqual({c.args[3] for c in self.send.call_args_list}, {1234567})

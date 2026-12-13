@@ -6,7 +6,8 @@ from urllib.parse import urlencode
 
 import psycopg
 
-from ... import quota, report
+from ... import metadata_fallback, quota, report
+from ...usage_queries import ACCOUNT_ROWS, ACCOUNT_USAGE_SQL as USAGE_SQL
 from . import upstream
 
 COUNT_FIELDS = (
@@ -19,22 +20,6 @@ COUNT_FIELDS = (
 )
 MAX_DAYS = 31
 MAX_MODELS = 20
-# Reuse the reporting normalization (not a second implementation of cache
-# arithmetic). The ownership predicate is INSIDE the source CTE, before any
-# metadata, price snapshots, grouping or sorting can touch another user.
-if report.SQL.count("/* scope_channels */") != 1:
-    raise RuntimeError(
-        "The account MCP requires exactly one source ownership predicate"
-    )
-OWN_SQL = report.SQL.replace("/* scope_channels */", "AND user_id = %(user_id)s")
-SUMS = ", ".join(
-    f"COALESCE(SUM({field}), 0) AS {field}" for field in (*COUNT_FIELDS, "amount")
-)
-USAGE_SQL = (
-    "WITH own_report AS (" + OWN_SQL + ") SELECT GROUPING(model_name) AS is_total, "
-    "model_name, " + SUMS + " FROM own_report GROUP BY GROUPING SETS ((),(model_name)) "
-    "ORDER BY is_total DESC, amount DESC, model_name LIMIT 21"
-)
 
 
 def balance(user):
@@ -80,49 +65,80 @@ def period(arguments, *, now=None):
         raise ValueError("只接受 start 和 end；不能指定用户、KEY 或上游地址。")
     if ("start" in arguments) != ("end" in arguments):
         raise ValueError("start 和 end 必须同时提供。")
-    now = (now or datetime.now(report.TZ)).replace(microsecond=0)
+    now = (now or datetime.now(report.TZ)).astimezone(report.TZ).replace(microsecond=0)
     start, end = (
         (boundary(arguments["start"]), boundary(arguments["end"]))
         if arguments
         else (now.replace(hour=0, minute=0, second=0), now)
     )
-    if end <= start or end - start > timedelta(days=MAX_DAYS) or end > now:
+    if arguments and (
+        end <= start or end - start > timedelta(days=MAX_DAYS) or end > now
+    ):
         raise ValueError("查询范围须大于 0、最长 31 天，结束时间不能晚于当前时间。")
     return start, end
+
+
+def _usage_rows(conn, params):
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    try:
+        with conn.transaction():
+            rows = conn.execute(USAGE_SQL, params).fetchall()
+        if not any(row.get("metadata_invalid") for row in rows):
+            return rows
+    except (
+        psycopg.errors.InvalidTextRepresentation,
+        psycopg.errors.NumericValueOutOfRange,
+        psycopg.errors.UntranslatableCharacter,
+    ):
+        pass
+    # Only malformed metadata permits a fallback. Apply the same owner
+    # predicate BEFORE reading the stream; never turn a DB outage into zero.
+    with conn.cursor(name="account_usage_fallback") as cursor:
+        cursor.itersize = 1000
+        cursor.execute(ACCOUNT_ROWS, params)
+        return metadata_fallback.account_usage(
+            cursor, params["quota_per_unit"], MAX_MODELS + 1
+        )
 
 
 def usage(user, credential, arguments):
     start, end = period(arguments)
     params = {
         "start_timestamp": int(start.timestamp()),
-        "end_timestamp": int(end.timestamp()) - 1,
+        "end_timestamp": max(int(start.timestamp()), int(end.timestamp()) - 1),
     }
     # New API, not a local role or hash lookup, enforces usage:read, expiration,
     # revocation, and its configured log-range policy on every tool invocation.
     upstream.read("/api/log/self/stat?" + urlencode(params), credential)
     try:
-        with quota.connect() as conn:
-            rows = conn.execute(
-                USAGE_SQL,
-                {
-                    "user_id": user["id"],
-                    "start": int(start.timestamp()),
-                    "end": int(end.timestamp()),
-                    "by_token": False,
-                    "token_ids": None,
-                    "groups": None,
-                },
-            ).fetchall()
+        if start == end:
+            rows = [dict.fromkeys(COUNT_FIELDS, 0) | {"amount": 0, "is_total": True}]
+        else:
+            with quota.connect() as conn:
+                rows = _usage_rows(
+                    conn,
+                    {
+                        "user_id": user["id"],
+                        "start": int(start.timestamp()),
+                        "end": int(end.timestamp()),
+                        "quota_per_unit": quota.QUOTA_PER_YUAN,
+                        "limit": MAX_MODELS
+                        + 2,  # total plus one extra model to detect truncation
+                    },
+                )
     except psycopg.Error:
         raise upstream.AccountError("用量查询暂不可用，未自动重试。") from None
     totals, models = None, []
     for row in rows:
-        item = {field: int(row[field]) for field in COUNT_FIELDS}
+        item = {
+            field: int(row[field]) if row[field] is not None else None
+            for field in COUNT_FIELDS
+        }
         item["amount"] = str(row["amount"])
         if row["is_total"]:
             totals = item
         else:
-            models.append({"model": row["model_name"], **item})
+            models.append({"model": row["model_name"] or "未知模型", **item})
     if totals is None:
         raise upstream.AccountError("用量汇总响应无效。")
     return {
@@ -131,9 +147,9 @@ def usage(user, credential, arguments):
         "end_exclusive": end.isoformat(),
         "timezone": "Asia/Shanghai",
         "totals": totals,
-        "models": models,
+        "models": models[:MAX_MODELS],
         "model_limit": MAX_MODELS,
-        "models_may_be_truncated": len(models) == MAX_MODELS,
+        "models_may_be_truncated": len(models) > MAX_MODELS,
         "notes": "仅消费日志 type=2；起点包含、终点不含。总计涵盖全部模型，模型列表按金额最多列 20 个；缓存去重与 Cockpit 统计页一致，不返回提示词或明细日志。",
         **amount_unit(),
     }

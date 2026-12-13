@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { AccountController, AccountState } from './controller';
-import { BalanceError, Connection, formatAmount, normalizeEndpoint, normalizePat } from './client';
+import { BalanceError, Connection, formatAmount, isRemoteHttp, normalizeConnection, normalizeEndpoint, normalizePat } from './client';
 import { RefreshGate } from './gate';
 import { statusBarLabel } from './presentation';
 import { KeysController } from './keys-controller';
@@ -46,7 +46,7 @@ function decodeConnection(value: string): Connection {
   if (!stored || stored.version !== 1 || typeof stored.endpoint !== 'string' || typeof stored.pat !== 'string') {
     throw new Error('Invalid stored connection');
   }
-  return {endpoint: normalizeEndpoint(stored.endpoint), pat: normalizePat(stored.pat)};
+  return normalizeConnection(stored);
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -73,8 +73,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   function render(): void {
     if (disposed) return;
     const s = controller.state, b = s.balance;
+    keys.syncIdentity(b?.user.id, s.authenticationFailed);
     view.update(s);
-    tree.description = s.endpoint ? new URL(s.endpoint).host : undefined;
+    tree.description = s.endpoint ? (isRemoteHttp(s.endpoint) ? s.endpoint : new URL(s.endpoint).host) : undefined;
     void vscode.commands.executeCommand('setContext', PREFIX + '.connected', !!s.endpoint);
     void vscode.commands.executeCommand('setContext', PREFIX + '.loading', s.loading);
     const label = statusBarLabel(s);
@@ -91,14 +92,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const version = ++loadVersion;
     try {
       const stored = await context.secrets.get(SECRET) || null;
-      if (disposed || version !== loadVersion || stored === activeSecret) return;
+      if (disposed || version !== loadVersion || stored === activeSecret && (!stored || keys.state.connected)) return;
       const connection = stored ? decodeConnection(stored) : undefined;
       activeSecret = stored; controller.setConnection(connection); keys.setConnection(connection);
       if (connection) await controller.refresh();
-    } catch {
+    } catch (error) {
       if (disposed || version !== loadVersion) return;
       activeSecret = null; controller.setConnection(); keys.setConnection();
-      void vscode.window.showErrorMessage('无法读取账户连接，请检查 VS Code 密钥库或重新配置。');
+      void vscode.window.showErrorMessage(error instanceof BalanceError ? error.message : '无法读取账户连接，请检查 VS Code 密钥库或重新配置。');
     }
   }
 
@@ -108,14 +109,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
       const site = await vscode.window.showInputBox({title: 'Cockpit 余额：站点地址',
         value: controller.state.endpoint ? new URL(controller.state.endpoint).origin : '',
-        placeHolder: 'https://gateway.example.com', ignoreFocusOut: true,
+        placeHolder: 'https://gateway.example.com 或 http://192.168.1.100:3000', ignoreFocusOut: true,
         validateInput(value) { try { normalizeEndpoint(value); return undefined; } catch (error) { return (error as Error).message; } }});
       if (site === undefined || disposed) return;
+      const endpoint = normalizeEndpoint(site);
+      const remoteHttp = isRemoteHttp(endpoint);
+      if (remoteHttp && endpoint !== controller.state.endpoint) {
+        const answer = await vscode.window.showWarningMessage(
+          '使用 HTTP 连接 ' + endpoint + '？',
+          {modal: true, detail: '用户 PAT 和模型 KEY 将以明文传输。请仅在可信网络中使用。'},
+          '使用 HTTP');
+        if (answer !== '使用 HTTP' || disposed) return;
+      }
       const pat = await vscode.window.showInputBox({title: 'Cockpit 余额：用户 API PAT', password: true, ignoreFocusOut: true,
         prompt: '余额需 profile:read；KEY 管理需 api_key:read、api_key:write；复制或配置客户端另需 api_key:reveal。请输入用户 API PAT。',
         validateInput(value) { try { normalizePat(value); return undefined; } catch (error) { return (error as Error).message; } }});
       if (pat === undefined || disposed) return;
-      const connection = {version: 1, endpoint: normalizeEndpoint(site), pat: normalizePat(pat)};
+      const connection = {version: 1, endpoint, pat: normalizePat(pat), confirmedHttpOrigin: remoteHttp ? endpoint : undefined};
       await context.secrets.store(SECRET, JSON.stringify(connection));
       await loadConnection();
       if (!disposed) await controller.refresh();

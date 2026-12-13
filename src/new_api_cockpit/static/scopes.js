@@ -11,14 +11,15 @@ const Scope = (() => {
   function guard(ticket){if(ticket!==epoch)throw stale();}
   async function request(path,options={}){
     const ticket=epoch;
-    const response=await fetch(url(path),{...options,signal:controller.signal});guard(ticket);
+    const signal=options.signal&&typeof AbortSignal!=='undefined'&&AbortSignal.any
+      ?AbortSignal.any([controller.signal,options.signal]):controller.signal;
+    const response=await fetch(url(path),{...options,signal});guard(ticket);
     return {ok:response.ok,status:response.status,json:async()=>{const data=await response.json();guard(ticket);return data;}};
   }
   function select(row){
     if(current&&String(current.id)===String(row.id))return;
     controller.abort();controller=new AbortController();epoch++;current=row;
     const target=new URL(location.href);target.searchParams.set('scope_id',row.id);history.replaceState(null,'',target);
-    document.querySelectorAll('#scope-tabs button').forEach(b=>{const active=b.dataset.scopeId===String(row.id);b.setAttribute('aria-selected',String(active));b.tabIndex=active?0:-1;});
     document.getElementById('scope-status').textContent='当前账本：'+name(row);
     window.dispatchEvent(new Event('scopechange'));
   }
@@ -29,10 +30,16 @@ const Scope = (() => {
       if(!Array.isArray(rows)||!rows.length)throw new Error('暂无可用账本');
       const order={all:0,tag:1,ungrouped:2};rows.sort((a,b)=>order[a.kind]-order[b.kind]);
       const nav=document.getElementById('scope-tabs');nav.replaceChildren();
-      rows.forEach(row=>{const b=document.createElement('button');b.type='button';b.setAttribute('role','tab');b.dataset.scopeId=String(row.id);b.textContent=name(row);b.addEventListener('click',()=>select(row));
-        b.addEventListener('keydown',e=>{const buttons=[...nav.children],i=buttons.indexOf(b);const index=e.key==='ArrowRight'?(i+1)%buttons.length:e.key==='ArrowLeft'?(i+buttons.length-1)%buttons.length:e.key==='Home'?0:e.key==='End'?buttons.length-1:null;if(index!==null){e.preventDefault();buttons[index].focus();buttons[index].click();}});nav.append(b);});
+      const buttons=rows.map(row=>{
+        const button=document.createElement('button');
+        button.type='button';button.setAttribute('role','tab');
+        button.dataset.scopeId=String(row.id);button.textContent=name(row);
+        nav.append(button);return button;
+      });
+      const activate=bindTabList(buttons,(_,index)=>select(rows[index]));
       const requested=new URLSearchParams(location.search).get('scope_id');
-      select(rows.find(r=>String(r.id)===requested)||rows.find(r=>r.kind==='all')||rows[0]);
+      const initial=rows.find(r=>String(r.id)===requested)||rows.find(r=>r.kind==='all')||rows[0];
+      activate(buttons[rows.indexOf(initial)]);
     }catch(e){document.getElementById('scope-status').textContent=e.message;}
   }
   return {get current(){return current;},get epoch(){return epoch;},name,url,request,guard,init};

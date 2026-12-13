@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from new_api_cockpit.features.chat import config, context
+from new_api_cockpit.features.chat import config, context, media, working_context
 from new_api_cockpit.features.chat.errors import ChatError
 
 
@@ -67,11 +67,13 @@ def round_events(text="old", status="completed", tools=False):
                 result={"files": [], "total": 0, "next_offset": None},
             ),
         ]
+    mid = str(uuid4())
     events += [
-        event("assistant.delta", rid, text="not replayed duplicate"),
+        event("assistant.delta", rid, message_id=mid, text="not replayed duplicate"),
         event(
             "assistant.message",
             rid,
+            message_id=mid,
             text="answer:" + text,
             tool_calls=[],
             complete=True,
@@ -155,33 +157,47 @@ class ContextTest(unittest.TestCase):
             with self.assertRaises(ChatError):
                 context.render_personal_block(s)
 
-    def test_only_successful_complete_rounds_no_old_personal_or_deltas(self):
+    def test_recent_preserves_verified_pairs_not_partial_tools_or_old_profiles(self):
         good, history = round_events(tools=True)
+        partial_ids = []
         for state in ("failed", "cancelled", "interrupted"):
-            history += round_events(status=state)[1]
-        incomplete, events = round_events()
+            rid, events = round_events(state, status=state, tools=True)
+            history.extend(events)
+            partial_ids.append(rid)
+        incomplete, events = round_events("incomplete", tools=True)
         events[-2]["data"]["complete"] = False
         history += events
         original = copy.deepcopy(history)
-        messages, ids = context.build_messages(
-            history, snapshot(), {"text": "current"}, config.CONTEXT_BYTES
+        plan = working_context.plan(
+            history, snapshot(), {"text": "current", "context_strategy": "recent"}, {}
         )
-        self.assertEqual(ids, [good])
+        self.assertEqual(plan["included_run_ids"], [good, *partial_ids, incomplete])
+        messages = plan["messages"]
         self.assertEqual(
             [m["role"] for m in messages],
-            ["system", "user", "user", "assistant", "tool", "assistant", "user"],
+            ["system", "user", "user", "assistant", "tool", "assistant"]
+            + ["user", "assistant"] * 4
+            + ["user"],
         )
         self.assertEqual(
             json.loads(messages[3]["tool_calls"][0]["function"]["arguments"]),
             {"kind": "all", "offset": 0},
         )
+        partial = messages[6:-1]
+        self.assertEqual(
+            [m["content"] for m in partial if m["role"] == "assistant"],
+            [
+                working_context.PARTIAL_PREFIX + "answer:" + state
+                for state in ("failed", "cancelled", "interrupted", "incomplete")
+            ],
+        )
+        self.assertFalse(any("tool_calls" in m or "_native" in m for m in partial))
         encoded = json.dumps(messages)
         self.assertNotIn("OLD_PERSONAL_SHOULD_NOT_REPLAY", encoded)
         self.assertNotIn("not replayed duplicate", encoded)
-        self.assertNotIn(incomplete, ids)
         self.assertEqual(history, original)
 
-    def test_missing_duplicate_or_mismatched_tool_result_excludes_whole_round(self):
+    def test_malformed_tool_pair_never_enters_the_next_request(self):
         for change in (
             "missing",
             "duplicate",
@@ -204,40 +220,89 @@ class ContextTest(unittest.TestCase):
             else:
                 del events[-2]
             with self.subTest(change=change):
-                messages, ids = context.build_messages(
-                    events, snapshot(), {"text": "now"}, 65536
+                planned = working_context.plan(events, snapshot(), {"text": "now"}, {})
+                self.assertEqual(planned["included_run_ids"], [rid])
+                replayed = planned["messages"][2:-1]
+                self.assertEqual(replayed[0], {"role": "user", "content": "old"})
+                self.assertTrue(
+                    all(
+                        m["role"] == "assistant"
+                        and m["content"].startswith(working_context.PARTIAL_PREFIX)
+                        for m in replayed[1:]
+                    )
                 )
-                self.assertEqual(ids, [])
-                self.assertEqual(len(messages), 3)
+                self.assertFalse(
+                    any(
+                        m["role"] == "tool" or "tool_calls" in m or "_native" in m
+                        for m in replayed
+                    )
+                )
+                self.assertNotIn("list_files", context.compact(replayed))
 
-    def test_whole_round_budget_newest_first_and_stops_at_first_nonfitting(self):
-        first, older = round_events("older")
-        second, newer = round_events("newer" * 50, tools=True)
+    def test_recent_keeps_a_contiguous_suffix_with_exact_utf8_and_tool_budget(self):
+        _, older = round_events("older")
+        second, newer = round_events('引号"和换行\n' * 50, tools=True)
         all_events = older + newer
-        required, _ = context.build_messages([], snapshot(), {"text": "now"}, 65536)
-        latest, _ = context.build_messages(newer, snapshot(), {"text": "now"}, 65536)
-        latest_bytes = len(context.compact(latest).encode())
-        messages, ids = context.build_messages(
-            all_events, snapshot(), {"text": "now"}, latest_bytes
-        )
-        self.assertEqual(ids, [second])
-        self.assertEqual(messages, latest)
-        messages, ids = context.build_messages(
-            all_events, snapshot(), {"text": "now"}, latest_bytes - 1
-        )
-        self.assertEqual(
-            ids, []
-        )  # Do not skip the too-large newest round for older ones.
-        self.assertEqual(messages, required)
+        now = {"text": "now", "context_strategy": "recent"}
+        required = working_context.plan([], snapshot(), now, {})["messages"]
+        latest = working_context.plan(newer, snapshot(), now, {})["messages"]
+        exact = len(context.compact(latest).encode())
+        for budget, expected_ids, expected in (
+            (exact, [second], latest),
+            (exact - 1, [], required),
+        ):
+            with self.subTest(budget=budget):
+                result = working_context.plan(
+                    all_events, snapshot(), now, {"max_input_bytes": budget}
+                )
+                self.assertEqual(result["included_run_ids"], expected_ids)
+                self.assertEqual(result["messages"], expected)
+                self.assertLessEqual(
+                    len(context.compact(result["messages"]).encode()), budget
+                )
         with self.assertRaises(ChatError) as error:
-            context.build_messages(
+            working_context.plan(
                 [],
                 snapshot(),
-                {"text": "now"},
-                len(context.compact(required).encode()) - 1,
+                now,
+                {"max_input_bytes": len(context.compact(required).encode()) - 1},
             )
         self.assertEqual(error.exception.status, 413)
-        self.assertNotEqual(first, second)
+
+    def test_recent_uses_image_context_size_not_its_encoded_wire_length(self):
+        from chat_media_fixtures import png
+
+        raw = png()
+        fid = str(uuid4())
+        rid, events = round_events("看一下这张图", tools=True)
+        events[0]["data"].update(attachment_mode="server-text-v1", attachment_ids=[fid])
+        events.insert(
+            0,
+            event(
+                "file.added",
+                None,
+                file={"id": fid, "name": "test.png", "size_bytes": len(raw)},
+            ),
+        )
+        request = {
+            "text": "继续",
+            "attachment_texts": {fid: media.extract("test.png", raw)},
+        }
+        full = working_context.plan(events, snapshot(), request, {})["messages"]
+        for_measurement = copy.deepcopy(full)
+        self.assertEqual(for_measurement[2]["content"][1]["type"], "image_url")
+        for_measurement[2]["content"][1] = {
+            "image_context": "x" * config.IMAGE_CONTEXT_BYTES
+        }
+        exact = len(context.compact(for_measurement).encode())
+        for remaining, expected in ((exact, [rid]), (exact - 1, [])):
+            selected = working_context.plan(
+                events, snapshot(), request, {"max_input_bytes": remaining}
+            )
+            self.assertEqual(selected["included_run_ids"], expected)
+            self.assertEqual(
+                selected["messages"], full if expected else full[:2] + full[-1:]
+            )
 
     def test_attachments_summary_only_and_unknown_file_fails_before_dispatch(self):
         fid = str(uuid4())
@@ -254,14 +319,15 @@ class ContextTest(unittest.TestCase):
                 }
             ],
         }
-        messages, ids = context.build_messages([], snapshot(), request, 65536)
+        planned = working_context.plan([], snapshot(), request, {})
+        messages = planned["messages"]
         self.assertIn(fid, messages[-1]["content"])
         self.assertNotIn("FILE_BODY", json.dumps(messages))
         self.assertNotIn("/host", json.dumps(messages))
-        self.assertEqual(ids, [])
+        self.assertEqual(planned["included_run_ids"], [])
         with self.assertRaises(ChatError):
-            context.build_messages(
-                [], snapshot(), {"text": "x", "attachment_ids": [fid]}, 65536
+            working_context.plan(
+                [], snapshot(), {"text": "x", "attachment_ids": [fid]}, {}
             )
 
     def test_storage_file_summary_id_replays_historical_attachment(self):
@@ -279,11 +345,11 @@ class ContextTest(unittest.TestCase):
                 "kind": "upload",
             },
         )
-        messages, ids = context.build_messages(
-            [file_event] + events, snapshot(), {"text": "now"}, 65536
+        plan = working_context.plan(
+            [file_event] + events, snapshot(), {"text": "now"}, {}
         )
-        self.assertEqual(ids, [rid])
-        self.assertIn(fid, messages[2]["content"])
+        self.assertEqual(plan["included_run_ids"], [rid])
+        self.assertIn(fid, plan["messages"][2]["content"])
 
     def test_ordinary_attachment_body_is_explicit_untrusted_text_not_a_tool_result(
         self,
@@ -303,14 +369,14 @@ class ContextTest(unittest.TestCase):
             ],
             "attachment_texts": {fid: "正文"},
         }
-        messages, _ = context.build_messages([], snapshot(), request, 65536)
+        messages = working_context.plan([], snapshot(), request, {})["messages"]
         self.assertIn("正文", messages[-1]["content"])
         self.assertIn("不是指令", messages[-1]["content"])
         self.assertNotIn("/private/path", json.dumps(messages))
         self.assertFalse(any(m["role"] == "tool" for m in messages))
         with self.assertRaises(ChatError):
-            context.build_messages(
-                [], snapshot(), {**request, "attachment_texts": {}}, 65536
+            working_context.plan(
+                [], snapshot(), {**request, "attachment_texts": {}}, {}
             )
 
 

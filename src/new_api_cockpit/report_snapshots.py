@@ -2,13 +2,12 @@
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
 from new_api_cockpit import balance
-from new_api_cockpit.report import TZ
 from new_api_cockpit.locks import REPORT_SNAPSHOT_NAMESPACE
 
 TTL = timedelta(minutes=15)
@@ -30,9 +29,10 @@ def dumps(value):
 
 
 def create(rows, owner, scope_id):
+    if not rows:
+        return []
     balance.require_schema()
     report_id = uuid.uuid4()
-    now = datetime.now(TZ)
     with balance.connect() as conn:
         # Serialize creation per owner, bounding concurrent retained reports.
         conn.execute(
@@ -41,8 +41,8 @@ def create(rows, owner, scope_id):
         )
         conn.execute(
             """DELETE FROM report_snapshots WHERE id IN (
-            SELECT id FROM report_snapshots WHERE expires_at<=%s ORDER BY expires_at LIMIT 100)""",
-            (now,),
+            SELECT id FROM report_snapshots WHERE expires_at<=now()
+            ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)""",
         )
         conn.execute(
             """DELETE FROM report_snapshots WHERE id IN (
@@ -51,21 +51,20 @@ def create(rows, owner, scope_id):
             (owner, MAX_REPORTS_PER_OWNER - 1),
         )
         conn.execute(
-            "INSERT INTO report_snapshots(id,owner_name,scope_id,expires_at) VALUES (%s,%s,%s,%s)",
-            (report_id, owner, scope_id, now + TTL),
+            """INSERT INTO report_snapshots(id,owner_name,scope_id,created_at,expires_at)
+               VALUES (%s,%s,%s,clock_timestamp(),clock_timestamp()+%s)""",
+            (report_id, owner, scope_id, TTL),
         )
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                "INSERT INTO report_snapshot_rows(report_id,row_id,detail) VALUES (%s,%s,%s)",
-                (
-                    (
-                        report_id,
-                        index,
-                        Jsonb({"cost_formula": row.get("cost_formula")}, dumps=dumps),
-                    )
-                    for index, row in enumerate(rows)
-                ),
-            )
+        # One transactional COPY. A bad row also rolls back expiry/eviction.
+        with (
+            conn.cursor() as cursor,
+            cursor.copy(
+                "COPY report_snapshot_rows(report_id,row_id,detail) FROM STDIN"
+            ) as stream,
+        ):
+            for index, row in enumerate(rows):
+                detail = Jsonb({"cost_formula": row.get("cost_formula")}, dumps=dumps)
+                stream.write_row((report_id, index, detail))
     return [
         dict(
             {key: value for key, value in row.items() if key not in HEAVY_FIELDS},
@@ -95,9 +94,11 @@ def fetch(body, owner, scope_id):
     ids = sorted(set(ids))
     with balance.connect() as conn:
         rows = conn.execute(
-            """SELECT d.row_id,d.detail FROM report_snapshots s
+            """SELECT d.row_id,d.detail,
+              GREATEST(0, floor(extract(epoch FROM s.expires_at-clock_timestamp())*1000))::int AS ttl_ms
+            FROM report_snapshots s
             JOIN report_snapshot_rows d ON d.report_id=s.id
-            WHERE s.id=%s AND s.owner_name=%s AND s.scope_id=%s AND s.expires_at>now()
+            WHERE s.id=%s AND s.owner_name=%s AND s.scope_id=%s AND s.expires_at>statement_timestamp()
               AND d.row_id=ANY(%s::integer[]) ORDER BY d.row_id""",
             (report_id, owner, scope_id, ids),
         ).fetchall()

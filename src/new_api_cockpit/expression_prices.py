@@ -26,7 +26,7 @@ def _tier(name, body, condition=None):
     prices = dict.fromkeys(PRICE_VARS.values())
     for term in body.split("+"):
         match = TERM.fullmatch(term.strip())
-        if not match:
+        if not match or len(match.group(2)) > 48:
             return None
         field = PRICE_VARS[match.group(1)]
         if prices[field] is not None:
@@ -37,7 +37,7 @@ def _tier(name, body, condition=None):
 
 def extract_prices(expression):
     """Return complete token-only tiers, or None for unsupported expressions."""
-    if not isinstance(expression, str):
+    if not isinstance(expression, str) or len(expression) > 65536:
         return None
     expr = expression.strip()
     if expr.startswith("v1:"):
@@ -57,20 +57,3 @@ def extract_prices(expression):
         f"len {'>' if op == '<=' else '>=' if op == '<' else '<=' if op == '>' else '<'} {limit}",
     )
     return [first, second] if first and second else None
-
-
-def low_tier(tiers):
-    """Prefer the short-context branch; otherwise choose the lowest input price."""
-    for tier in tiers:
-        if tier.get("condition") and re.fullmatch(
-            r"len\s*<(?:=)?\s*\d+", tier["condition"]
-        ):
-            return tier
-    infinity = Decimal("Infinity")
-    return min(
-        tiers,
-        key=lambda tier: (
-            tier["input_price"] if tier["input_price"] is not None else infinity,
-            tier["output_price"] if tier["output_price"] is not None else infinity,
-        ),
-    )

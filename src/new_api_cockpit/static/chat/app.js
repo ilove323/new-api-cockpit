@@ -14,14 +14,22 @@
     let timer = null, modelsVersion = 0, listVersion = 0, historyVersion = 0, contextVersion = 0, paint = null, listLoading = false, creating = false, filesRevision = '', outputView = '', attachmentView = '', pollFailures = 0, pollRetryAfter = 0;
     const s = {config: null, context: null, tokens: [], models: [], modelsTokenId: null, modelsLoading: false, conversations: [], cursor: null, cursors: new Set(), total: 0, meta: null, events: [], files: [], skills: [], attachments: [], pendingUploads: [], deletedFiles: new Map(), deletingFileId: null, runStates: new Map(), historyStatus: 'idle', historyUntilSeq: null, historyError: null, sending: false, stopping: false, uploading: false, selecting: false, undoing: false, contextLoading: false, uncertain: false, controller: null, pendingRequestId: null, pendingText: null};
     function rememberSelection() { if (!scope.blocked) selectionCache.write(selection); }
+    // Upload feedback belongs to a single selection, not to history sync or
+    // a late run acknowledgement. Scope tickets also bind it to the account.
+    let uploadVersion = 0, sentUploadVersion = -1;
+    function fileStatus(message, error = false) {
+      const node = $('chat-file-status'); node.textContent = message; node.classList.toggle('error', error);
+    }
     function clearView() {
+      uploadVersion++;
+
       win.clearTimeout(timer); timer = null; historyVersion++;
       filesRevision = ''; outputView = ''; attachmentView = ''; pollFailures = 0; pollRetryAfter = 0;
       if (paint !== null) win.cancelAnimationFrame(paint); paint = null;
       Object.assign(s, {meta: null, events: [], files: [], skills: [], attachments: [], pendingUploads: [], deletedFiles: new Map(), deletingFileId: null, runStates: new Map(), historyStatus: 'idle', historyUntilSeq: null, historyError: null, sending: false, stopping: false, uploading: false, selecting: false, undoing: false, uncertain: false, controller: null, pendingRequestId: null, pendingText: null});
       $('chat-candidate-status').textContent = '';
       $('chat-title').textContent = '选择或新建一个聊天'; $('chat-messages').replaceChildren(); $('chat-files-list').replaceChildren(); $('chat-attachments').replaceChildren(); $('chat-attachments').hidden = true;
-      $('chat-text').value = ''; $('chat-file-status').textContent = ''; $('chat-upload').value = '';
+      $('chat-text').value = ''; fileStatus(''); $('chat-upload').value = '';
       $('chat-storage-warning').hidden = true; $('chat-storage-warning').textContent = '';
     }
     function clearAll() {
@@ -294,7 +302,7 @@
         if (event.type === 'run.accepted') {
           s.meta.active_run_id = event.run_id;
           if (event.data.client_request_id === s.pendingRequestId) {
-            if ($('chat-text').value === s.pendingText) { s.attachments = []; $('chat-text').value = ''; $('chat-file-status').textContent = ''; }
+            if ($('chat-text').value === s.pendingText) { s.attachments = []; $('chat-text').value = ''; if (uploadVersion === sentUploadVersion) fileStatus(''); }
             s.pendingRequestId = null; s.pendingText = null; updateControls();
           }
         }
@@ -430,7 +438,7 @@
         if (created && valid(created.ticket)) return send(event);
         return;
       }
-      s.sending = true; s.pendingRequestId = body.client_request_id; s.pendingText = body.text; s.controller = new AbortController(); renderFiles(); updateControls(); status('已提交一次请求；正在等待持久化接受与回答，不会自动重发。');
+      s.sending = true; s.pendingRequestId = body.client_request_id; s.pendingText = body.text; sentUploadVersion = uploadVersion; s.controller = new AbortController(); renderFiles(); updateControls(); status('已提交一次请求；正在等待持久化接受与回答，不会自动重发。');
       let streamTerminal = false, streamRunId = null, notice = '';
       try {
         const result = await api.start(cid, body, {ticket, controller: s.controller, maxFrameBytes: (s.config.limits.event_bytes || 1048576) + 1024, onEvent: event => {
@@ -444,7 +452,7 @@
         }});
         if (!valid(ticket)) return;
         streamTerminal = result.terminal;
-        if (result.replayed) { s.pendingRequestId = null; s.pendingText = null; s.attachments = []; $('chat-text').value = ''; $('chat-file-status').textContent = ''; notice = '命中原有运行，正在 GET 恢复；没有再次派发。'; }
+        if (result.replayed) { s.pendingRequestId = null; s.pendingText = null; s.attachments = []; $('chat-text').value = ''; if (uploadVersion === sentUploadVersion) fileStatus(''); notice = '命中原有运行，正在 GET 恢复；没有再次派发。'; }
         else if (!result.terminal) { s.uncertain = true; notice = '连接结束但未收到终态，结果待确认；只通过 GET 查询，未自动重发。'; }
       } catch (error) {
         if (!valid(ticket)) return;
@@ -537,31 +545,43 @@
     }
     async function uploadFiles(files) {
       let ticket = scope.ticket(), cid = scope.cid;
-      if (!files.length || busy() || creating || scope.blocked || s.meta?.storage_state === 'corrupt') return;
+      if (!files.length || busy() || creating || scope.blocked || !s.config || s.meta?.storage_state === 'corrupt') return;
+      let batch = ++uploadVersion;
+      const current = () => batch === uploadVersion && valid(ticket) && scope.cid === cid;
       try {
         for (const file of files) C.checkUpload(file, s.config);
         if (files.length + s.attachments.length > s.config.limits.attachments_per_turn) throw new Error(`本轮最多引用 ${s.config.limits.attachments_per_turn} 个附件，请减少选择或先移除附件。`);
-      } catch (error) { report(error, ticket); return; }
+      } catch (error) { if (current()) fileStatus(error.message, true); return; }
+      fileStatus('');
       if (!cid) {
         const created = await newConversation({preserveDraft: true});
         if (!created) return;
         ({ticket, cid} = created);
+        batch = uploadVersion; // The new chat has its own scope and cleared composer.
       }
-      if (!valid(ticket) || scope.cid !== cid || !s.meta || s.meta.storage_state === 'corrupt' || busy()) return;
-      s.uploading = true; s.pendingUploads = [...files]; renderCurrent(); $('chat-file-status').textContent = '正在上传附件…';
+      if (!current() || !s.meta || s.meta.storage_state === 'corrupt' || busy()) return;
+      // An older pending file list cannot replace successful uploads from
+      // this batch. A rejected selection above never cancels history recovery.
+      historyVersion++;
+      s.uploading = true; s.pendingUploads = [...files]; renderCurrent(); fileStatus('正在上传附件…');
       let uploaded = 0;
       try {
         for (const file of files) {
-          if (!valid(ticket)) return;
-          const fid = C.uuid(win.crypto), result = await api.upload(cid, file, fid, {ticket}); if (!valid(ticket)) return;
+          if (!current()) return;
+          const fid = C.uuid(win.crypto), result = await api.upload(cid, file, fid, {ticket}); if (!current()) return;
           if (result?.file?.id !== fid || result.file.kind !== 'upload') throw new Error('上传响应无效，请刷新核对文件。');
           s.files = [...s.files.filter(item => item.id !== fid), result.file]; s.attachments = [...s.attachments, fid];
           s.pendingUploads.shift(); uploaded++; renderCurrent();
         }
-        $('chat-file-status').textContent = '';
-      } catch (error) { if (valid(ticket)) $('chat-file-status').textContent = `${uploaded ? `已添加 ${uploaded} 个附件。` : ''}${error.message} 未自动重传，请核对聊天中的附件。`; }
-      finally {
-        if (valid(ticket)) { s.uploading = false; s.pendingUploads = []; await recover(ticket); renderCurrent(); }
+        fileStatus('');
+      } catch (error) {
+        if (current()) fileStatus(`${uploaded ? `已添加 ${uploaded} 个附件。` : ''}${error.message} 未自动重传，请核对聊天中的附件。`, true);
+      } finally {
+        if (current()) {
+          s.uploading = false; s.pendingUploads = []; renderFiles();
+          await recover(ticket);
+          if (current()) renderCurrent();
+        }
       }
     }
     function upload() { const files = Array.from($('chat-upload').files || []); $('chat-upload').value = ''; return uploadFiles(files); }

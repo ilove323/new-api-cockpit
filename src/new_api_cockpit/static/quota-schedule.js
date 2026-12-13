@@ -2,7 +2,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   const periods={daily:'每天',weekly:'每周',monthly:'每月'};
-  const statuses={running:'执行中',success:'成功',partial:'部分成功',failed:'失败',unknown:'结果不明确',sending:'请求中'};
+  const statuses={running:'执行中',success:'成功',partial:'部分完成',failed:'失败',unknown:'结果不明确',sending:'请求中'};
   const currency=window.CockpitReportCurrency.create();
   const unit=$('schedule-currency'),amount=$('schedule-amount');
   const amountLabel=rule=>rule.currency

@@ -1,0 +1,67 @@
+{
+  "matched": {
+    "rows": [
+      {
+        "id": 2,
+        "username": "alice",
+        "display_name": "Alice",
+        "user_group": "a",
+        "status": 1,
+        "token_count": 2,
+        "tokens": [
+          {
+            "id": 11,
+            "user_id": 2,
+            "name": "other",
+            "token_group": "a",
+            "effective_status": 1,
+            "status": 1,
+            "masked_key": "fixt**********-two",
+            "expired_time": -1,
+            "unlimited_quota": false,
+            "remain_quota_usd": "2",
+            "used_quota_usd": "0"
+          },
+          {
+            "id": 10,
+            "user_id": 2,
+            "name": "ask_copy",
+            "token_group": "a",
+            "effective_status": 1,
+            "status": 1,
+            "masked_key": "fixt**********-one",
+            "expired_time": -1,
+            "unlimited_quota": false,
+            "remain_quota_usd": "2",
+            "used_quota_usd": "0"
+          }
+        ]
+      }
+    ],
+    "currency_display": {
+      "base_currency": "USD",
+      "default_currency": "USD",
+      "quota_per_unit": "500000",
+      "usd_cny_rate": "7.3",
+      "rate_source": "new_api_default"
+    },
+    "total": 1,
+    "total_keys": 2,
+    "page": 1,
+    "page_size": 50
+  },
+  "empty": {
+    "rows": [],
+    "currency_display": {
+      "base_currency": "USD",
+      "default_currency": "USD",
+      "quota_per_unit": "500000",
+      "usd_cny_rate": "7.3",
+      "rate_source": "new_api_default"
+    },
+    "total": 0,
+    "total_keys": 0,
+    "page": 1,
+    "page_size": 50
+  }
+}

@@ -81,7 +81,8 @@
     <div class="schedule-heading"><h2 id="quota-settings-title">定时额度设置</h2><button id="schedule-close" type="button">关闭</button></div>
     <p id="schedule-status" role="status" aria-live="polite"></p>
     <section id="schedule-rules-panel">
-      <p class="hint">北京时间：每天 00:00、每周一 00:00、每月1日 00:00。按执行时组内启用且未删除的用户，每人增加或减少；保存后不立即执行。</p>
+      <p class="hint">北京时间：每天 00:00、每周一 00:00、每月 1 日 00:00。保存后从下一周期开始，启动延迟超过 5 分钟则跳过本次。</p>
+      <p class="hint">按执行时组内启用且未删除的用户调额，每批最多 10 人。用户停用、删除或移出所选组时只跳过本人。管理员失去权限、请求失败或结果不明时停止后续批次。</p>
       <div class="schedule-actions"><button id="schedule-new" class="button-primary button-small" type="button">{{ icon('plus') }}新增规则</button>
         <div id="schedule-display" class="detail-mode currency-switch" role="group" aria-label="定时规则折算币种" hidden>
           <button type="button" data-schedule-currency="CNY" disabled>RMB</button><button type="button" data-schedule-currency="USD" disabled>USD</button>

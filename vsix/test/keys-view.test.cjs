@@ -25,8 +25,8 @@ function fixture() {
     ticket: () => generation, current: ticket => ticket === generation,
     async load(page) {calls.push(['load', page]);}, async refresh() {calls.push(['refresh']);},
     async groups() {return [{name: 'custom', description: ''}, {name: 'auto', description: ''}];},
-    async remove(key) {calls.push(['remove', key.id]); return {applied: true, message: 'deleted'};},
-    async changeGroup(key, group) {calls.push(['group', key.id, group]); return {applied: true, message: 'changed'};}
+    async remove(key) {calls.push(['remove', key.id]); return {applied: true, verified: true, acknowledged: true, outcome: 'applied', message: 'deleted'};},
+    async changeGroup(key, group) {calls.push(['group', key.id, group]); return {applied: true, verified: true, acknowledged: true, outcome: 'applied', message: 'changed'};}
   };
   registerKeysCommands({subscriptions: []}, controller, () => ({}), async (kind, key) => {calls.push(['configure', kind, key.id]);});
   return {calls, switchAccount: () => generation++, run: (name, arg) => actions.get('newApiCockpitBalance.' + name)(arg)};

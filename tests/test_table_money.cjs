@@ -69,8 +69,11 @@ function harness({search='',preferences,site='CNY',rate='1',usageRows=[row]}={})
   vm.runInContext(fs.readFileSync(path.join(root,'report-currency.js'),'utf8'),context);
   context.window.CockpitReportCurrency.configure({default_currency:site,usd_cny_rate:rate,rate_source:'USDExchangeRate'});
   vm.runInContext(fs.readFileSync(path.join(root,'presets.js'),'utf8'),context);
+  vm.runInContext(fs.readFileSync(path.join(root,'tabs.js'),'utf8'),context);
   vm.runInContext(fs.readFileSync(path.join(root,'app.js'),'utf8'),context);
-  return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),select:(id,value)=>{
+  return {elements,columns,headers,storage,requests,context,defaultResponse,respond:fn=>{respond=fn;},run:code=>vm.runInContext(code,context),open:id=>{
+    const picker=get(id+'-filter');picker.open=true;return picker.fire('toggle');
+  },select:(id,value)=>{
     const input=get(id+'-options').querySelectorAll('label').flatMap(el=>el.children).find(el=>el.tag==='input'&&el.value===value);
     assert.ok(input,`${id}: ${value}`);input.checked=true;
   }};
@@ -137,7 +140,7 @@ test('usage rows, prices and footer format money independently of ratios and tok
   const footer=h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='amount');
   assert.equal(footer.textContent,'1,234.57');
   assert.equal(cells.get('amount').formula(),row.amount);
-  assert.equal(footer.formula(),row.amount);
+  assert.equal(Number(footer.formula()),row.amount);
   assert.equal(h.run('snapshot.rows[0].amount'),row.amount);
 });
 test('display minimum does not inflate totals or turn a real ranking into a tie',async()=>{
@@ -149,10 +152,25 @@ test('display minimum does not inflate totals or turn a real ranking into a tie'
   assert.equal(h.elements.get('amount').textContent,'$ 0.0001');
   const footer=fee(h.elements.get('totals').children[0]);
   assert.equal(footer.textContent,'0.0001');
-  assert.equal(footer.formula(),0.000006);
+  assert.equal(Number(footer.formula()),0.000006);
   const bars=h.elements.get('chart').children;
   assert.deepEqual(bars.map(bar=>bar.children[0].textContent),['1. z','2. a']);
   assert.deepEqual(bars.map(bar=>bar.children.at(-1).textContent),['$ 0.0001','$ 0.0001']);
+});
+test('unused pickers never query; opening twice uses the same range, not unsent dates',async()=>{
+  const h=harness();
+  await h.run('query()');
+  assert.equal(h.requests.length,1);
+  h.elements.get('start').value='2026-08-01T00:00:00';
+  await h.open('token');await h.open('token');
+  assert.equal(h.requests.length,2);
+  const fetched=new URL(h.requests.at(-1),'https://fixture.invalid');
+  assert.ok(fetched.pathname.endsWith('/tokens'));
+  assert.equal(fetched.searchParams.get('start'),h.run('snapshot.start'));
+  h.elements.get('token-filter').open=false;
+  await h.run('query()');assert.equal(h.requests.length,3);
+  await h.open('token');assert.equal(h.requests.length,4);
+  assert.equal(new URL(h.requests.at(-1),'https://fixture.invalid').searchParams.get('start'),'2026-08-01T00:00:00');
 });
 test('a slow filter cannot block the total or replace a newer report for the same ledger',async()=>{
   const h=harness();
@@ -166,12 +184,16 @@ test('a slow filter cannot block the total or replace a newer report for the sam
   await h.run('query()');
   assert.equal(h.elements.get('export').disabled,false);
   assert.equal(h.elements.get('rows').children.length,1);
+  assert.equal(h.requests.length,1);
+  const pending=h.open('token');
+  await h.open('token');
+  assert.equal(h.requests.filter(u=>u.includes('/tokens?')).length,1);
   assert.equal(h.elements.get('token-options').attrs['aria-busy'],'true');
   assert.equal(h.elements.get('group-options').attrs['aria-busy'],'false');
   h.respond(h.defaultResponse);
   h.elements.get('end').value='2026-10-03T23:59:59';
   await h.run('query()');
-  release();
+  release();await pending;
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(h.run('snapshot.end'),'2026-10-03T23:59:59');
   h.select('token','1');
@@ -182,7 +204,12 @@ test('filter errors are local on first paint and never expand an existing select
   h.respond(url=>url.includes('/groups?')?{ok:false}:h.defaultResponse(url));
   await h.run('query()');
   assert.equal(h.elements.get('rows').children.length,1);
+  await h.open('group');
   assert.match(h.elements.get('group-options').textContent,/失败/);
+  h.respond(h.defaultResponse);
+  await h.open('group');
+  assert.equal(h.elements.get('group-options').querySelectorAll('label').length,1);
+  await h.open('token');
   h.select('token','1');
   await h.run('refreshSelection()');
   const before=h.run('snapshot');
@@ -239,9 +266,10 @@ test('failure column uses explicit flags on all queries and displayed dates, pre
   assert.equal(h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='failure_requests').textContent,'429 3次\n502 1次');
   for(const [id,value] of Object.entries(metrics))assert.equal(h.elements.get(id).textContent,value,id);
   assert.equal(h.elements.get('chart').children.length,charts);
-  await h.run("setDetailMode('token');loadTokenDetails()");
-  for(const [id,value] of [['user','tester'],['model','gpt'],['token','1'],['group','default']])h.select(id,value);
-  await h.run("loadFilteredSelection()");h.run("setModelMode('summary');renderDetails()");
+  await h.run("refreshSelection('token')");
+  await h.open('token');await h.open('group');
+  for(const [id,value] of [['user','1'],['model','model:gpt'],['token','1'],['group','default']])h.select(id,value);
+  await h.run("refreshSelection()");h.run("setModelMode('summary');renderDetails()");
   const requests=h.requests.slice(before);
   for(const path of ['/usage','/usage/tokens','/usage/groups','/usage/by-token','/usage/by-selection'])assert.ok(requests.some(url=>new URL(url,'https://fixture.invalid').pathname.endsWith(path)),path);
   for(const url of requests){const params=new URL(url,'https://fixture.invalid').searchParams;
@@ -251,7 +279,7 @@ test('failure column uses explicit flags on all queries and displayed dates, pre
   assert.equal(h.headers.get('failure_requests').hidden,true);assert.equal(toggle.disabled,false);
   assert.ok(h.requests.slice(off).every(url=>!url.includes('include_failures')));
   assert.equal(h.run('detailMode'),'token');assert.equal(h.run('modelMode'),'summary');
-  for(const [id,value] of [['user','tester'],['model','gpt'],['token','1'],['group','default']])assert.equal(h.run(`selectedFilterValues('${id}').has('${value}')`),true);
+  for(const [id,value] of [['user','1'],['model','model:gpt'],['token','1'],['group','default']])assert.equal(h.run(`selectedFilterValues('${id}').has('${value}')`),true);
   assert.equal(h.elements.get('rows').children.length,1);
   assert.equal(h.run('snapshot.start'),start);assert.equal(h.elements.get('start').value,'2026-10-01T00:00:00');
   await h.elements.get('export').fire('click');assert.ok(!h.context.exportURL.includes('include_failures'));
@@ -269,13 +297,13 @@ test('failed diagnostic reload restores the prior column selection and data',asy
   h.respond(()=>({ok:false,json:async()=>({error:'fixture failure'})}));
   const toggle=h.columns.get('failure_requests');toggle.checked=true;await toggle.fire('change');
   assert.equal(toggle.checked,false);assert.equal(toggle.disabled,false);assert.equal(h.headers.get('failure_requests').hidden,true);
-  assert.equal(h.elements.get('status').textContent,'fixture failure');
+  assert.match(h.elements.get('status').textContent,/fixture failure.*仍显示 2026-09/);
   assert.equal(h.run('snapshot.rows[0].amount'),row.amount);
 });
 test('a delayed token response cannot overwrite the same-date snapshot after failure column changes',async()=>{
   const h=harness();await h.run('query()');let release;
   h.respond(url=>url.includes('/by-token?')?{ok:true,json:()=>new Promise(resolve=>{release=resolve;})}:h.defaultResponse(url));
-  const pending=h.run('loadTokenDetails()');for(let i=0;i<5;i++)await Promise.resolve();assert.equal(typeof release,'function');
+  const pending=h.run("refreshSelection('token')");for(let i=0;i<5;i++)await Promise.resolve();assert.equal(typeof release,'function');
   const toggle=h.columns.get('failure_requests');toggle.checked=true;await toggle.fire('change');
   release({rows:[{...row,username:'stale'}]});await pending;
   assert.equal(h.run('tokenSnapshot'),null);
@@ -285,7 +313,7 @@ test('token detail and model-summary tables keep the same presentation-only form
   for(const [detail,model] of [['token','model'],['summary','summary'],['token','summary']]){
     const h=harness();h.run(`detailMode='${detail}';modelMode='${model}';snapshot={rows:[${JSON.stringify(row)}]};tokenSnapshot=snapshot;renderDetails()`);
     const amount=h.elements.get('rows').children[0].children.find(c=>c.dataset.column==='amount');
-    assert.equal(amount.textContent,'1,234.57');assert.equal(amount.formula(),row.amount);
+    assert.equal(amount.textContent,'1,234.57');assert.equal(Number(amount.formula()),row.amount);
   }
 });
 test('unknown cache counts propagate to table totals rather than pretending zero',()=>{
@@ -457,11 +485,139 @@ test('USD site: summary, model, user and detail switches are independent and tem
   assert.equal(bar(),'¥ 8,888.89');
   assert.equal(h.requests.length,requests);assert.equal(h.storage.size,0);
 });
-test('unknown expression prices stay unknown when changing the detail currency',async()=>{
-  const h=harness({rate:'7'});await h.run('query()');
-  h.run("renderDetails([{...snapshot.rows[0],pricing_mode:'expression',price_tiers:[]}])");
+test('historical prices never borrow a current tier, and filtering removes unrelated warnings',async()=>{
+  const missing={...row,model_name:'old',pricing_mode:'expression',has_pricing_buckets:true,price_tier_count:2,
+    input_price:null,output_price:null,cache_price:null,write_price:null};
+  const h=harness({rate:'7',usageRows:[missing,{...row,model_name:'known',has_pricing_buckets:true}]});
+  await h.run('query()');
+  const el=id=>h.elements.get(id);
+  assert.match(el('status').textContent,/历史价格/);
+  const price=()=>el('rows').children[0].children.find(c=>c.dataset.column==='input_price').textContent;
+  assert.equal(price(),'—');
   await switchButton(h,'detail','USD').fire('click');
-  const cells=h.elements.get('rows').children[0].children;
-  assert.equal(cells.find(c=>c.dataset.column==='input_price').textContent,'无法拆分');
-  assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
+  assert.equal(price(),'—');
+  assert.equal(el('rows').children[0].children.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
+  h.select('model','model:known');
+  await el('model-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(el('rows').children.length,1);
+  assert.equal(price(),'2');
+  assert.doesNotMatch(el('status').textContent,/历史价格|未配置/);
+  assert.equal(h.requests.length,1);
+});
+test('same name does not pool different owners; anonymous and free consumption still render',async()=>{
+  const h=harness({usageRows:[
+    {...row,amount:2},{...row,model_name:'z',amount:3},
+    {...row,user_id:2,amount:1},{...row,user_id:3,username:null,model_name:null,amount:0},
+  ]});
+  await h.run('query()');
+  const lines=()=>h.elements.get('chart').children.map(el=>[el.children[0].textContent,el.children[2].dataset.usd]);
+  assert.ok(lines().some(([label])=>label.endsWith('未知模型')));
+  await h.context.document.querySelectorAll('[data-ranking]').find(b=>b.dataset.ranking==='user_amount').fire('click');
+  assert.deepEqual(lines(),[['1. tester（ID 1）','5'],['2. tester（ID 2）','1'],['3. 未知用户（ID 3）','0']]);
+  assert.equal(h.elements.get('counts').textContent,'3 / 3');
+});
+
+test('last successful report owns cards, rows, logs and both RMB download ranges, even after a slow request',async()=>{
+  const h=harness(),el=id=>h.elements.get(id);
+  await h.run('query()');
+  let release;
+  h.respond(url=>{
+    const response=h.defaultResponse(url);
+    const p=new URL(url,'https://fixture.invalid').searchParams;
+    if(!url.includes('/usage?'))return response;
+    if(p.get('start').startsWith('2026-10'))return new Promise(resolve=>{release=()=>resolve(response);});
+    return {ok:true,json:async()=>({...await response.json(),rows:[{...row,amount:555}]})};
+  });
+  el('start').value='2026-10-01T00:00:00';el('end').value='2026-10-31T23:59:59';
+  const slow=h.run('query()');
+  el('start').value='2026-11-01T00:00:00';el('end').value='2026-11-30T23:59:59';
+  await h.run('query()');release();await slow;
+  h.select('user','1');h.select('model','model:gpt');h.run('renderDetailView()');
+  h.respond(()=>({ok:false,json:async()=>({error:'offline'})}));
+  el('start').value='2026-12-01T00:00:00';el('end').value='2026-12-06T23:59:59';
+  await h.run('query()');
+  assert.match(el('status').textContent,/仍显示 2026-11/);
+  assert.equal(el('amount').textContent,'¥ 555');
+  const cells=el('rows').children[0].children;
+  assert.equal(cells.find(c=>c.dataset.column==='amount').textContent,'555');
+  assert.equal(new URL(cells.at(-1).children[0].href,'https://fixture.invalid').searchParams.get('startTime'),String(Date.parse('2026-11-01T00:00:00+08:00')));
+  for(const id of ['export','export-filtered']){
+    await el(id).fire('click');
+    const params=new URL(h.context.exportURL,'https://fixture.invalid').searchParams;
+    assert.equal(params.get('start'),'2026-11-01T00:00:00');assert.equal(params.get('end'),'2026-11-30T23:59:59');
+    assert.equal(params.get('export_scope'),id==='export'?'ledger':'filtered');
+    assert.deepEqual(params.getAll('user_id'),id==='export'?[]:['1']);
+    assert.deepEqual(params.getAll('model'),id==='export'?[]:['gpt']);
+    assert.equal(params.has('currency'),false);
+  }
+});
+
+test('a failed dependent query cannot publish a new month; clearing the last filter loads split data once',async()=>{
+  const h=harness(),el=id=>h.elements.get(id);
+  await h.run('query()');
+  await h.open('group');h.select('group','default');await h.run('refreshSelection()');
+  const split=h.context.document.querySelectorAll('[data-detail-mode]').find(b=>b.dataset.detailMode==='token');
+  await split.fire('click');assert.equal(h.requests.filter(url=>url.includes('/by-token?')).length,0);
+  h.respond(url=>url.includes('/by-selection?')?{ok:false,json:async()=>({error:'超时'})}:h.defaultResponse(url));
+  el('start').value='2026-10-01T00:00:00';el('end').value='2026-10-31T23:59:59';
+  await h.run('query()');
+  assert.match(el('status').textContent,/超时.*仍显示 2026-09/);
+  await el('export-filtered').fire('click');
+  const p=new URL(h.context.exportURL,'https://fixture.invalid').searchParams;
+  assert.equal(p.get('by_token'),'1');assert.equal(p.get('group'),'default');assert.match(p.get('start'),/^2026-09/);
+  await h.open('token');h.select('token','1');await h.run('refreshSelection()');
+  assert.equal(el('token-options').querySelectorAll('input:checked').length,0,'failed new filter is rolled back');
+  const all=el('group-options').children.find(n=>n.tag==='button');
+  await all.fire('click');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.requests.filter(url=>url.includes('/by-token?')).length,1);
+  assert.equal(el('rows').children[0].children.find(c=>c.className==='token-name').textContent,'key');
+  await el('export-filtered').fire('click');
+  assert.equal(new URL(h.context.exportURL,'https://fixture.invalid').searchParams.has('group'),false);
+});
+
+test('an export interrupted by ledger change or another session never uses a new ledger with old rows',async()=>{
+  const h=harness();await h.run('query()');
+  let next;
+  h.context.window.CockpitAuth={ensure:()=>new Promise(resolve=>{next=resolve;})};
+  const pending=h.elements.get('export-filtered').fire('click');
+  h.context.Scope.epoch++;h.context.Scope.current={id:33};next();await pending;
+  assert.equal(h.context.exportURL,undefined);
+});
+test('a 7.3 exchange-rate half-cent across many charges rounds once in cards, details and rankings',async()=>{
+  const usageRows=Array.from({length:16},(_,i)=>({...row,tier_name:String(i),amount:'0.021875'}));
+  const h=harness({site:'CNY',rate:'7.3',usageRows});
+  await h.run('query()');
+  const amount=id=>h.elements.get(id).children[0].children.find(c=>c.dataset.column==='amount').textContent;
+  assert.equal(h.elements.get('amount').textContent,'¥ 2.56'); // 0.35 × 7.3
+  assert.equal(amount('totals'),'2.56');
+  assert.equal(h.elements.get('chart').children[0].children[2].textContent,'¥ 2.56');
+  await h.context.document.querySelectorAll('[data-ranking]').find(b=>b.dataset.ranking==='user_amount').fire('click');
+  assert.equal(h.elements.get('chart').children[0].children[2].textContent,'¥ 2.56');
+  await h.context.document.querySelectorAll('[data-model-mode]').find(b=>b.dataset.modelMode==='summary').fire('click');
+  assert.equal(amount('rows'),'2.56');
+  await switchButton(h,'detail','USD').fire('click');
+  assert.equal(amount('rows'),'0.35');assert.equal(amount('totals'),'0.35');
+});
+test('same-named owners and model filters intersect in both rows and footer without changing the ledger',async()=>{
+  const h=harness({site:'USD',usageRows:[
+    {...row,user_id:1,model_name:'main',amount:'50'},
+    {...row,user_id:2,model_name:'main',amount:'3'},
+    {...row,user_id:2,model_name:'second',amount:'70'},
+    {...row,user_id:1,model_name:'second',amount:'1000'}
+  ]});
+  await h.run('query()');
+  const el=id=>h.elements.get(id);
+  const total=()=>el('totals').children[0].children.find(c=>c.dataset.column==='amount').textContent;
+  assert.equal(el('amount').textContent,'$ 1,123');
+  h.select('user','2');
+  await el('user-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(total(),'73');
+  h.select('model','model:main');
+  await el('model-options').querySelectorAll('input:checked')[0].fire('change');
+  assert.equal(el('rows').children.length,1);
+  const match=el('rows').children[0].children;
+  assert.equal(match.find(c=>c.dataset.column==='amount').textContent,'3');
+  assert.equal(match.find(c=>c.dataset.column==='model_name').textContent,'main');
+  assert.equal(total(),'3');assert.equal(el('amount').textContent,'$ 1,123');
+  assert.equal(h.requests.length,1);
 });

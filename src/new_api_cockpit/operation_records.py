@@ -339,18 +339,63 @@ def _header_targets(conn, page, ids, schedule_ids):
             headers[("management", str(item["operation_id"]))]["target_rule"] = rule
             rules.append(rule)
     if schedule_ids:
+        # One row per (run_id, user_id). The run counts already give the exact
+        # recipient count; use the primary key to read only the preview names.
         for item in conn.execute(
-            """WITH ranked AS (
-                SELECT run_id,user_id,username,count(*) OVER (PARTITION BY run_id) AS user_count,
-                       row_number() OVER (PARTITION BY run_id ORDER BY user_id) AS sample_number
-                FROM quota_schedule_run_items WHERE run_id=ANY(%s)
-            ) SELECT * FROM ranked WHERE sample_number<=%s ORDER BY run_id,sample_number""",
+            """SELECT r.id AS run_id,i.user_id,i.username
+               FROM unnest(%s::bigint[]) AS r(id)
+               CROSS JOIN LATERAL (
+                   SELECT user_id,username FROM quota_schedule_run_items
+                   WHERE run_id=r.id ORDER BY user_id LIMIT %s
+               ) i ORDER BY r.id,i.user_id""",
             (schedule_ids, TARGET_PREVIEW),
         ):
             row = headers[("schedule", str(item["run_id"]))]
-            row["target_user_count"] = item["user_count"]
             row["target_users"].append(_identity(item["user_id"], item["username"]))
     _resolve_rules(conn, rules)
+
+
+def _schedule_counts(conn, run_ids):
+    """Finished runs already own final counts. Only live or legacy runs need a scan."""
+    if not run_ids:
+        return {}
+    rows = conn.execute(
+        """SELECT id, status, snapshot->>'planned_count' AS planned,
+                  snapshot->>'skipped_count' AS skipped, message,
+                  total_count AS total, success_count AS success,
+                  failed_count AS failed, unknown_count AS uncertain
+           FROM quota_schedule_runs WHERE id=ANY(%s)""",
+        (run_ids,),
+    ).fetchall()
+    scan = [r["id"] for r in rows if r["status"] == "running" or r["planned"] is None]
+    live = {}
+    if scan:
+        live = {
+            r["id"]: r
+            for r in conn.execute(
+                """SELECT run_id AS id,count(*) AS total,
+                    count(*) FILTER(WHERE status='success') AS success,
+                    count(*) FILTER(WHERE status='failed') AS failed,
+                    count(*) FILTER(WHERE status IN ('unknown','sending')) AS uncertain
+                    FROM quota_schedule_run_items WHERE run_id=ANY(%s) GROUP BY run_id""",
+                (scan,),
+            )
+        }
+    result = {}
+    for run in rows:
+        values = live.get(run["id"], run)
+        counts = {k: values[k] for k in ("total", "success", "failed", "uncertain")}
+        summary = {"counts": counts}
+        if run["planned"] is not None:
+            planned = int(run["planned"])
+            counts.update(
+                planned=planned,
+                unsent=planned - counts["total"],
+                skipped=int(run["skipped"] or 0),
+            )
+            summary["message"] = run["message"]
+        result[str(run["id"])] = summary
+    return result
 
 
 def list_records(username, args):
@@ -413,26 +458,14 @@ def list_records(username, args):
             for r in counts
         }
         schedule_ids = [int(r["id"]) for r in page if r["source"] == "schedule"]
-        schedule = (
-            conn.execute(
-                """SELECT run_id AS id,count(*) AS total,
-            count(*) FILTER(WHERE status='success') AS success,
-            count(*) FILTER(WHERE status='failed') AS failed,
-            count(*) FILTER(WHERE status IN ('unknown','sending')) AS uncertain
-            FROM quota_schedule_run_items WHERE run_id=ANY(%s) GROUP BY run_id""",
-                (schedule_ids,),
-            ).fetchall()
-            if schedule_ids
-            else []
-        )
-        by_run = {
-            str(r["id"]): {k: v for k, v in r.items() if k != "id"} for r in schedule
-        }
+        by_run = _schedule_counts(conn, schedule_ids)
         _header_targets(conn, page, ids, schedule_ids)
     for row in page:
-        row["counts"] = (by_id if row["source"] == "management" else by_run).get(
-            row["id"], {}
-        )
+        if row["source"] == "management":
+            row["counts"] = by_id.get(row["id"], {})
+        else:
+            row.update(by_run[row["id"]])
+            row["target_user_count"] = row["counts"]["total"]
     _resolve_users([user for row in page for user in row["target_users"]])
     next_before = None
     if len(rows) > 50:
@@ -465,6 +498,7 @@ def detail(username, source, record_id, after=-1):
             raise ValueError()
     except (TypeError, ValueError, AttributeError):
         raise ManagementError("操作记录参数无效。") from None
+    summary = {}
     with balance.connect() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         if source == "management":
@@ -491,6 +525,7 @@ def detail(username, source, record_id, after=-1):
                 (object_id, after),
             ).fetchall()
         else:
+            summary = _schedule_counts(conn, [object_id])[str(object_id)]
             rows = conn.execute(
                 """SELECT 'user' AS target_type,user_id AS target_id,user_id,
                 jsonb_build_object('username',username,'display_name',display_name,'group',group_name) AS before_data,
@@ -527,6 +562,7 @@ def detail(username, source, record_id, after=-1):
         _resolve_rules(conn, rules)
     _resolve_users(users)
     return {
+        **summary,
         "quote": owner.get("parameters", {}).get("quote"),
         "rows": rows[:100],
         "next_after": rows[99]["target_id"] if len(rows) > 100 else None,

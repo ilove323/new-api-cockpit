@@ -75,7 +75,7 @@ export function registerKeysCommands(context: vscode.ExtensionContext, controlle
   }
   function done(result: OperationResult, ticket: number): void {
     if (!controller.current(ticket)) return;
-    if (result.applied) void vscode.window.showInformationMessage(result.message);
+    if (result.outcome === 'applied') void vscode.window.showInformationMessage(result.message);
     else void vscode.window.showWarningMessage(result.message);
   }
   register('keysRefresh', async () => {await controller.refresh();});

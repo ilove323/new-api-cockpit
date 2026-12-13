@@ -356,6 +356,38 @@ class UserManagementTest(unittest.TestCase):
         self.assertNotIn("used_quota", sent[0])
         self.assertEqual(result, {"updated": True})
 
+    def test_rename_merges_only_name_into_the_latest_owner_config(self):
+        latest = {
+            **self.token,
+            "group": "auto",
+            "expired_time": 1898574337,
+            "remain_quota": 123457,
+            "cross_group_retry": True,
+            "auto_groups": ["b", "a"],
+            "allow_ips": "127.0.0.1\n::1",
+        }
+        with (
+            patch.object(manage, "token_owner", return_value=(self.user, 3)),
+            patch.object(manage, "call_api", side_effect=[latest, {}]) as api,
+        ):
+            manage._perform(self.operator, "token", 3, "edit", {"name": "develop"})
+        read, write = api.call_args_list
+        self.assertEqual(read.args[1:], (2, "/api/token/3"))
+        self.assertEqual(write.args[1:], (2, "/api/token/"))
+        self.assertEqual(write.kwargs["method"], "PUT")
+        self.assertEqual(write.kwargs["body"], {**latest, "name": "develop"})
+
+    def test_mismatched_upstream_key_id_does_not_dispatch_a_write(self):
+        with (
+            patch.object(manage, "token_owner", return_value=(self.user, 3)),
+            patch.object(
+                manage, "call_api", return_value={**self.token, "id": 4}
+            ) as api,
+        ):
+            with self.assertRaises(manage.Conflict):
+                manage._perform(self.operator, "token", 3, "edit", {"name": "renamed"})
+            self.assertEqual(api.call_count, 1)
+
     def test_stale_group_preview_does_not_submit(self):
         with (
             patch.object(manage, "token_owner", return_value=(self.user, 3)),

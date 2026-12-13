@@ -6,85 +6,78 @@ let moneyAnchor=null,moneyHideTimer,moneyTipVersion=0;
 const moneyDetails=new WeakMap();
 async function lazyRowMoneyFormula(row){
   if(row.cost_formula||!row.report_id)return rowMoneyFormula(row);
-  if(!moneyDetails.has(row)){
+  const start=Date.now(),cached=moneyDetails.get(row);
+  if(!cached||cached.epoch!==Scope.epoch||cached.expires<=start){
+    const entry={epoch:Scope.epoch,expires:Infinity};
     const promise=(async()=>{
       const response=await Scope.request('/cockpit/api/statistics/usage/details',{method:'POST',headers:{'Content-Type':'application/json','X-Statistics-Request':'1'},body:JSON.stringify({report_id:row.report_id,row_ids:[row.row_id]})});
       const body=await response.json();
       if(!response.ok)throw new Error(body.error||'详情加载失败，请重新查询。');
-      return body.rows[0].detail;
+      const item=body.rows?.[0];
+      if(item?.row_id!==row.row_id||!item.detail)throw new Error('报表详情不匹配，请重新查询。');
+      entry.expires=start+Math.max(0,Math.min(900000,Number(item.ttl_ms)||0));
+      return item.detail;
     })();
-    moneyDetails.set(row,promise);
-    promise.catch(()=>moneyDetails.delete(row));
+    entry.promise=promise;
+    moneyDetails.set(row,entry);
+    promise.catch(()=>{if(moneyDetails.get(row)===entry)moneyDetails.delete(row);});
   }
-  const detail=await moneyDetails.get(row);
+  const detail=await moneyDetails.get(row).promise;
   return rowMoneyFormula({...row,...detail});
 }
-const moneyNumber=n=>n===null||n===undefined?'未配置':Number(n).toLocaleString('zh-CN',{maximumFractionDigits:9});
+const moneyFormatter=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:9});
+const moneyNumber=n=>n===null||n===undefined?'未配置':moneyFormatter.format(n);
 const moneyValue=n=>moneyNumber(window.CockpitReportCurrency.convert(n));
 const moneyAmount=n=>window.CockpitReportCurrency.symbol+' '+moneyValue(n);
 const moneyUnit=()=>window.CockpitReportCurrency.unit;
 function rowMoneyFormula(row){
   const f=row.cost_formula;
-  if(!f)return [row.model_name,'暂无计算信息'];
-  if(f.mode==='unknown')return [`${row.username} · ${row.model_name}`,`实际消费金额：${moneyAmount(row.amount)}`,'日志元数据损坏，缓存用量或倍率无法确认，不能完整试算。'];
-  if(f.mode==='historical'){
-    const lines=[`${row.username} · ${row.model_name}`,
-      `${f.matched_tier?'历史价格匹配当前档位':'请求发生时的价格'}；单位：${moneyUnit()} / 百万 Token`,
-      `档位：${row.tier_name||'-'} · ${moneyNumber(row.request_count)} 次请求`,
-      `总 Token ${moneyNumber(row.total_tokens)}；输入 ${moneyNumber(row.input_tokens)}；输出 ${moneyNumber(row.output_tokens)}；缓存读 ${moneyNumber(row.cache_read_tokens)}；缓存写 ${moneyNumber(row.cache_write_tokens)}`];
-    for(const [label,key] of [['输入','input_price'],['输出','output_price'],['缓存读','cache_price'],['缓存写（5 分钟）','write_price']])
-      lines.push(`${label}价格：${moneyValue(f.prices[key])}`);
-    for(const b of f.buckets){
-      lines.push(`请求倍率 ${moneyNumber(b.ratio)} · ${moneyNumber(b.request_count)} 次请求`);
-      if(b.terms.length){
-        const terms=b.terms.map(t=>t.tokens===0&&t.price===null?'0':`${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
-        lines.push(`(${terms.join(' + ')}) × ${moneyNumber(b.ratio)} ÷ 1,000,000`);
-      }
-      lines.push(`试算：${b.calculated===null?'无法计算':moneyAmount(b.calculated)}；日志实际：${moneyAmount(b.actual)}`);
-    }
-    lines.push(`试算合计：${f.calculated===null?'无法完整计算':moneyAmount(f.calculated)}`);
-    lines.push(`实际消费金额：${moneyAmount(row.amount)}`);
-    if(f.difference!==null)lines.push(`差额（实际 − 试算）：${moneyAmount(f.difference)}`);
-    lines.push('实际金额来自消费日志；逐请求配额取整可能产生微小尾差。');
-    return lines;
+  const title=`${row.username||'未知用户'} · ${row.model_name||'未知模型'}`;
+  const actual=`实际消费金额：${moneyAmount(row.amount)}`;
+  // Only request-time snapshots can explain historical charges. An older
+  // or incomplete response must not fall back to the current tariff.
+  if(f?.mode!=='historical'||!f.prices||!Array.isArray(f.buckets)||!f.buckets.length||
+      f.buckets.some(bucket=>!Array.isArray(bucket?.terms))){
+    const reason=Number(row.request_count)===0?'本行没有消费请求。':
+      f?.metadata_error_count?'日志中的缓存用量或倍率无法确认，不能完整试算。':
+      '历史计价信息不完整，无法确认单价。';
+    return [title,actual,reason];
   }
-  if(f.mode==='expression'){
-    const lines=[`${row.username} · ${row.model_name}`,`当前表达式价格；单位：${moneyUnit()} / 百万 Token`];
-    if(!f.tiers.length)lines.push('表达式含复杂规则，无法安全拆分为固定 Token 单价。');
-    for(const t of f.tiers){
-      lines.push(`${t.name}${t.condition?`（${t.condition}）`:''}`);
-      for(const [label,key] of [['输入','input_price'],['输出','output_price'],['缓存读','cache_price'],['缓存写（按 5 分钟档）','write_price']]){
-        if(t[key]!==null)lines.push(`${label}：${moneyValue(t[key])}`);
-      }
+  const lines=[title,
+    `${f.matched_tier?'历史价格匹配当前档位':'请求发生时的价格'}；单位：${moneyUnit()} / 百万 Token`,
+    `档位：${row.tier_name||'-'} · ${moneyNumber(row.request_count)} 次请求`,
+    `总 Token ${moneyNumber(row.total_tokens)}；输入 ${moneyNumber(row.input_tokens)}；输出 ${moneyNumber(row.output_tokens)}；缓存读 ${moneyNumber(row.cache_read_tokens)}；缓存写 ${moneyNumber(row.cache_write_tokens)}`];
+  for(const [label,key] of [['输入','input_price'],['输出','output_price'],['缓存读','cache_price'],['缓存写（5 分钟）','write_price']])
+    lines.push(`${label}价格：${moneyValue(f.prices[key])}`);
+  for(const b of f.buckets){
+    lines.push(`请求倍率 ${moneyNumber(b.ratio)} · ${moneyNumber(b.request_count)} 次请求`);
+    if(b.terms.length){
+      const terms=b.terms.map(t=>t.tokens===0&&t.price===null?'0':`${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
+      lines.push(`(${terms.join(' + ')}) × ${moneyNumber(b.ratio)} ÷ 1,000,000`);
     }
-    lines.push(`档位：${row.tier_name||'-'} · ${moneyNumber(row.request_count)} 次请求`);
-    lines.push(`总 Token ${moneyNumber(row.total_tokens)}；输入 ${moneyNumber(row.input_tokens)}；输出 ${moneyNumber(row.output_tokens)}；缓存读 ${moneyNumber(row.cache_read_tokens)}；缓存写 ${moneyNumber(row.cache_write_tokens)}`);
-    for(const b of f.buckets||[]){
-      if(f.buckets.length>1)lines.push(`倍率 ${moneyNumber(b.ratio)}：${moneyNumber(b.request_count)} 次请求`);
-      if(b.terms.length){
-        const terms=b.terms.map(t=>t.tokens===0&&t.price===null?'0':`${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
-        lines.push(`(${terms.join(' + ')}) × ${moneyNumber(b.ratio)} ÷ 1,000,000`);
-      }
-      lines.push(`该倍率试算：${b.calculated===null?'无法计算（档位或单价不匹配）':moneyAmount(b.calculated)}；日志实际：${moneyAmount(b.actual)}`);
-    }
-    lines.push(`当前价格试算合计：${f.calculated===null?'无法完整计算':moneyAmount(f.calculated)}`);
-    lines.push(`实际消费金额：${moneyAmount(row.amount)}`);
-    if(f.difference!==null)lines.push(`差额（实际 − 计算）：${moneyAmount(f.difference)}`);
-    lines.push('缓存写入统一按 5 分钟档试算；当前价格试算不等于历史计费重放。');
-    return lines;
+    lines.push(`试算：${b.calculated===null?'无法计算':moneyAmount(b.calculated)}；日志实际：${moneyAmount(b.actual)}`);
   }
-  const lines=[`${row.username} · ${row.model_name}`,`单价单位：${moneyUnit()} / 百万 Token`];
-  for(const t of f.terms)lines.push(`${t.label}：${moneyNumber(t.tokens)} × ${moneyValue(t.price)}${t.tokens===0&&t.price===null?'（用量为 0，不计费）':''}`);
-  const terms=f.terms.map(t=>t.tokens===0&&t.price===null?'0':`${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
-  lines.push(`(${terms.join(' + ')}) × ${moneyNumber(f.ratio)} ÷ 1,000,000`);
-  lines.push(`计算金额：${f.calculated===null?'无法完整计算（缺少单价或倍率）':moneyAmount(f.calculated)}`);
-  lines.push(`实际消费金额：${moneyAmount(row.amount)}`);
-  if(f.difference!==null)lines.push(`差额（实际 − 计算）：${moneyAmount(f.difference)}`);
-  lines.push('试算使用展示单价和日志倍率；实际金额来自消费日志汇总。');
+  lines.push(`试算合计：${f.calculated===null?'无法完整计算':moneyAmount(f.calculated)}`);
+  lines.push(actual);
+  if(f.difference!=null)lines.push(`差额（实际 − 试算）：${moneyAmount(f.difference)}`);
+  lines.push('实际金额来自消费日志；逐请求配额取整可能产生微小尾差。');
   return lines;
 }
 function totalMoneyFormula(rows,total){
-  return ['当前明细消费金额合计',...rows.map((r,i)=>`${i+1}. ${r.username} · ${r.model_name}：${moneyAmount(r.amount)}`),
+  // Bound both DOM size and formatted strings. Large selections are
+  // itemized in contiguous ranges, including rows outside the current page.
+  if(rows.length>100){
+    const lines=['当前明细消费金额合计'],step=Math.max(100,Math.ceil(rows.length/30));
+    for(let first=0;first<rows.length;first+=step){
+      const end=Math.min(first+step,rows.length);
+      let subtotal=0;
+      for(let i=first;i<end;i++)subtotal=window.CockpitReportCurrency.addAmounts(subtotal,rows[i].amount);
+      lines.push(`第 ${first+1}–${end} 条：${moneyAmount(subtotal)}`);
+    }
+    lines.push(`全部 ${rows.length} 条：${moneyAmount(total)}`);
+    return lines;
+  }
+  return ['当前明细消费金额合计',...rows.map((r,i)=>`${i+1}. ${r.username||'未知用户'} · ${r.model_name||'未知模型'}：${moneyAmount(r.amount)}`),
     `${rows.length?rows.map(r=>moneyValue(r.amount)).join(' + '):'0'} = ${moneyAmount(total)}`];
 }
 function hideMoneyTooltip(){

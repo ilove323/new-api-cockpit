@@ -2,8 +2,8 @@
 
 ``request.attachments`` is an optional ordered list of authorized FileSummary
 objects matching attachment_ids. Optional attachment_texts contains only text
-read and verified by the owner-scoped service. No I/O happens here. ``budget``
-measures the compact UTF-8 JSON messages array, including attachment bodies.
+read and verified by the owner-scoped service. No I/O happens here. History
+selection, compaction and byte accounting live in working_context.plan.
 """
 
 import json
@@ -95,7 +95,7 @@ def render_personal_block(snapshot):
         raise ChatError("个人上下文快照无效。", 503, "CHAT_CONTEXT_INVALID") from None
 
 
-def _user_message(data, files, attachment_texts=None):
+def user_message(data, files, attachment_texts=None):
     text = schemas.text(data["text"], config.USER_TEXT_BYTES)
     ids = schemas.id_list(data.get("attachment_ids", []), config.ATTACHMENTS_PER_TURN)
     attachments, images = [], []
@@ -153,14 +153,14 @@ def _user_message(data, files, attachment_texts=None):
     return {"role": "user", "content": text}
 
 
-def _history_round(events, files, attachment_texts=None):
+def completed_messages(events, user_message):
     """Reject a whole malformed/incomplete round, never split tool pairs."""
     try:
         if events[0]["type"] != "run.accepted" or events[-1]["type"] != "run.terminal":
             return None
         if events[-1]["data"]["status"] != "completed":
             return None
-        messages = [_user_message(events[0]["data"], files, attachment_texts)]
+        messages = [user_message]
         pending, called, seen = {}, set(), set()
         finished = False
         for event in events[1:-1]:
@@ -230,51 +230,3 @@ def _history_round(events, files, attachment_texts=None):
         return messages if finished and not pending else None
     except (ChatError, KeyError, TypeError, ValueError, UnicodeError, RecursionError):
         return None
-
-
-def build_messages(history_events, snapshot, request, budget):
-    """Return messages and chronological run IDs, selecting newest whole rounds.
-
-    Only canonical run.accepted/assistant.message/tool.result data is replayed;
-    deltas and old personal snapshots are deliberately ignored. This projection
-    is NOT authorization: the caller must supply one conversation's events only.
-    """
-    budget = min(schemas.integer(budget, 1), config.CONTEXT_BYTES)
-    try:
-        attachments = request.get("attachments", [])
-        current_files = {f["id"]: f for f in attachments}
-        if len(current_files) != len(attachments):
-            raise ValueError()
-        attachment_texts = request.get("attachment_texts")
-        current = _user_message(request, current_files, attachment_texts)
-        head = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": render_personal_block(snapshot)},
-        ]
-        required = head + [current]
-        if media.measure(required) > budget:
-            raise _too_large()
-        rounds, files = {}, {}
-        for event in history_events:
-            if event["type"] == "file.added":
-                file = event["data"]["file"]
-                files[file["id"]] = file
-            rid = event.get("run_id")
-            if rid:
-                rounds.setdefault(rid, []).append(event)
-        selected, ids = [], []
-        for rid, events in reversed(list(rounds.items())):
-            if len(ids) >= config.CONTEXT_HISTORY_RUNS:
-                break
-            messages = _history_round(events, files, attachment_texts)
-            if messages is None:
-                continue
-            candidate = messages + selected
-            if media.measure(head + candidate + [current]) > budget:
-                break
-            selected, ids = candidate, [rid] + ids
-        return head + selected + [current], ids
-    except ChatError:
-        raise
-    except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
-        raise ChatError("聊天上下文数据无效。", 503, "CHAT_CONTEXT_INVALID") from None

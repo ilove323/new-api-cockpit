@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
   workflow_call:
   workflow_dispatch:
@@ -41,9 +41,6 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
       - name: Install document rendering prerequisites
         run: |
           sudo apt-get update
@@ -51,22 +48,76 @@ jobs:
       - run: pip install . ruff build 'setuptools>=77'
       - run: ruff check src tests deploy
       - run: ruff format --check src tests deploy
-      - run: python -m unittest discover -s tests
+      - run: python tests/required.py
       - name: Verify account MCP with the official SDK in an isolated environment
         run: |
           python -m venv /tmp/cockpit-mcp-sdk
           /tmp/cockpit-mcp-sdk/bin/pip install mcp==2.3.0
-          MCP_SDK_PYTHON=/tmp/cockpit-mcp-sdk/bin/python python -m unittest discover -s tests -p 'test_account_mcp_sdk.py'
-      - run: |
+          MCP_SDK_PYTHON=/tmp/cockpit-mcp-sdk/bin/python python tests/required.py test_account_mcp_sdk
+      - run: python -m build
+
+  browser:
+    # Playwright 1.60 ships its headless Chromium for Ubuntu 24.04, not 26.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-test-only
+          POSTGRES_DB: cockpit_browser_fixture
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci -d cockpit_browser_fixture"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: pip install .
+      - run: npm ci --prefix tests --ignore-scripts
+      - run: tests/node_modules/.bin/playwright install --with-deps --only-shell chromium
+      - name: Check static scripts and Studio sources
+        run: |
           while IFS= read -r -d '' file; do
             node --check "$file" || exit 1
           done < <(find src/new_api_cockpit/static -name '*.js' -type f -print0)
-      - run: npm ci --prefix frontend/studio --ignore-scripts
-      - run: npm --prefix frontend/studio run check
-      - run: node --test tests/*.cjs
-      - run: npx --yes --package typescript@6.0.3 tsc -p tests/tsconfig.studio.json
-      - run: npx --yes --package typescript@6.0.3 tsc -p frontend/studio/tsconfig.json
-      - run: python -m build
+          npm ci --prefix frontend/studio --ignore-scripts
+          npm --prefix frontend/studio run check
+          tests/node_modules/.bin/tsc -p tests/tsconfig.studio.json
+          tests/node_modules/.bin/tsc -p frontend/studio/tsconfig.json
+      - name: Run Node and real Chromium workflows with synthetic data
+        run: COCKPIT_PYTHON="$(command -v python)" bash tests/check-node.sh web
+      - name: Download both RMB workbooks from a real Flask and PostgreSQL fixture
+        env:
+          COCKPIT_BROWSER_TEST_DSN: postgresql://ci:ci-test-only@127.0.0.1:5432/cockpit_browser_fixture
+        run: python tests/browser/workbooks.py
+      - name: Check workbook contents and chat directory scan budgets
+        run: |
+          python tests/benchmarks/excel.py --rows 1200 --runs 3
+          python tests/benchmarks/excel.py --rows 1200 --per-user 2
+          python tests/benchmarks/chat_directory.py 50 53 500
+
+  redis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Test an isolated Redis process, concurrent claims and AOF restart
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          IMAGE_STUDIO_TEST_REDIS_BINARY="$(command -v redis-server)" \
+            python tests/required.py test_image_receipts.ReceiptRedisIntegration
 
   source-grants:
     runs-on: ubuntu-latest
@@ -104,7 +155,16 @@ jobs:
       - name: Verify actual source function and reader privileges
         run: |
           TEST_SOURCE_GRANTS_DATABASE_URL="host=$RUNNER_TEMP/source-grants-socket user=fixture_admin dbname=cockpit_grants_fixture_ci" \
-            python -m unittest discover -s tests -p test_source_grants_database.py -v
+            python tests/required.py test_source_grants_database
+      - name: Reconcile synthetic usage on this isolated socket, not a site
+        run: |
+          export COCKPIT_BENCH_DSN="host=$RUNNER_TEMP/source-grants-socket user=fixture_admin dbname=cockpit_grants_fixture_ci"
+          for kind in report split account; do
+            python tests/benchmarks/usage.py --kind "$kind" --days 7
+          done
+          python tests/benchmarks/usage.py --kind split --scope empty --days 90
+          python tests/benchmarks/usage.py --kind split --scope wide --days 31
+          python tests/benchmarks/snapshots.py
       - name: Remove only the disposable fixture
         if: always()
         run: |
@@ -112,7 +172,9 @@ jobs:
           docker rm -f -v cockpit-source-grants || true
 
   vsix:
-    runs-on: ubuntu-latest
+    # Use the native desktop host without changing any Linux sandbox policy
+    # or installing privileged helpers from an unpacked editor archive.
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -129,8 +191,22 @@ jobs:
         run: |
           mkdir -p vsix/dist
           printf 'obsolete build output\n' > vsix/dist/obsolete-module.js
-          npm test --prefix vsix
+          bash tests/check-node.sh vsix
           test ! -e vsix/dist/obsolete-module.js
+      - name: Fetch the pinned VS Code host for the supported minimum release
+        run: |
+          npm ci --prefix tests --ignore-scripts
+          cd tests
+          node - <<'NODE'
+          const {downloadAndUnzipVSCode} = require('@vscode/test-electron');
+          downloadAndUnzipVSCode({version:'1.95.3',cachePath:process.env.RUNNER_TEMP+'/editor'})
+            .then(path => require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'VSCODE_EXECUTABLE_PATH='+path+'\n'))
+            .catch(err => { console.error(err); process.exitCode=1; });
+          NODE
+      - name: Verify actual activation, isolated drafts and explicit save
+        run: |
+          test -x "$VSCODE_EXECUTABLE_PATH"
+          npm --prefix vsix run test:host
       - run: npm run --prefix vsix package
       - run: node vsix/scripts/export-download.cjs
       - run: pip install --no-deps --force-reinstall .
@@ -157,13 +233,14 @@ jobs:
           curl -fsS http://127.0.0.1:8091/cockpit/login >/dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8091/cockpit/api/auth/session)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8091/cockpit/downloads/vscode)" = 401
-      - name: Verify the installed image download without external services
+      - name: Verify the installed VSIX and legacy Word reader without external services
         run: |
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:size=64m,mode=1777 \
             --mount "type=bind,source=$PWD/tests,target=/image-tests,readonly" \
             -e COCKPIT_TEST_RUNTIME_IMAGE=1 -e PYTHONPATH=/image-tests \
-            --entrypoint python cockpit-ci -m unittest test_runtime_image -v
+            --entrypoint python cockpit-ci /image-tests/required.py test_runtime_image \
+              test_chat_media.MediaParserTest.test_legacy_word_in_runtime_image
       - if: always()
         run: docker logs cockpit-ci || true
 

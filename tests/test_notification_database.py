@@ -447,3 +447,124 @@ class NotificationDatabaseTest(MonitorTestCase):
             "fixture delivery failure",
         )
         self.assertIsNone(notifications.snapshot("email")["last_attempt_at"])
+
+    def test_stalled_webhook_does_not_hold_db_locks_or_block_other_channels(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from new_api_cockpit.locks import NOTIFICATION_LOCK
+
+        for config in (DINGTALK, EMAIL):
+            notifications.save(config, "fixture")
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE balance_settings SET budget=1,threshold=2,enabled=true"
+            )
+        balance.check_once(
+            datetime.now(balance.TZ),
+            lambda months, now: {m: 3 for m in months},
+            daily=False,
+        )
+        started, release, fast = Event(), Event(), Event()
+
+        def blocked(*args):
+            started.set()
+            if not release.wait(8):
+                raise TimeoutError()
+
+        with (
+            patch.object(dingtalk_webhook, "send", side_effect=blocked) as slow,
+            patch.object(
+                email_smtp, "send", side_effect=lambda *args: fast.set()
+            ) as email,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            first = pool.submit(notifications.deliver)
+            try:
+                self.assertTrue(started.wait(3))
+                with self.connect() as conn:
+                    self.assertTrue(
+                        conn.execute(
+                            "SELECT pg_try_advisory_xact_lock(%s) AS free",
+                            (NOTIFICATION_LOCK,),
+                        ).fetchone()["free"]
+                    )
+                    conn.execute(
+                        "SELECT 1 FROM notification_settings WHERE channel='dingtalk_webhook' FOR UPDATE NOWAIT"
+                    )
+                self.assertTrue(fast.wait(2))
+                # Same committed event: a second dispatcher must not send either provider again.
+                pool.submit(notifications.deliver).result(2)
+                # Reconfigure while the old destination is awaiting a reply.
+                pool.submit(
+                    notifications.save,
+                    dict(DINGTALK, version=2, enabled=False),
+                    "fixture",
+                ).result(2)
+            finally:
+                release.set()
+            first.result(3)
+            self.assertEqual((slow.call_count, email.call_count), (1, 1))
+        self.assertIsNone(notifications.snapshot("dingtalk_webhook")["last_attempt_at"])
+        self.assertIsNotNone(notifications.snapshot("email")["last_success_at"])
+
+    def test_unconfirmed_delivery_is_not_replayed_and_no_raw_error_is_retained(self):
+        notifications.save(EMAIL, "fixture")
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE balance_settings SET enabled=true,threshold=2,budget=1"
+            )
+        balance.check_once(
+            datetime.now(balance.TZ),
+            lambda months, now: {m: 3 for m in months},
+            daily=False,
+        )
+        with patch.object(
+            email_smtp, "send", side_effect=TimeoutError("private body")
+        ) as send:
+            notifications.deliver()
+            notifications.deliver()
+            send.assert_called_once()
+        state = notifications.snapshot("email")
+        self.assertIn("未确认", state["last_error"])
+        self.assertNotIn("private", str(state))
+        with self.connect() as conn:
+            records = conn.execute("SELECT * FROM notification_deliveries").fetchall()
+        self.assertEqual([r["outcome"] for r in records], ["unknown"])
+        self.assertNotIn("private", str(records))
+        self.assertNotIn("one@example.test", str(records))
+
+    def test_late_delivery_cannot_overwrite_a_newer_success_same_version(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        notifications.save(EMAIL, "fixture")
+        started, release = Event(), Event()
+
+        def late(*args):
+            if started.is_set():
+                return
+            started.set()
+            release.wait(5)
+            raise DeliveryError("first failed")
+
+        args = dict(test=True, channel="email", expected_version=2)
+        with (
+            patch.object(email_smtp, "send", side_effect=late),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            old = pool.submit(notifications.deliver, **args)
+            try:
+                self.assertTrue(started.wait(2))
+                pool.submit(notifications.deliver, **args).result(2)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(ValueError, "first failed"):
+                old.result(2)
+        state = notifications.snapshot("email")
+        self.assertIsNone(state["last_error"])
+        self.assertIsNotNone(state["last_success_at"])
+        with self.connect() as conn:
+            results = conn.execute(
+                "SELECT outcome FROM notification_deliveries ORDER BY claimed_at"
+            ).fetchall()
+        self.assertEqual([r["outcome"] for r in results], ["failed", "sent"])

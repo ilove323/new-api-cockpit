@@ -2,7 +2,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const {fetchBalance, normalizeEndpoint, normalizePat, retryAfter, formatAmount, requestOwnJson, connectionError} = require('../dist/client');
+const {fetchBalance, normalizeEndpoint, normalizePat, retryAfter, formatAmount, requestOwnJson, connectionError, isRemoteHttp} = require('../dist/client');
 const PAT = 'nap_vscode_fixture_user_pat_only';
 const PROFILE = {id: 12, username: 'fixture-user', status: 1, quota: 1250001, used_quota: 500000, request_count: 7};
 const BALANCE = {user: {id: 12, username: 'fixture-user'}, remaining_amount: '2.500002', used_amount: '1', request_count: 7,
@@ -15,10 +15,38 @@ async function server(t, handler) {
 const reply = (res, data) => {res.writeHead(200, {'Content-Type': 'application/json'}); res.end(JSON.stringify(data));};
 test('site addresses normalize to the origin, including previously saved MCP paths, without accepting unsafe URLs', () => {
   for (const path of ['', '/', '/cockpit', '/cockpit/', '/cockpit/mcp', '/cockpit/mcp/']) assert.equal(normalizeEndpoint('https://example.com' + path), 'https://example.com');
-  assert.equal(normalizeEndpoint('http://[::1]:9000'), 'http://[::1]:9000');
-  for (const input of ['http://example.com', 'http://127.0.0.2', 'https://user:password@example.com', 'https://example.com/?token=secret', 'https://example.com/#secret', 'https://example.com/v1', 'file:///tmp/secret', 'https://example.com/cockpit/../v1']) assert.throws(() => normalizeEndpoint(input));
+  for (const origin of ['http://gateway.example.com', 'http://192.168.1.100:3000', 'http://[fd00::15]:9000', 'http://localhost.example.com']) {
+    assert.equal(normalizeEndpoint(origin + '/cockpit/mcp/'), origin);
+    assert.equal(isRemoteHttp(origin), true);
+  }
+  for (const origin of ['http://localhost', 'http://127.0.0.1:8080', 'http://[::1]:9000', 'https://gateway.example.com']) {
+    assert.equal(normalizeEndpoint(origin), origin);
+    assert.equal(isRemoteHttp(origin), false);
+  }
+  for (const input of ['http:example.com', 'http://user:password@example.com', 'http://example.com/?pat=test', 'http://example.com/v1',
+    'https://user:password@example.com', 'https://example.com/?token=secret', 'https://example.com/#secret', 'https://example.com/v1',
+    'file:///tmp/secret', 'ftp://example.com', 'https://example.com/cockpit/../v1']) assert.throws(() => normalizeEndpoint(input));
   assert.equal(normalizePat(' ' + PAT + ' '), PAT);
   for (const input of ['sk-' + 'x'.repeat(48), 'a.b.c', 'password', 'Bearer ' + PAT, PAT + '\nextra']) assert.throws(() => normalizePat(input));
+});
+test('unapproved HTTP origins cannot send the PAT, even on a different port of an approved host', async t => {
+  const transport = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected request'));
+  const signal = new AbortController().signal, endpoint = 'http://gateway.example.com:3000';
+  for (const confirmedHttpOrigin of [undefined, 'http://gateway.example.com', 'http://other.example.com:3000']) {
+    const connection = {endpoint, pat: PAT, confirmedHttpOrigin};
+    await assert.rejects(fetchBalance(connection, signal), /确认使用/);
+    await assert.rejects(requestOwnJson(connection, {method: 'POST', path: '/api/token/7/key', scope: 'api_key:reveal', signal}), /确认使用/);
+  }
+  assert.equal(transport.mock.callCount(), 0);
+});
+test('a failed HTTPS connection never falls back to HTTP', async t => {
+  const attempts = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    attempts.push([url.protocol, options.redirect]);
+    throw Object.assign(new Error(), {code: 'CERT_HAS_EXPIRED'});
+  });
+  await assert.rejects(fetchBalance({endpoint: 'https://gateway.example.com', pat: PAT}, new AbortController().signal), /证书/);
+  assert.deepEqual(attempts, [['https:', 'manual']]);
 });
 test('balance works with only New API: cold query reads self and public units; warm query reads self only', async t => {
   const calls = [];

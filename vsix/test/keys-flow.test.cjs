@@ -26,7 +26,15 @@ test('real HTTP flow is query, action, query for create/delete/group, with no du
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => {server.closeAllConnections(); server.close(resolve);}));
   const controller = new KeysController(() => {}); t.after(() => controller.dispose());
-  controller.setConnection({endpoint: 'http://127.0.0.1:' + server.address().port + '/cockpit/mcp', pat: 'nap_local_key_flow_fixture_only'});
+  // Resolve only this synthetic intranet address to our loopback server.
+  const origin = 'http://192.0.2.20:' + server.address().port, transport = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    assert.equal(url.origin, origin);
+    const local = new URL(url);
+    local.hostname = '127.0.0.1';
+    return transport(local, options);
+  });
+  controller.setConnection({endpoint: origin + '/cockpit/mcp', confirmedHttpOrigin: origin, pat: 'nap_local_key_flow_fixture_only'});
   assert.equal(calls.length, 0); await controller.refresh(); await controller.groups(); calls.length = 0;
   const paths = () => calls.map(c => c.method + ' ' + c.path);
   assert.equal((await controller.create({name: 'new', group: 'custom', expired_time: -1, unlimited_quota: false, remain_quota: 1000000})).applied, true);

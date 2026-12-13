@@ -14,8 +14,9 @@
     </div></li>
     <li class="manual-step"><span class="manual-step-number">2</span><div><h3>准备用户 API PAT 并连接本站</h3>
       <p>打开<a href="/security">安全与访问</a>，创建自己的用户 API PAT。只看余额需要 profile:read；管理 KEY 另需 api_key:read、api_key:write；复制完整 KEY 或配置客户端另需 api_key:reveal。只查余额的 PAT 不会自动获得 KEY 管理权限。</p>
-      <p>在 VS Code 点击左侧 Cockpit 图标，或执行“Cockpit 余额：配置账户连接”。站点地址填 <code id="tools-site-origin">当前网站首页地址</code>，再填写用户 PAT。这里不要填 sk- 模型 KEY、网页登录 JWT 或账户密码。</p>
-      <p>地址与 PAT 保存在 VS Code 密钥库，不写入工作区或插件日志。远程站点必须使用 HTTPS；HTTP 仅支持 localhost、127.0.0.1、[::1]。</p>
+      <p>在 VS Code 执行“Cockpit 余额：配置账户连接”，站点地址填 <code id="tools-site-origin">当前网站首页地址</code>，不加 <code>/v1</code>。</p>
+      <p>从插件 0.4.3 起，也可填写 HTTP 域名或 IP 地址，例如 <code>http://192.168.1.100:3000</code>。HTTP 会明文传输 PAT 和模型 KEY，请仅在可信网络中选择“使用 HTTP”。同一连接刷新或重启后不再询问。</p>
+      <p>接着输入用户 API PAT，不要填 sk- 模型 KEY、网页登录 JWT 或账户密码。地址与 PAT 保存在 VS Code 密钥库，不写入工作区或插件日志。</p>
     </div></li>
     <li class="manual-step"><span class="manual-step-number">3</span><div><h3>查看账户，管理自己的 KEY</h3>
       <p>底部状态栏显示“账户名 · 可用余额”，点击可打开侧栏。余额下方是独立的 KEY 管理区，点击“载入我的 KEY”或刷新按钮读取列表。</p>

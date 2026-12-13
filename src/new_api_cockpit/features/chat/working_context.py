@@ -169,28 +169,30 @@ def _attach_native(message, data, states, accepted, binding):
 
 def _safe_text(events, selected):
     """Canonical text, with public deltas only for messages lacking a snapshot."""
-    messages, deltas, order = {}, {}, []
+    messages, deltas, sizes = {}, {}, {}
     for index, event in enumerate(events):
         kind, data = event["type"], event["data"]
-        if data.get("candidate_index", 0) != selected:
+        if (
+            kind not in {"assistant.message", "assistant.delta"}
+            or data.get("candidate_index", 0) != selected
+        ):
             continue
         mid = data.get("message_id", ("legacy", index))
-        if kind in {"assistant.message", "assistant.delta"} and mid not in order:
-            order.append(mid)
+        parts = deltas.setdefault(mid, [])
+        text = schemas.text(data["text"], config.RUN_TEXT_BYTES, empty=True)
         if kind == "assistant.message":
-            messages[mid] = schemas.text(
-                data["text"], config.RUN_TEXT_BYTES, empty=True
-            )
-        elif kind == "assistant.delta":
-            text = schemas.text(data["text"], config.RUN_TEXT_BYTES, empty=True)
-            deltas[mid] = deltas.get(mid, "") + text
-            if len(deltas[mid].encode()) > config.RUN_TEXT_BYTES:
+            messages[mid] = text
+        else:
+            sizes[mid] = sizes.get(mid, 0) + len(text.encode())
+            if sizes[mid] > config.RUN_TEXT_BYTES:
                 raise _invalid()
-    return [
-        {"role": "assistant", "content": messages.get(mid, deltas.get(mid, ""))}
-        for mid in order
-        if messages.get(mid, deltas.get(mid, ""))
-    ]
+            parts.append(text)
+    result = []
+    for mid, parts in deltas.items():
+        text = messages[mid] if mid in messages else "".join(parts)
+        if text:
+            result.append({"role": "assistant", "content": text})
+    return result
 
 
 def _round(events, files, binding, attachment_texts=None):
@@ -210,7 +212,7 @@ def _round(events, files, binding, attachment_texts=None):
             if count == 1 or status != "completed":
                 raise _invalid()
             selected = index
-    user = context._user_message(accepted, files, attachment_texts)
+    user = context.user_message(accepted, files, attachment_texts)
     if selected is None:
         return [user], False, status, count, None
     chosen = [
@@ -226,8 +228,8 @@ def _round(events, files, binding, attachment_texts=None):
         or e["data"].get("candidate_index", 0) == selected
     ]
     assistant = [e for e in chosen if e["type"] == "assistant.message"]
-    # v1's strict projector already validates pairing, ordering, arguments,
-    # results and final finish; candidate.selected can occur AFTER terminal.
+    # Validate the selected tool chain as a whole. A selection can arrive
+    # after the terminal event; the authorized user message is already built.
     canonical = (
         [accepts[0]]
         + [
@@ -238,9 +240,7 @@ def _round(events, files, binding, attachment_texts=None):
         + (terminals if terminals else [])
     )
     replay = (
-        context._history_round(canonical, files, attachment_texts)
-        if status == "completed"
-        else None
+        context.completed_messages(canonical, user) if status == "completed" else None
     )
     if replay is None:
         partial = _safe_text(chosen, selected)
@@ -311,9 +311,6 @@ def project_rounds(history_events, request, policy):
         raise
     except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
         raise _invalid() from None
-
-
-history_rounds = project_rounds
 
 
 def _coverage(rounds):
@@ -569,6 +566,25 @@ def _base(binding, budget, strategy, recent, ids):
     }
 
 
+def _recent_suffix(rounds, remaining):
+    """Take contiguous whole turns; each contributes exactly its array size minus one.
+
+    Compact JSON has no separator whitespace. Inserting a nonempty block
+    inside [system, personal, current] removes its two brackets and adds
+    one comma. Use input_bytes so image allowances and native DTOs count.
+    """
+    start = len(rounds)
+    for item in reversed(rounds):
+        if len(rounds) - start >= config.CONTEXT_HISTORY_RUNS:
+            break
+        cost = input_bytes(item["messages"]) - 1
+        if cost > remaining:
+            break
+        remaining -= cost
+        start -= 1
+    return rounds[start:]
+
+
 def plan(history_events, snapshot, request, policy, checkpoint=None):
     """Plan recent or adaptive input with exact coverage and binding checks.
 
@@ -585,17 +601,27 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
         files = {f["id"]: f for f in attachments}
         if len(files) != len(attachments):
             raise _invalid()
-        current = context._user_message(request, files, request.get("attachment_texts"))
+        current = context.user_message(request, files, request.get("attachment_texts"))
         head = [
             {"role": "system", "content": context.SYSTEM_PROMPT},
             {"role": "user", "content": context.render_personal_block(snapshot)},
         ]
         required = head + [current]
-        if input_bytes(required) > budget:
+        remaining = budget - input_bytes(required)
+        if remaining < 0:
             raise _large()
         rounds = project_rounds(history_events, request, policy)
+        if strategy == "recent":
+            selected = _recent_suffix(rounds, remaining)
+            messages = head + _flatten(selected) + [current]
+            return _base(
+                binding, budget, strategy, messages, [r["run_id"] for r in selected]
+            ) | {
+                "history_sha256": _coverage(rounds),
+                "checkpoint_status": "ignored_recent" if checkpoint else "absent",
+            }
         ids = [r["run_id"] for r in rounds]
-        if strategy == "adaptive" and (
+        if (
             len(ids) > config.CONTEXT_COVERAGE_RUNS
             or _size(ids) > config.CONTEXT_COVERAGE_BYTES
         ):
@@ -604,27 +630,10 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
                 413,
                 "CHAT_CONTEXT_METADATA_LIMIT",
             )
+        history_hash = _coverage(rounds)
         full = head + _flatten(rounds) + [current]
         result = _base(binding, budget, strategy, full, ids)
-        result["history_sha256"] = _coverage(rounds)
-        if strategy == "recent":
-            selected = []
-            for item in reversed(rounds):
-                if len(selected) >= config.CONTEXT_HISTORY_RUNS:
-                    break
-                trial = head + _flatten([item] + selected) + [current]
-                if input_bytes(trial) > budget:
-                    break
-                selected.insert(0, item)
-            messages = head + _flatten(selected) + [current]
-            result.update(
-                messages=messages,
-                recent_messages=copy.deepcopy(messages),
-                included_run_ids=[r["run_id"] for r in selected],
-                recent_run_ids=[r["run_id"] for r in selected],
-                checkpoint_status="ignored_recent" if checkpoint else "absent",
-            )
-            return result
+        result["history_sha256"] = history_hash
         start = _retained_start(rounds)
         saved, status = _checkpoint(
             checkpoint, rounds, binding, policy.get("compaction", "summary"), start
@@ -650,7 +659,8 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
                 + [current]
             )
             window = saved.get("window")
-            if input_bytes(messages, window) <= budget:
+            saved_size = input_bytes(messages, window)
+            if saved_size <= budget:
                 result.update(
                     messages=messages,
                     window=window,
@@ -660,9 +670,9 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
                     recent_messages=head + _flatten(rounds[count:]) + [current],
                     recent_run_ids=ids[count:],
                 )
-                reusable = copy.deepcopy(result)
-                if input_bytes(messages, window) <= threshold or count == start:
+                if saved_size <= threshold or count == start:
                     return result  # Never repeatedly compact unchanged state.
+                reusable = copy.deepcopy(result)
         recent = head + _flatten(rounds[start:]) + [current]
         if input_bytes(recent) > budget or not start:
             if reusable:
@@ -680,7 +690,7 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
         if saved and count == start:
             if full_size <= budget:
                 return _base(binding, budget, strategy, full, ids) | {
-                    "history_sha256": _coverage(rounds),
+                    "history_sha256": history_hash,
                     "checkpoint_status": status,
                 }
             raise _large()
@@ -701,7 +711,7 @@ def plan(history_events, snapshot, request, policy, checkpoint=None):
                     return reusable
                 if full_size <= budget:
                     return _base(binding, budget, strategy, full, ids) | {
-                        "history_sha256": _coverage(rounds),
+                        "history_sha256": history_hash,
                         "checkpoint_status": status,
                     }
             raise

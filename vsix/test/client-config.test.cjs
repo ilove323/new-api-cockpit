@@ -7,6 +7,16 @@ const {claudeConfig, codexConfig, codexAuth} = require('../dist/client-config');
 const KEY = 'sk-fixture_model_secret_not_real_123456', SITE = 'https://gateway.example.com:8443/cockpit/mcp';
 const toml = text => getStaticTOMLValue(parseTOML(text, {tomlVersion: '1.0'}));
 
+test('client drafts keep the HTTP origin and port when replacing HTTPS settings', () => {
+  for (const endpoint of ['http://192.168.1.100:3000', 'http://gateway.example.com']) {
+    const address = endpoint + '/cockpit/mcp';
+    const variables = json(claudeConfig(claudeConfig('', SITE, KEY), address, KEY))['claudeCode.environmentVariables'];
+    assert.deepEqual(variables.filter(v => v.name === 'ANTHROPIC_BASE_URL').map(v => v.value), [endpoint]);
+    const provider = toml(codexConfig(codexConfig('', SITE), address)).model_providers.newapi;
+    assert.equal(provider.base_url, endpoint + '/v1');
+  }
+});
+
 test('Claude replaces connection variables, preserves unrelated settings/comments, and is idempotent', () => {
   const old = `{
   // keep this setting and comment

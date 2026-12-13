@@ -12,6 +12,16 @@ from .expression_prices import extract_prices
 
 
 PRICE_FIELDS = ("input_price", "output_price", "cache_price", "write_price")
+EXPRESSION_KEYS = ("expr_b64", "matched_tier")
+RATIO_KEYS = (
+    "model_price",
+    "model_ratio",
+    "completion_ratio",
+    "cache_ratio",
+)
+WRITE_SHORT = "cache_creation_ratio_5m"
+WRITE_DEFAULT = "cache_creation_ratio"
+SNAPSHOT_KEYS = (*EXPRESSION_KEYS, *RATIO_KEYS, WRITE_SHORT, WRITE_DEFAULT)
 USAGE_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -20,14 +30,34 @@ USAGE_FIELDS = (
 )
 
 
-def number(value):
+def number(value, *, allow_sentinel=False):
     if value is None or value == "":
         return None
     try:
-        result = Decimal(str(value))
+        raw = str(value)
+        if len(raw) > 128:
+            return None
+        result = Decimal(raw)
     except (InvalidOperation, TypeError, ValueError):
         return None
-    return result if result.is_finite() else None
+    if (
+        not result.is_finite()
+        or abs(result.as_tuple().exponent) > 64
+        or result.adjusted() > 48
+    ):
+        return None
+    return result if result >= 0 or (allow_sentinel and result == -1) else None
+
+
+def _write_key(snapshot):
+    return WRITE_DEFAULT if snapshot.get(WRITE_SHORT) in (None, "") else WRITE_SHORT
+
+
+def active_keys(snapshot):
+    """A malformed unused field cannot invalidate a separate pricing method."""
+    if snapshot.get("expr_b64") not in (None, ""):
+        return EXPRESSION_KEYS
+    return (*RATIO_KEYS, _write_key(snapshot))
 
 
 def request_prices(snapshot):
@@ -35,6 +65,8 @@ def request_prices(snapshot):
     snapshot = snapshot or {}
     encoded = snapshot.get("expr_b64")
     if encoded:
+        if not isinstance(encoded, str) or len(encoded) > 90000:
+            return None
         try:
             expression = base64.b64decode(encoded, validate=True).decode("utf-8")
         except (binascii.Error, UnicodeError, ValueError):
@@ -48,8 +80,8 @@ def request_prices(snapshot):
             tier = tiers[0]
         return {field: tier[field] for field in PRICE_FIELDS} if tier else None
 
-    fixed = number(snapshot.get("model_price"))
-    if fixed is not None and fixed >= 0:
+    fixed = snapshot.get("model_price")
+    if fixed not in (None, "") and number(fixed, allow_sentinel=True) != -1:
         return None  # Per-request billing has no four token unit prices.
     model = number(snapshot.get("model_ratio"))
     completion = number(snapshot.get("completion_ratio"))
@@ -57,9 +89,10 @@ def request_prices(snapshot):
     if model is None or model <= 0 or completion is None or cache is None:
         return None
     base = model * 2
-    write = number(snapshot.get("cache_creation_ratio_5m"))
-    if write is None:
-        write = number(snapshot.get("cache_creation_ratio"))
+    raw_write = snapshot.get(_write_key(snapshot))
+    write = number(raw_write)
+    if raw_write not in (None, "") and write is None:
+        return None
     return {
         "input_price": base,
         "output_price": base * completion,

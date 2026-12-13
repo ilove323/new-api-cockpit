@@ -102,12 +102,19 @@ class SafeFS:
         return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     @staticmethod
-    def _regular(fd):
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    def private_regular(info):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
             raise storage_error()
-        SafeFS._owned_private(fd)
         return info
+
+    @staticmethod
+    def _regular(fd):
+        return SafeFS.private_regular(os.fstat(fd))
 
     @contextmanager
     def directory(self, path=""):

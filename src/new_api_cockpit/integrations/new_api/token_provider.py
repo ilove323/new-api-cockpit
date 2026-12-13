@@ -63,10 +63,7 @@ class TokenProvider:
             group=group,
         )
 
-    def routing_groups(self, access, token_id):
-        """Resolve current New API routing policy without granting model access."""
-        row = self._row(access, token_id, None)
-
+    def _groups(self, access, row):
         def names(value):
             if (
                 not isinstance(value, list)
@@ -125,15 +122,18 @@ class TokenProvider:
         with self._lease_checked(access, row, group=group) as key:
             yield key
 
-    def _key_for_row(self, access, row, group):
-        token_id = row["id"]
-        identity = (
+    @staticmethod
+    def _key_identity(access, row):
+        return (
             os.environ.get("NEW_API_INTERNAL_URL", "http://new-api:3000"),
             access.principal.user_id,
-            token_id,
+            row["id"],
             hashlib.sha256(access.credential.encode()).digest(),
             hashlib.sha256(str(row.get("key", "")).encode()).digest(),
         )
+
+    def _key_for_row(self, access, row, group):
+        identity = self._key_identity(access, row)
         with self._key_lock:
             now = time.monotonic()
             for entry, (expiry, _) in list(self._keys.items()):
@@ -158,7 +158,7 @@ class TokenProvider:
                 personal_tokens._reveal_owned_key(
                     access.principal.as_user(),
                     access.credential,
-                    token_id,
+                    row,
                     upstream=self.upstream,
                     group=group,
                 )
@@ -190,8 +190,8 @@ class TokenProvider:
         finally:
             key = None
 
-    def list_models(self, access, token_id, *, group=None):
-        row = self._row(access, token_id, group)
+    @staticmethod
+    def _limits(row):
         enabled = row.get("model_limits_enabled")
         if type(enabled) is not bool:
             raise TokenError(
@@ -199,10 +199,51 @@ class TokenProvider:
             )
         limits = None
         if enabled:
-            raw = row.get("model_limits") or ""
+            raw = row.get("model_limits", "")
             if not isinstance(raw, str) or len(raw) > 100000:
                 raise TokenError("令牌模型限制响应无效。", 502, reason="model_limits")
             limits = {item.strip() for item in raw.split(",") if item.strip()}
+        return limits
+
+    def list_models(self, access, token_id, *, group=None):
+        row = self._row(access, token_id, group)
+        return self._models(access, row, self._limits(row), group=group)
+
+    def _route_version(self, access, row, groups):
+        # This value is internal to one request. It can only veto a lease.
+        parts = (
+            self._key_identity(access, row),
+            access.principal.session_id,
+            personal_tokens.policy_version(row),
+            groups,
+        )
+        return hashlib.sha256(repr(parts).encode()).digest()
+
+    def routed_models(self, access, token_id):
+        """Resolve a catalogue and routing groups from one owner check."""
+        row = self._row(access, token_id, None)
+        limits = self._limits(row)
+        groups = self._groups(access, row)
+        # Do not fetch a secret and catalogue when no group can use them.
+        models = self._models(access, row, limits) if groups else []
+        return models, groups, self._route_version(access, row, groups)
+
+    @contextmanager
+    def lease_routed_key(self, access, token_id, model, version):
+        """After validation, reload the owner and routing policy before use."""
+        row = self._row(access, token_id, None)
+        limits = self._limits(row)
+        if limits is not None and model not in limits:
+            raise TokenError("当前令牌无权使用该模型。", 403)
+        groups = self._groups(access, row)
+        if not groups or version != self._route_version(access, row, groups):
+            raise TokenError("令牌或路由分组已变化，请重新加载。", 409)
+        with self._lease_checked(access, row) as key:
+            yield key, groups
+
+    def _models(self, access, row, limits, *, group=None):
+        if limits is not None and not limits:
+            return []
         with self._lease_checked(access, row, group=group) as key:
             reply = self.upstream(
                 "/v1/models", key, access.principal.user_id, model_key=True

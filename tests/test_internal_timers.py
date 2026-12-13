@@ -264,6 +264,11 @@ class GunicornTimerIntegrationTest(unittest.TestCase):
                                 f"http://127.0.0.1:{port}/healthz", timeout=2
                             ) as response:
                                 return json.load(response)["timers"]["ready"]
+                        except urllib.error.HTTPError as exc:
+                            # A starting or retiring worker can return 503. It
+                            # still owns a real response socket until closed.
+                            exc.close()
+                            return False
                         except (urllib.error.URLError, TimeoutError, KeyError):
                             return False
 

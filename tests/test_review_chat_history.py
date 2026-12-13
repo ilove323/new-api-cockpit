@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from chat_fixtures import FakeStream, FakeTokens, FakeVerifier, access, body
 from test_chat_storage import StorageFixture
-from new_api_cockpit.features.chat import config, context
+from new_api_cockpit.features.chat import config, media, working_context
 from new_api_cockpit.features.chat.fs import canonical_json, utcnow
 from new_api_cockpit.features.chat.recovery import scan
 from new_api_cockpit.features.chat.service import ChatService
@@ -141,16 +141,28 @@ class ChatHistoryReviewTest(StorageFixture):
         snapshot = service.user_context.freeze_context(
             actor.principal, self.cid, str(uuid4()), request["context_revision"], []
         )
-        messages, included = context.build_messages(
-            service._history(self.scope), snapshot, request, config.CONTEXT_BYTES
-        )
+        recent = dict(request, context_strategy="recent")
+        history = service._history(self.scope)
+        # Budget the amount of serialized input, not elapsed time. Adding
+        # another turn must not repeatedly re-encode all newer turns.
+        measure = media.measure
+        inspected = 0
+
+        def count_input(value):
+            nonlocal inspected
+            if isinstance(value, list):
+                inspected += len(value)
+            return measure(value)
+
+        with patch.object(media, "measure", count_input):
+            plan = working_context.plan(history, snapshot, recent, {})
+        self.assertLessEqual(inspected, 4 * len(plan["messages"]))
+        included = plan["included_run_ids"]
         self.assertEqual(len(included), 201)
         with patch.object(config, "CONTEXT_HISTORY_RUNS", 2):
-            _, capped = context.build_messages(
-                service._history(self.scope), snapshot, request, config.CONTEXT_BYTES
-            )
-        self.assertEqual(capped, included[-2:])
-        self.assertLess(len(canonical_json(messages)), config.CONTEXT_BYTES)
+            capped = working_context.plan(history, snapshot, recent, {})
+        self.assertEqual(capped["included_run_ids"], included[-2:])
+        self.assertLess(len(canonical_json(plan["messages"])), config.CONTEXT_BYTES)
         self.assertEqual(len(service._history(self.scope)), 805)
         self.assertEqual(stream.calls, [])
         with patch.object(config, "CONVERSATIONS_PER_USER", 1):

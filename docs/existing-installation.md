@@ -302,14 +302,14 @@ Redis 不可用、AOF 写入失败、策略不符时，付费请求在派发前�
 | SQL | 位置 | 执行方式 |
 |---|---|---|
 | 监控建库 | [余额监控](monitoring.md#独立数据库) | PostgreSQL 管理员首次创建独立库和账号 |
-| 应用表结构 | [migrations](../src/new_api_cockpit/migrations/) 的 `001`～`016` | 容器启动自动按编号执行尚未登记的文件 |
+| 应用表结构 | [migrations](../src/new_api_cockpit/migrations/) 的 `001`～`018` | 网页池启动时在监控库按顺序执行未登记的迁移，以该版本安装包清单为准 |
 | 缺失 PAT 补建函数 | [source_pat_function.sql](../sql/source_pat_function.sql) | New API 原库表所有者单独安装，再向查询角色授权 EXECUTE |
 
 `source_pat_function.sql` 单独安装到源库，包含旧兼容函数和托管 PAT 的 v2 函数/回执结构；已安装 v2 的实例也要更新同版本 SQL。
 监控迁移不替源库安装或授权。脚本在发布散文件中为 `source_pat_function.sql`、全量包中为 `install/source_pat_function.sql`，运行镜像中为 `/app/sql/source_pat_function.sql`。
 函数只接收签发元数据，不接收 PAT 明文；授权与故障处理见[用户 PAT](users.md#使用所属用户-pat)。
 
-监控迁移保存在 Python 应用包中，随镜像和安装包分发。
+监控迁移保存在 Python 应用包中，随镜像和安装包分发。017（归档核对）、018（通知回执）只改监控库，不需要追加 New API 源库权限。
 `schema_migrations.version` 记录文件名：新库执行完整链，已有库只执行缺失项。
 不能将已发布迁移合并进 `001` 或重编号；否则已登记旧文件的安装不会获得必要改动。
 新增表结构请追加迁移，升级前备份并停止应用，见[升级](upgrading.md#数据库迁移)。

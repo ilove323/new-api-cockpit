@@ -5,7 +5,7 @@ import re
 from urllib import parse, request
 from urllib.error import HTTPError
 
-from .base import DeliveryError
+from .base import DeliveryError, DeliveryUnconfirmed
 
 DISPLAY_NAME = "企业微信群机器人"
 MAX_TEXT_BYTES = 2048
@@ -90,7 +90,7 @@ def _post(url, body):
             raise ValueError()
     except Exception:
         detail = f"（HTTP {status}）" if type(status) is int else ""
-        raise DeliveryError(
+        raise DeliveryUnconfirmed(
             "企业微信连接或响应异常" + detail + "，请检查网络和 Webhook 配置。"
         ) from None
     code = result.get("errcode")

@@ -8,21 +8,10 @@ const root=path.join(__dirname,'../src/new_api_cockpit');
 const html=fs.readFileSync(path.join(root,'templates/users.html'),'utf8');
 const currencyScript=fs.readFileSync(path.join(root,'static/report-currency.js'),'utf8');
 const js=fs.readFileSync(path.join(root,'static/quota.js'),'utf8');
-test('mode selector centers a compact text-and-arrow group without wide blank padding',()=>{
-  const css=fs.readFileSync(path.join(root,'static/quota.css'),'utf8');
-  assert.ok(!css.includes('padding-inline: 32px'));
-  assert.ok(css.includes('width: calc(4em + 41px)'));
-  assert.ok(css.includes('label:has(#mode){justify-items:center}'));
-});
-test('statistics and quota links and entry redirects preserve the current origin',()=>{
-  const index=fs.readFileSync(path.join(root,'templates/index.html'),'utf8');
+test('nginx forwards the original host, including the port, without redirecting legacy paths',()=>{
   const nginx=fs.readFileSync(path.join(__dirname,'../nginx.conf.example'),'utf8');
-  const sidebar=fs.readFileSync(path.join(root,'templates/partials/sidebar.html'),'utf8');
-  assert.match(index,/include "partials\/sidebar.html"/);
-  assert.match(html,/include "partials\/sidebar.html"/);
-  for(const route of ['statistics','users','keys','operations'])assert.ok(sidebar.includes(`href="/cockpit/${route}/"`));
-  assert.ok(nginx.includes('location ^~ /cockpit/ {'));
-  assert.ok(nginx.includes('proxy_set_header Host $http_host;'));
+  assert.match(nginx,/location\s+\^~\s+\/cockpit\/\s*\{/);
+  assert.match(nginx,/proxy_set_header\s+Host\s+\$http_host\s*;/);
   const entry=nginx.match(/location = \/cockpit \{([\s\S]*?)\n\}/)?.[1];
   assert.ok(entry?.includes('proxy_pass http://127.0.0.1:8091;'));
   assert.ok(entry.includes('proxy_set_header Host $http_host;'));

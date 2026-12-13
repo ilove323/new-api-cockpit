@@ -39,13 +39,17 @@ class ScopeUnitTest(unittest.TestCase):
                 ],
             ),
             patch.object(
-                balance, "check_once", side_effect=[RuntimeError(), True]
+                balance,
+                "check_once",
+                side_effect=[RuntimeError(), balance.DailyStatus.CHECKED],
             ) as check,
             patch.object(balance, "record_failure") as failure,
             self.assertLogs(level="ERROR"),
         ):
             result = balance.check_all_enabled()
-        self.assertEqual(result, {1: False, 3: True})
+        self.assertEqual(
+            result, {1: balance.DailyStatus.FAILED, 3: balance.DailyStatus.CHECKED}
+        )
         self.assertEqual([c.kwargs["scope_id"] for c in check.call_args_list], [1, 3])
         failure.assert_called_once_with(scope_id=1)
 
@@ -146,13 +150,22 @@ class ScopeDatabaseTest(unittest.TestCase):
                 ).fetchall(),
             )
         self.assertNotIn(self.ids["B"], [r["id"] for r in scopes.list_scopes(False)])
-        self.assertIsNone(balance.check_once(scope_id=self.ids["B"]))
+        self.assertEqual(
+            balance.check_once(scope_id=self.ids["B"]), balance.DailyStatus.DISABLED
+        )
         self.catalog.append(dict(channel_id=2, channel_name="two", tag_value="B"))
         scopes.refresh_scopes()
         self.assertIn(self.ids["B"], [r["id"] for r in scopes.list_scopes(False)])
-        self.assertEqual(scopes.channel_filter(self.ids["B"], False), [2])
-        self.assertEqual(set(scopes.channel_filter(2, False)), {0, None, 99})
-        self.assertIsNone(scopes.channel_filter(1, False))
+        tag = scopes.get_scope(self.ids["B"])
+        ungrouped = scopes.get_scope(2)
+        self.assertEqual(scopes.report_filter(tag), {"channel_ids": [2]})
+        self.assertEqual(
+            set(scopes.report_filter(ungrouped)["excluded_channel_ids"]), {1, 2}
+        )
+        self.assertEqual(scopes.report_filter(scopes.get_scope(1)), {})
+        # The tag still exists after its channels move; it must not become all.
+        next(row for row in self.catalog if row["channel_id"] == 2)["tag_value"] = "C"
+        self.assertEqual(scopes.report_filter(tag), {"channel_ids": []})
 
     def test_independent_alerts_recovery_and_disabled_live_balance(self):
         now = datetime.now(balance.TZ)

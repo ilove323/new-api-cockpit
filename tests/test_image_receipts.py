@@ -181,6 +181,7 @@ class ReceiptRedisIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix="studio-receipts-test-")
+        cls.addClassCleanup(cls.directory.cleanup)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
@@ -211,23 +212,33 @@ class ReceiptRedisIntegration(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        cls.addClassCleanup(cls.stop_server, cls.server)
         cls.client = redis.Redis.from_url(
             cls.url, socket_connect_timeout=0.1, socket_timeout=0.1
         )
+        cls.addClassCleanup(cls.client.close)
         for _ in range(100):
+            if cls.server.poll() is not None:
+                break
             try:
-                if cls.client.ping():
-                    return
+                # A competing local process could have taken the port between
+                # bind(0) and spawn. Never run a claim against anybody else's server.
+                if cls.client.info("server")["process_id"] != cls.server.pid:
+                    raise RuntimeError("Not the Redis process started by this test")
+                return
             except redis.RedisError:
                 time.sleep(0.03)
         raise RuntimeError("Temporary Redis did not start")
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.terminate()
-        cls.server.wait(timeout=5)
-        cls.client.close()
-        cls.directory.cleanup()
+    @staticmethod
+    def stop_server(server):
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
 
     def test_cross_process_atomic_dispatch_and_restart_persistence(self):
         namespace = "cockpit:test:" + uuid.uuid4().hex
@@ -251,10 +262,12 @@ class ReceiptRedisIntegration(unittest.TestCase):
         stored = self.client.get(keys[0])
         self.assertNotIn(b"private words", stored)
         self.assertEqual(json.loads(stored)["state"], "succeeded")
-        self.server.terminate()
-        self.server.wait(timeout=5)
+        first_run = self.client.info("server")["run_id"]
+        self.stop_server(self.server)
         self.client.close()
         self.start_server()
+        self.assertNotEqual(self.client.info("server")["run_id"], first_run)
+        self.assertEqual(self.client.get(keys[0]), stored)
         child = ctx.Process(target=competing_claim, args=(self.url, namespace, queue))
         child.start()
         self.assertEqual(queue.get(timeout=15), "IMAGE_REQUEST_DUPLICATE")

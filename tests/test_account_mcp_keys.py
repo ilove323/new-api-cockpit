@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -41,7 +42,8 @@ class McpKeysTest(unittest.TestCase):
         self.calls = []
         self.lose_reply = False
         self.extra_create = False
-        self.failure = None
+        self.failure = self.after_error = None
+        self.ignore_write = False
         for context in (
             patch.dict(
                 os.environ,
@@ -60,6 +62,8 @@ class McpKeysTest(unittest.TestCase):
         if path == "/api/user/self/groups":
             return {"a": {"desc": "A"}, "b": {"desc": "B"}, "auto": {"desc": "Auto"}}
         if path.startswith("/api/token/?"):
+            if self.after_error and any(c[0] != "GET" for c in self.calls):
+                raise self.after_error
             page = int(path.split("p=")[1].split("&")[0])
             return {
                 "items": copy.deepcopy(self.rows[(page - 1) * 50 : page * 50]),
@@ -75,6 +79,8 @@ class McpKeysTest(unittest.TestCase):
             raise self.failure
         if path.endswith("/key"):
             return {"key": KEY}
+        if self.ignore_write:
+            return None
         if method == "PUT":
             next(row for row in self.rows if row["id"] == body["id"]).update(body)
         elif method == "DELETE":
@@ -149,6 +155,34 @@ class McpKeysTest(unittest.TestCase):
         self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
         self.assertEqual(len(self.calls), 5)
 
+    def test_delete_receipts_follow_the_same_business_cases_as_the_extension(self):
+        samples = Path(__file__).with_name("fixtures") / "key-receipts.json"
+        for sample in json.loads(samples.read_text()):
+            with self.subTest(sample=sample):
+                self.rows = [copy.deepcopy(ROW)]
+                self.calls.clear()
+                self.lose_reply = sample["reply"] == "lost"
+                read = sample["read"]
+                self.ignore_write = read == "present" and not self.lose_reply
+                self.failure = (
+                    account.AccountError("reply lost")
+                    if read == "present" and self.lose_reply
+                    else None
+                )
+                self.after_error = (
+                    account.AccountError("after read", read)
+                    if isinstance(read, int)
+                    else None
+                )
+                receipt = self.result("delete_key", {"key_id": 10})
+                for name in ("outcome", "verified", "applied"):
+                    self.assertEqual(receipt[name], sample[name])
+                self.assertEqual(receipt["acknowledged"], not self.lose_reply)
+                self.assertEqual(
+                    [method for method, *_ in self.calls if method != "GET"], ["DELETE"]
+                )
+                self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
+
     def test_lost_write_replies_are_read_back_without_resending(self):
         self.lose_reply = True
         for name, args in (
@@ -222,6 +256,56 @@ class McpKeysTest(unittest.TestCase):
         self.assertEqual(response.headers["Retry-After"], "90")
         self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
         self.assertEqual(sum(call[0] != "GET" for call in self.calls), 1)
+
+    def test_readback_throttle_and_lost_ack_do_not_reclassify_post_as_retryable(self):
+        for status, lost in ((429, False), (503, False), (429, True)):
+            with self.subTest(status=status, lost=lost):
+                self.calls.clear()
+                self.lose_reply = lost
+                self.after_error = account.AccountError(
+                    "sensitive upstream body",
+                    status,
+                    retry_after="45" if status == 429 else None,
+                )
+                result = self.result("create_key", {"name": "only-once"})
+                self.assertIs(result["acknowledged"], not lost)
+                self.assertIs(result["applied"], not lost)
+                self.assertIsNone(result["verified"])
+                self.assertEqual(
+                    result["outcome"], "unknown" if lost else "acknowledged"
+                )
+                self.assertIsNone(result["keys"])
+                self.assertEqual(result["readback_status"], status)
+                self.assertEqual(result["retry_after"], 45 if status == 429 else None)
+                self.assertNotIn("sensitive", str(result))
+                self.assertEqual(sum(method == "POST" for method, *_ in self.calls), 1)
+                self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
+
+    def test_readback_permission_loss_never_returns_previous_keys(self):
+        self.after_error = account.AccountError("revoked", 403)
+        response = self.rpc("delete_key", {"key_id": 10})
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("key_masked", response.text)
+        self.assertEqual(sum(call[0] == "DELETE" for call in self.calls), 1)
+
+    def test_confirmed_but_unchanged_second_page_target_is_not_success(self):
+        self.rows = [{**ROW, "id": i} for i in range(64, 9, -1)]
+        self.ignore_write = True
+        for action, extra in (("delete_key", {}), ("change_key_group", {"group": "b"})):
+            with self.subTest(action=action):
+                self.calls.clear()
+                result = self.result(action, {"key_id": 10, **extra})
+                self.assertTrue(result["acknowledged"])
+                self.assertFalse(result["applied"])
+                self.assertIs(result["verified"], False)
+                self.assertEqual(result["outcome"], "not_applied")
+                self.assertEqual(sum(c[0] != "GET" for c in self.calls), 1)
+        self.calls.clear()
+        self.rows = [{**ROW, "id": i} for i in range(250, 9, -1)]
+        result = self.result("delete_key", {"key_id": 10})
+        self.assertIsNone(result["verified"])
+        self.assertEqual(result["outcome"], "acknowledged")
+        self.assertEqual(sum("?p=" in call[1] for call in self.calls), 2)
 
 
 class OwnKeyTransportTest(unittest.TestCase):

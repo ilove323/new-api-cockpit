@@ -9,7 +9,7 @@ from email.errors import HeaderParseError
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-from .base import DeliveryError
+from .base import DeliveryError, DeliveryUnconfirmed
 
 DISPLAY_NAME = "邮件通知"
 SECURITY_MODES = {"smtp", "starttls", "smtps"}
@@ -126,7 +126,7 @@ def send(config, secret, text):
                 message, from_addr=config["from_address"], to_addrs=recipients
             )
             if refused:
-                raise DeliveryError(
+                raise DeliveryUnconfirmed(
                     "部分收件人被拒绝，其他收件人可能已送达，请核对后处理。"
                 )
     except DeliveryError:
@@ -141,6 +141,6 @@ def send(config, secret, text):
         ) from None
     except (smtplib.SMTPException, OSError, ValueError, UnicodeError):
         # A disconnect/timeout can happen after DATA was accepted. Never retry.
-        raise DeliveryError(
+        raise DeliveryUnconfirmed(
             "邮件发送失败，请检查服务器、端口、发件人与收件人；超时后请勿直接重发。"
         ) from None

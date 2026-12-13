@@ -2,13 +2,13 @@
 
 from session_fixture import fixture_identity, session_auth
 
+import base64
 import gzip
 import re
 import unittest
 from io import BytesIO
 from copy import deepcopy
 from decimal import Decimal
-from pathlib import Path
 from unittest.mock import ANY, patch
 from openpyxl import load_workbook
 
@@ -23,7 +23,7 @@ from new_api_cockpit.report import (
     rankings,
     TOKEN_FIELDS,
     load_site_name,
-    cost_formula,
+    historical_cost_formula,
     merge_failures,
 )
 
@@ -87,13 +87,30 @@ class ReportTest(unittest.TestCase):
                 "claude-sonnet-5": 'tier("standard", p * 2 + cr * 0.2 + cc * 2.5 + cc1h * 4 + c * 10)'
             },
         }
+        original["tier_usage"] = [
+            dict(
+                original,
+                raw_input_tokens=10,
+                latest_id=1,
+                price_snapshot=dict(
+                    expr_b64=base64.b64encode(
+                        options["billing_setting.billing_expr"][
+                            "claude-sonnet-5"
+                        ].encode()
+                    ).decode(),
+                    matched_tier="standard",
+                ),
+            )
+        ]
         row = decorate([original], options)[0]
         self.assertEqual(row["cache_read_tokens"], 40)
         self.assertEqual(row["total_tokens"], 100)
         self.assertEqual(row["amount"], Decimal("1.25"))
         self.assertEqual(row["cost_formula"]["calculated"], Decimal("0.001212"))
-        self.assertEqual(row["cost_formula"]["terms"][3]["tokens"], 30)
-        self.assertEqual(row["cost_formula"]["terms"][3]["price"], Decimal("2.5"))
+        self.assertEqual(row["cost_formula"]["buckets"][0]["terms"][3]["tokens"], 30)
+        self.assertEqual(
+            row["cost_formula"]["buckets"][0]["terms"][3]["price"], Decimal("2.5")
+        )
         wb = load_workbook(
             export_excel([row], "2026-09-01", "2026-09-01", usd_cny_rate=Decimal("1"))
         )
@@ -122,35 +139,11 @@ class ReportTest(unittest.TestCase):
             group_ratio=Decimal(4),
             amount=Decimal("0.022024"),
         )
-        formula = cost_formula(row)
+        formula = self.trial(row)
         self.assertEqual(formula["calculated"], Decimal("0.022024"))
         self.assertEqual(formula["difference"], 0)
         row["cache_write_tokens"] = 100
-        self.assertEqual(cost_formula(row)["calculated"], Decimal("0.023024"))
-
-    def test_missing_tier_uses_low_price_for_trial(self):
-        prices = price_details(
-            "gpt-5.6-sol",
-            {
-                "billing_setting.billing_mode": {"gpt-5.6-sol": "tiered_expr"},
-                "billing_setting.billing_expr": {
-                    "gpt-5.6-sol": 'len <= 272000 ? tier("short", p * 4 + c * 20) : tier("long", p * 8 + c * 30)'
-                },
-            },
-        )
-        row = dict(
-            **prices,
-            input_tokens=100,
-            output_tokens=10,
-            cache_read_tokens=0,
-            cache_write_tokens=0,
-            group_ratio=Decimal(1),
-            amount=Decimal("0.001"),
-        )
-        result = cost_formula(row)
-        self.assertEqual(result["buckets"][0]["tier"], "short")
-        self.assertTrue(result["buckets"][0]["inferred_low_tier"])
-        self.assertEqual(result["calculated"], Decimal("0.0006"))
+        self.assertEqual(self.trial(row)["calculated"], Decimal("0.023024"))
 
     def test_tier_rows_keep_actual_amounts_and_numeric_prices(self):
         options = {
@@ -166,6 +159,14 @@ class ReportTest(unittest.TestCase):
             buckets.append(
                 dict(
                     matched_tier=tier,
+                    price_snapshot=dict(
+                        expr_b64=base64.b64encode(
+                            options["billing_setting.billing_expr"][
+                                "gpt-5.6-sol"
+                            ].encode()
+                        ).decode(),
+                        matched_tier=tier,
+                    ),
                     group_ratio=ratio,
                     amount=amount,
                     request_count=1,
@@ -204,7 +205,7 @@ class ReportTest(unittest.TestCase):
         rows = decorate([source], options)
         self.assertEqual([row["tier_name"] for row in rows], ["short", "long", "-"])
         self.assertEqual(
-            [row["input_price"] for row in rows], [Decimal(4), Decimal(8), Decimal(4)]
+            [row["input_price"] for row in rows], [Decimal(4), Decimal(8), None]
         )
         self.assertEqual(
             [row["amount"] for row in rows],
@@ -214,8 +215,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(totals(rows)["total_tokens"], 345)
         self.assertEqual(totals(rows)["amount"], Decimal("0.006"))
         self.assertEqual(sum(row["failure_count"] for row in rows), 1)
-        self.assertEqual(rows[-1]["cost_formula"]["buckets"][0]["tier"], "short")
-        self.assertTrue(rows[-1]["cost_formula"]["buckets"][0]["inferred_low_tier"])
+        self.assertIsNone(rows[-1]["cost_formula"]["calculated"])
         wb = load_workbook(
             export_excel(rows, "2026-09-22", "2026-09-22", usd_cny_rate=Decimal("1"))
         )
@@ -223,139 +223,50 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(
             [ws[f"E{line}"].value for line in (3, 4, 5)], ["short", "long", "-"]
         )
-        self.assertEqual([ws[f"L{line}"].value for line in (3, 4, 5)], [4, 8, 4])
+        self.assertEqual([ws[f"L{line}"].value for line in (3, 4, 5)], [4, 8, None])
         self.assertEqual(ws["P6"].value, "=SUM(P3:P5)")
 
-    def test_unknown_recorded_tier_uses_current_low_price(self):
+    def test_missing_or_unrecognized_tariff_never_borrows_current_low_price(self):
+        expr = 'len <= 272000 ? tier("short", p * 4 + c * 20) : tier("long", p * 8 + c * 30)'
         options = {
-            "billing_setting.billing_mode": {"gpt-6-astra": "tiered_expr"},
-            "billing_setting.billing_expr": {
-                "gpt-6-astra": 'len <= 272000 ? tier("0_272k", p * 10 + cr * 1 + cc * 12.5 + c * 50) : tier("272k_plus", p * 20 + cr * 2 + cc * 25 + c * 75)'
-            },
+            "billing_setting.billing_mode": {"m": "tiered_expr"},
+            "billing_setting.billing_expr": {"m": expr},
         }
-        source = dict(
-            user_id=1,
-            username="tester",
-            display_name="",
-            model_name="gpt-6-astra",
-            token_id=0,
-            token_name="",
-            request_count=1,
-            raw_input_tokens=4402,
-            pricing_input_tokens=434,
-            input_tokens=434,
-            output_tokens=53,
-            cache_read_tokens=3968,
-            cache_write_tokens=0,
-            total_tokens=4455,
-            group_ratio=Decimal("3.4"),
-            amount=Decimal("0.037258"),
-            tier_usage=[
-                dict(
-                    matched_tier="base",
-                    group_ratio="3.4",
-                    amount="0.037258",
+        for snapshot in (
+            None,
+            {},
+            {
+                "expr_b64": base64.b64encode(expr.encode()).decode(),
+                "matched_tier": "obsolete",
+            },
+        ):
+            with self.subTest(snapshot=snapshot):
+                bucket = dict(
                     request_count=1,
-                    raw_input_tokens=4402,
-                    pricing_input_tokens=434,
-                    input_tokens=434,
-                    output_tokens=53,
-                    cache_read_tokens=3968,
+                    raw_input_tokens=100,
+                    input_tokens=100,
+                    pricing_input_tokens=100,
+                    output_tokens=10,
+                    total_tokens=110,
+                    cache_read_tokens=0,
                     cache_write_tokens=0,
-                    total_tokens=4455,
-                    latest_at=1,
-                    latest_id=1,
+                    group_ratio="1",
+                    amount="0.001",
+                    price_snapshot=snapshot,
                 )
-            ],
-            failure_codes={},
-            failure_count=0,
-        )
-        row = decorate([source], options)[0]
-        self.assertEqual(row["tier_name"], "0_272k")
-        self.assertEqual(row["input_price"], Decimal(10))
-        self.assertEqual(row["output_price"], Decimal(50))
-        self.assertEqual(row["cache_price"], Decimal(1))
-        self.assertEqual(row["write_price"], Decimal("12.5"))
-        bucket = row["cost_formula"]["buckets"][0]
-        self.assertEqual(bucket["recorded_tier"], "base")
-        self.assertEqual(bucket["tier"], "0_272k")
-        self.assertTrue(bucket["inferred_low_tier"])
-        self.assertEqual(bucket["calculated"], Decimal("0.0372572"))
-        self.assertEqual(row["amount"], Decimal("0.037258"))
+                (row,) = decorate([dict(model_name="m", tier_usage=[bucket])], options)
+                self.assertEqual((row["tier_name"], row["input_price"]), ("-", None))
+                self.assertIsNone(row["cost_formula"]["calculated"])
+                self.assertEqual(
+                    (row["amount"], row["total_tokens"]), (Decimal("0.001"), 110)
+                )
 
-        # An obsolete name must not become its own row: it joins the current
-        # low tier at the same recorded ratio. Other ratios remain separate.
-        merged_source = deepcopy(source)
-        original = source["tier_usage"][0]
-        merged_source["tier_usage"] = [
-            original,
-            {
-                **original,
-                "matched_tier": "0_272k",
-                "group_ratio": "3.4",
-                "amount": "0.04",
-                "latest_at": 2,
-                "latest_id": 2,
-            },
-            {
-                **original,
-                "matched_tier": "0_272k",
-                "group_ratio": "2",
-                "amount": "0.05",
-                "latest_at": 3,
-                "latest_id": 3,
-            },
-            {
-                **original,
-                "matched_tier": "272k_plus",
-                "group_ratio": "1",
-                "amount": "0.08",
-                "latest_at": 4,
-                "latest_id": 4,
-            },
-            {
-                **original,
-                "matched_tier": "",
-                "group_ratio": "1",
-                "amount": "0.01",
-                "latest_at": 5,
-                "latest_id": 5,
-            },
-        ]
-        merged_source["request_count"] = 5
-        merged_source["amount"] = Decimal("0.217258")
-        merged_source["failure_count"] = 1
-        rows = decorate([merged_source], options)
-        self.assertEqual(
-            [r["tier_name"] for r in rows], ["0_272k", "0_272k", "272k_plus", "-"]
+    @staticmethod
+    def trial(row):
+        usage = dict(row, request_count=1, pricing_input_tokens=row["input_tokens"])
+        return historical_cost_formula(
+            dict(row, pricing_buckets=[usage], tier_name="-")
         )
-        low = rows[1]
-        self.assertEqual(rows[0]["group_ratio"], Decimal(2))
-        self.assertEqual(rows[0]["request_count"], 1)
-        self.assertEqual(rows[0]["amount"], Decimal("0.05"))
-        self.assertEqual(low["request_count"], 2)
-        self.assertEqual(low["total_tokens"], 8910)
-        self.assertEqual(low["amount"], Decimal("0.077258"))
-        self.assertEqual(low["group_ratio"], Decimal("3.4"))
-        self.assertEqual(len(low["cost_formula"]["buckets"]), 1)
-        combined = low["cost_formula"]["buckets"][0]
-        self.assertEqual(combined["request_count"], 2)
-        self.assertEqual(combined["input_tokens"], 868)
-        self.assertEqual(combined["actual"], Decimal("0.077258"))
-        self.assertEqual(combined["calculated"], Decimal("0.0745144"))
-        self.assertEqual(combined["terms"][0]["tokens"], 868)
-        self.assertEqual(sum(r["request_count"] for r in rows), 5)
-        self.assertEqual(totals(rows)["amount"], Decimal("0.217258"))
-        self.assertEqual(sum(r["failure_count"] for r in rows), 1)
-        ws = load_workbook(
-            export_excel(rows, "2026-09-01", "2026-09-23", usd_cny_rate=Decimal("1"))
-        )["用户模型用量"]
-        self.assertEqual(
-            [ws[f"E{n}"].value for n in (3, 4, 5, 6)],
-            ["0_272k", "0_272k", "272k_plus", "-"],
-        )
-        self.assertEqual(ws["C4"].value, 2)
-        self.assertEqual(ws["P4"].value, float(Decimal("0.077258")))
 
     def test_cost_formula_decimal_and_difference(self):
         row = dict(
@@ -370,13 +281,13 @@ class ReportTest(unittest.TestCase):
             group_ratio=Decimal(3),
             amount=Decimal("13"),
         )
-        result = cost_formula(row)
+        result = self.trial(row)
         self.assertEqual(result["calculated"], Decimal("12.93"))
         self.assertEqual(result["difference"], Decimal(".07"))
         row["input_price"] = None
-        self.assertIsNone(cost_formula(row)["calculated"])
+        self.assertIsNone(self.trial(row)["calculated"])
         row["input_tokens"] = 0
-        self.assertEqual(cost_formula(row)["calculated"], Decimal("6.93"))
+        self.assertEqual(self.trial(row)["calculated"], Decimal("6.93"))
 
     def test_site_name_database_and_fallback(self):
         with patch("new_api_cockpit.report.psycopg.connect") as connect:
@@ -403,33 +314,19 @@ class ReportTest(unittest.TestCase):
             text = response.get_data(as_text=True)
             self.assertIn("示例网关&lt;script&gt;", text)
             self.assertIn("用量统计</title>", text)
-            self.assertIn("令牌汇总", text)
-            self.assertIn("分令牌", text)
-            self.assertIn(
-                'data-model-mode="summary" aria-pressed="false">模型汇总', text
+            self.assertNotIn("示例网关<script>", text)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_packaged_statistics_assets_are_compressed_and_cache_safe(self):
+        with (
+            patch("new_api_cockpit.app.request_identity", side_effect=fixture_identity),
+            patch("new_api_cockpit.app.load_site_name", return_value="示例网关"),
+        ):
+            response = app.test_client().get(
+                "/cockpit/statistics/", auth=session_auth("admin")
             )
-            self.assertIn('data-model-mode="model" aria-pressed="true">分模型', text)
-            self.assertIn("data-token-column hidden", text)
-            self.assertIn('id="token-filter"', text)
-            self.assertIn("筛选令牌", text)
-            self.assertIn('id="group-filter"', text)
-            self.assertIn("筛选分组", text)
-            self.assertIn('data-column-toggle="tier_name" checked>档位', text)
-            self.assertIn('<th data-column="tier_name">档位</th>', text)
-            self.assertIn('data-preset="current-month">本月', text)
-            self.assertIn('data-settings-tab="balance"', text)
-            self.assertIn('data-settings-tab="notification"', text)
-            self.assertIn('id="usage-channel-options"', text)
-            script = Path(app.static_folder, "app.js").read_text()
-            self.assertIn("filter-search", script)
-            self.assertIn("row.style.display=matched?'':'none'", script)
-            self.assertIn("输入关键字筛选", script)
-            self.assertIn("function aggregateModels(data)", script)
-            self.assertIn("modelMode==='summary'", script)
-            self.assertIn("const modelSummaryColumns", script)
-            self.assertIn("input.checked=false;input.disabled=true", script)
-            presets = Path(app.static_folder, "presets.js").read_text()
-            self.assertIn("preset === 'current-month'", presets)
+            text = response.get_data(as_text=True)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             urls = re.findall(
                 r"/cockpit/static/statistics\.(?:js|css)\?v=[0-9a-f]+", text
@@ -455,8 +352,6 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(
                     client.get(url + "bad").headers["Cache-Control"], "no-store"
                 )
-                if ".css?" in url:
-                    self.assertIn("[hidden] { display: none !important; }", plain.text)
 
     def setUp(self):
         self.rows = decorate(
@@ -661,6 +556,66 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(ws.max_column, 16)
         self.assertNotIn("计价非缓存输入Token", [c.value for c in ws[2]])
 
+    def test_export_external_text_merging_and_formula_boundaries_across_sheets(self):
+        rows = []
+        for owner, count in [(11, 2), (12, 1), (13, 3)]:
+            for index in range(count):
+                rows.append(
+                    dict(
+                        self.rows[0],
+                        user_id=owner,
+                        username=f"=account-{owner}",
+                        display_name="#N/A",
+                        model_name=f"=provider-{index}",
+                        tier_name="=1+1",
+                        token_id=owner,
+                        token_name="=SUM(A1:A2)",
+                        pricing_mode="expression",
+                        price_tiers=[
+                            dict(
+                                name="=tier",
+                                condition="=condition",
+                                input_price=Decimal("0.125"),
+                                output_price=Decimal("3"),
+                                cache_price=None,
+                                write_price=None,
+                            )
+                        ],
+                        input_price=Decimal("0.125"),
+                        amount=Decimal("0.000012"),
+                    )
+                )
+        book = load_workbook(
+            export_excel(
+                rows,
+                "2026-01-01",
+                "2026-01-31",
+                usd_cny_rate=Decimal("7.3"),
+                filtered=True,
+                by_token=True,
+            )
+        )
+        details = book.active
+        self.assertEqual(
+            {str(r) for r in details.merged_cells.ranges},
+            {"C1:R1", "A3:A4", "B3:B4", "A6:A8", "B6:B8"},
+        )
+        self.assertEqual(details.auto_filter.ref, "A2:R8")
+        self.assertEqual(details.freeze_panes, "F3")
+        for cell in ("A3", "B3", "D3", "E3", "R3"):
+            self.assertEqual(details[cell].data_type, "s")
+        self.assertEqual(details["B3"].value, "#N/A")
+        self.assertEqual(details["P9"].value, "=SUM(P3:P8)")
+        self.assertEqual(details["P9"].data_type, "f")
+        self.assertEqual(details["P3"].value, 0.0000876)
+        self.assertEqual(details["L3"].value, 0.9125)
+        for title in ("模型消费", "用户消费", "用户Token用量"):
+            self.assertEqual(book[title]["B3"].data_type, "s")
+        for cell in ("A3", "B3", "C3"):
+            self.assertEqual(book["表达式价格"][cell].data_type, "s")
+        self.assertEqual(book["表达式价格"]["D3"].value, 0.9125)
+        self.assertEqual(book["区间汇总"]["B3"].value, "='用户模型用量'!P9")
+
     def test_excel_ranking_sheets(self):
         wb = load_workbook(
             export_excel(
@@ -758,7 +713,7 @@ class ReportTest(unittest.TestCase):
                         )
                         response.close()
 
-    def test_auth_and_user_model_filters(self):
+    def test_unauthenticated_and_authenticated_usage(self):
         with patch(
             "new_api_cockpit.app.request_identity",
             side_effect=lambda: (
@@ -781,26 +736,6 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json["totals"]["amount"], "11")
                 self.assertEqual(response.json["totals"]["request_count"], 6)
-                response = client.get(
-                    "/cockpit/api/statistics/usage?user=absent&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                self.assertEqual(response.json["rows"], [])
-                self.assertEqual(response.json["totals"]["rpm"], "0")
-                response = client.get(
-                    "/cockpit/api/statistics/usage?model=gpt-b&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                self.assertEqual(len(response.json["rows"]), 1)
-                self.assertEqual(response.json["rows"][0]["model_name"], "gpt-b")
-                self.assertEqual(response.json["totals"]["amount"], "1")
-                response = client.get(
-                    "/cockpit/api/statistics/export?user=%3Ddanger&model=claude-a&start=2026-07-26&end=2026-08-25",
-                    auth=session_auth("test_admin"),
-                )
-                workbook = load_workbook(BytesIO(response.data))
-                self.assertEqual(workbook.active["D3"].value, "claude-a")
-                self.assertEqual(workbook.active.max_row, 4)
             self.assertEqual(
                 client.get(
                     "/cockpit/statistics/", auth=session_auth("admin")

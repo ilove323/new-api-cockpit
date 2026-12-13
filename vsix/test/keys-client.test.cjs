@@ -109,3 +109,21 @@ test('quota conversion is decimal-exact and rejects silent rounding', () => {
   assert.equal(amountToQuota('10.123456', 500000), 5061728); assert.equal(amountToQuota('0.000002', 500000), 1);
   for (const value of ['0.000001', '0', '-1', '1e3', '10000000000000000']) assert.throws(() => amountToQuota(value, 500000));
 });
+test('ID follow-up cannot switch owners or silently accept another KEY',async t=>{
+  let special;
+  const f=await fixture(t,({req,reply})=>{
+    if(req.url!=='/api/token/7'||!special)return false;
+    reply({success:true,data:raw(special)});return true;
+  });
+  await f.client.list(1,f.signal);
+  assert.equal((await f.client.byId(7,f.signal)).id,7);
+  special={id:6};await assert.rejects(f.client.byId(7,f.signal),/ID 不一致/);
+  special={user_id:13};await assert.rejects(f.client.byId(7,f.signal),e=>e.status===403&&e.requiredScope==='api_key:read');
+  assert.equal(f.calls.every(c=>c.method==='GET'),true);
+});
+test('KEY Retry-After is not the fifteen minute balance backoff',async t=>{
+  const f=await fixture(t,({res})=>{res.writeHead(429,{'Retry-After':'45'});res.end();return true;});
+  const start=Date.now();
+  await assert.rejects(f.client.list(1,f.signal),e=>e.status===429&&e.retryAt>=start+45000&&e.retryAt<=Date.now()+45000);
+  assert.equal(f.calls.length,1);
+});

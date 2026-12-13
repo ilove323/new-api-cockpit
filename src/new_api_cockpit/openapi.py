@@ -126,6 +126,14 @@ def quota_request(*, confirm=False):
 
 
 NULL_MONEY = {**MONEY, "type": ["string", "null"]}
+NULL_REPORT_MONEY = {**REPORT_MONEY, "type": ["string", "null"]}
+REPORT_PRICES = {
+    key: {
+        **NULL_REPORT_MONEY,
+        "description": "请求发生时的 USD / 百万 Token 单价，无法还原时为 null。",
+    }
+    for key in ("input_price", "output_price", "cache_price", "write_price")
+}
 NULL_COUNT = {"type": ["integer", "null"], "minimum": 0}
 TIME = text("ISO 8601 时间，含时区。", format="date-time")
 ID_LIST = array(integer(1), minItems=1, uniqueItems=True)
@@ -183,10 +191,49 @@ DIAGNOSTICS = [
         "配置监控库时将公式保存为 15 分钟快照；省略返回完整详情。",
     ),
 ]
-USER_MODEL = [
-    query("user", text(), "精确匹配一个用户名。"),
-    query("model", text(), "精确匹配一个模型名。"),
+USER_NAME = query("user", text(), "精确匹配单个日志用户名，与按 ID 筛选二选一。")
+
+
+DETAIL_MODE = [
+    query(
+        "missing_token", choice("1"), "同时选择令牌 ID 为 NULL 的日志（与 0 不同）。"
+    ),
+    query("by_token", choice("1"), "过滤后按令牌拆行。"),
 ]
+TOKEN_FILTERS = [
+    query("token_id", array(integer(), maxItems=500), "重复参数，按令牌 ID 筛选。"),
+    query(
+        "group", array(text(maxLength=128), maxItems=500), "重复参数；空值匹配空分组。"
+    ),
+]
+EXPORT_MODE = [
+    query("export_scope", choice("ledger", "filtered"), "整个账本区间或筛选明细。"),
+    query(
+        "model_mode",
+        choice("summary", "model"),
+        "筛选明细按模型汇总或分模型，默认分模型。",
+    ),
+]
+MISSING_DIMENSIONS = [
+    query(
+        "missing_user", choice("1"), "同时选择无用户 ID 且用户名为 NULL 的历史记录。"
+    ),
+    query("missing_model", choice("1"), "同时选择模型名为 NULL 的历史记录。"),
+]
+DIMENSION_LISTS = [
+    query("user_id", array(integer(), maxItems=500), "重复参数，按用户 ID 筛选。"),
+    query(
+        "unowned_user",
+        array(text(maxLength=256), maxItems=500),
+        "无用户 ID 时精确匹配日志名。",
+    ),
+    query(
+        "model",
+        array(text(maxLength=512), maxItems=500),
+        "可重复；旧版不指定范围的导出只接受单个模型。",
+    ),
+]
+USER_MODEL = [USER_NAME, *MISSING_DIMENSIONS, *DIMENSION_LISTS]
 
 
 def ledger_amounts(*keys):
@@ -276,14 +323,53 @@ SCHEMAS = {
             },
         }
     ),
+    "UsageFormula": obj(
+        {
+            "mode": choice("historical", "unknown"),
+            "prices": obj(REPORT_PRICES),
+            "matched_tier": BOOL,
+            "buckets": array(
+                obj(
+                    {
+                        "ratio": {"type": ["string", "null"]},
+                        "request_count": integer(),
+                        "actual": REPORT_MONEY,
+                        "calculated": NULL_REPORT_MONEY,
+                        "terms": array(
+                            obj(
+                                {
+                                    "label": text(),
+                                    "tokens": integer(),
+                                    "price": {"type": ["string", "null"]},
+                                    "weighted": {"type": ["string", "null"]},
+                                }
+                            )
+                        ),
+                    }
+                )
+            ),
+            "actual": {
+                **REPORT_MONEY,
+                "description": "unknown 模式保留的日志金额（USD）。",
+            },
+            "calculated": NULL_REPORT_MONEY,
+            "difference": {
+                **NULL_REPORT_MONEY,
+                "description": "实际消费减试算金额（USD），无法完整计算时为 null。",
+            },
+            "metadata_error_count": integer(),
+        },
+        ("mode", "calculated", "difference"),
+        description="行金额取 amount。historical 按请求价格和倍率分桶，实际消费见 buckets[].actual。unknown 不试算。精简列表通过详情接口取得同一份公式。",
+    ),
     "UsageRow": obj(
         {
-            "user_id": integer(),
-            "username": text(),
+            "user_id": NULL_COUNT,
+            "username": {"type": ["string", "null"]},
             "display_name": text(),
-            "model_name": text(),
+            "model_name": {"type": ["string", "null"]},
             "tier_name": text(),
-            "token_id": integer(),
+            "token_id": NULL_COUNT,
             "token_name": text(),
             "request_count": integer(),
             **{
@@ -296,15 +382,7 @@ SCHEMAS = {
                     "cache_write_tokens",
                 )
             },
-            **{
-                key: {**REPORT_MONEY, "type": ["string", "null"]}
-                for key in (
-                    "input_price",
-                    "output_price",
-                    "cache_price",
-                    "write_price",
-                )
-            },
+            **REPORT_PRICES,
             "group_ratio": {
                 **NULL_MONEY,
                 "description": "请求日志记录的分组倍率；不同倍率分别成行。",
@@ -315,9 +393,7 @@ SCHEMAS = {
             },
             "failure_count": integer(),
             "failure_codes": {"type": "object", "additionalProperties": integer()},
-            "cost_formula": obj(
-                description="请求价格、倍率及用量的试算公式；lazy 模式通过详情接口取得。"
-            ),
+            "cost_formula": ref("UsageFormula"),
             "report_id": text(format="uuid"),
             "row_id": integer(),
         }
@@ -408,6 +484,10 @@ SCHEMAS = {
     "HistoryRow": obj(
         {
             "month": text(),
+            "scope_id": integer(1),
+            "scope_name": text(),
+            "channel_id": {"type": ["integer", "null"]},
+            "channel_name": text(),
             **{
                 k: {**LEGACY_QUOTA, "type": ["string", "null"]}
                 for k in ("before", "after", "difference")
@@ -621,6 +701,21 @@ SCHEMAS = {
         ("enabled", "period", "operation", "groups"),
         oneOf=money_variants(),
     ),
+    "OperationCounts": obj(
+        {
+            "total": integer(description="已发起人数或操作项数，不包含未发起的目标。"),
+            "success": integer(),
+            "failed": integer(),
+            "uncertain": integer(description="结果不明确或请求中。"),
+            "planned": integer(
+                description="定时调额启动时的计划人数。旧记录可能没有此字段。"
+            ),
+            "unsent": integer(description="尚未发起的人数，含资格变化已跳过的用户。"),
+            "skipped": integer(
+                description="因个人资格变化跳过的人数，包含在 unsent 内。"
+            ),
+        }
+    ),
     "Record": obj(
         {
             "id": {"type": ["string", "integer"]},
@@ -631,9 +726,8 @@ SCHEMAS = {
             "action": text(),
             "state": text(),
             "parameters": obj(),
-            "counts": obj(
-                {key: integer() for key in ("total", "success", "failed", "uncertain")}
-            ),
+            "counts": ref("OperationCounts"),
+            "message": text("定时任务的中断或停止原因。"),
             "target_users": array(obj()),
             "target_user_count": integer(),
             "target_rule": obj(),
@@ -1317,13 +1411,13 @@ def document():
             "列出区间令牌选项",
             obj(
                 {
-                    "rows": array(obj({"token_id": integer(), "token_name": text()})),
+                    "rows": array(obj({"token_id": NULL_COUNT, "token_name": text()})),
                     "scope": ref("Scope"),
                     "start": text(),
                     "end": text(),
                 }
             ),
-            [],
+            USER_MODEL,
             DIAGNOSTICS[:1],
         ),
         (
@@ -1337,26 +1431,14 @@ def document():
                     "end": text(),
                 }
             ),
-            [],
+            USER_MODEL,
             DIAGNOSTICS[:1],
         ),
         (
             "/by-selection",
             "按令牌或日志分组筛选",
             ref("Usage"),
-            [
-                query(
-                    "token_id",
-                    array(integer(), maxItems=500),
-                    "重复参数；0 为历史无有效令牌 ID。",
-                ),
-                query(
-                    "group",
-                    array(text(maxLength=128), maxItems=500),
-                    "重复参数；空值匹配空分组。",
-                ),
-                query("by_token", choice("1"), "过滤后按令牌拆行。"),
-            ],
+            [*TOKEN_FILTERS, *DETAIL_MODE, *USER_MODEL],
             DIAGNOSTICS,
         ),
     ):
@@ -1417,7 +1499,19 @@ def document():
             "/cockpit/api/statistics/usage/details",
             "读取查询快照的公式详情",
             "用量统计",
-            obj({"rows": array(obj({"row_id": integer(), "detail": obj()}))}),
+            obj(
+                {
+                    "rows": array(
+                        obj(
+                            {
+                                "row_id": integer(),
+                                "ttl_ms": integer(),
+                                "detail": obj({"cost_formula": ref("UsageFormula")}),
+                            }
+                        )
+                    )
+                }
+            ),
             params=[SCOPE],
             body=obj(
                 {
@@ -1441,8 +1535,15 @@ def document():
             "下载消费 Excel",
             "用量统计",
             text(format="binary"),
-            params=[*DATES, SCOPE, *USER_MODEL],
-            description="返回仅 RMB 的 XLSX 附件；独立实时查询，四类单价和所有金额按本次站点 USDExchangeRate 换算并注明汇率，不跟随网页 USD 切换。无效汇率返回 400。不支持令牌/分组筛选、分令牌或失败次数导出。",
+            params=[
+                *DATES,
+                SCOPE,
+                *USER_MODEL,
+                *EXPORT_MODE,
+                *TOKEN_FILTERS,
+                *DETAIL_MODE,
+            ],
+            description="返回仅 RMB 的 XLSX 附件；独立实时查询，四类单价和所有金额按本次站点 USDExchangeRate 换算并注明汇率，不跟随网页 USD 切换。无效汇率返回 400。ledger 不带筛选；filtered 可按用户 ID、模型、令牌和分组取交集，同类多选取并集。省略范围保留原单用户/模型查询。均不导出失败记录。",
         ),
         operation(
             "GET",
@@ -1511,6 +1612,14 @@ def document():
             obj(
                 {
                     "rows": array(ref("HistoryRow")),
+                    "ledgers": array(ref("HistoryRow")),
+                    "channels": array(ref("HistoryRow")),
+                    "read_at": TIME,
+                    "review_token": text(
+                        "仅可更新时返回；与操作者、归属及完整明细绑定。"
+                    ),
+                    "expires_at": integer(1, description="过期时间（Unix 秒）"),
+                    "reason": text("不允许更新时的原因。"),
                     "version": integer(1),
                     "scope_id": integer(1),
                     "currency_display": CURRENCY_DISPLAY,
@@ -1521,20 +1630,29 @@ def document():
             example=settings_example,
             header=stat,
             effect="preview",
-            description="只读，不保存设置。按当前账本逐月比较，缺失值为 null；全区间缺日志或版本冲突返回 409。",
+            description="只读，不保存设置。按当前账本逐月比较，并列出全部受影响账本和渠道。缺失值为 null；全区间缺日志或版本冲突返回 409。",
         ),
         operation(
             "POST",
             "/cockpit/api/statistics/balance/recalculate-history",
-            "覆盖历史归档（暂停）",
+            "确认更新历史归档",
             "余额与报警",
-            ref("Error"),
-            body=obj(),
-            status=409,
+            obj(
+                {
+                    "revision_id": integer(1),
+                    "months": integer(1),
+                    "channels": integer(1),
+                }
+            ),
+            body=obj(
+                {"settings": ref("Settings"), "review_token": text()},
+                ("settings", "review_token"),
+            ),
+            params=[SCOPE],
             header=stat,
             effect="write",
             testable=False,
-            description="当前仅开放只读核对。写请求返回 409，不修改任何账本或设置。",
+            description="15 分钟内提交原设置请求体与本次 review_token。只更新共享渠道归档，不保存设置。预览过期、归属、版本或金额变化时返回 409，必须重新核对。",
         ),
         operation(
             "GET",
@@ -1837,7 +1955,7 @@ def document():
             example={"action": "group", "changes": {"group": "default"}},
             header=manage,
             effect="write",
-            description="create 时路径 ID 是所属用户 ID，其余是 KEY ID。reveal 会返回明文密钥。改组/编辑/额度更新前先暂停 KEY 并发调用；官方覆盖更新不与推理扣费原子执行。",
+            description="create 时路径 ID 是所属用户 ID，其余是 KEY ID。edit 只传修改字段；expired_time 为 Unix 秒，-1 表示永不过期。reveal 会返回明文密钥。改组/编辑/额度更新前先暂停 KEY 并发调用；官方覆盖更新不与推理扣费原子执行。",
         ),
         operation(
             "POST",
@@ -1847,7 +1965,10 @@ def document():
             obj(
                 {
                     "operation_id": text(format="uuid"),
-                    "count": integer(),
+                    "operator_id": integer(1),
+                    "target_group": text("目标分组，空字符串表示跟随用户组"),
+                    "all_filtered": BOOL,
+                    "count": integer(1),
                     "rows": array(
                         obj(
                             {
@@ -1889,7 +2010,7 @@ def document():
             },
             header=manage,
             effect="preview",
-            description="有效期 15 分钟，冻结完整名单；只展示前 100 项。不改 KEY、不补 PAT、不进操作记录。",
+            description="有效期 15 分钟，冻结完整名单；只展示前 100 项。确认前核对操作人、目标分组、选择范围和数量，条件变化后重新预览。不改 KEY、不补 PAT、不进操作记录。",
         ),
         operation(
             "POST",
@@ -1937,6 +2058,8 @@ def document():
             "操作记录",
             obj(
                 {
+                    "counts": ref("OperationCounts"),
+                    "message": text("定时任务的中断或停止原因。"),
                     "rows": array(
                         obj(
                             {
@@ -2465,18 +2588,51 @@ def document():
                     },
                 }
             }
+    for path, title, schema, extra in (
+        (
+            "usage/by-selection",
+            "按令牌或分组筛选（长名单）",
+            ref("Usage"),
+            [*DIAGNOSTICS, USER_NAME],
+        ),
+        (
+            "export",
+            "下载筛选明细 Excel（长名单）",
+            text(format="binary"),
+            EXPORT_MODE,
+        ),
+    ):
+        ops.append(
+            operation(
+                "POST",
+                "/cockpit/api/statistics/" + path,
+                title,
+                "用量统计",
+                schema,
+                params=[*DATES, SCOPE, *DETAIL_MODE, *MISSING_DIMENSIONS, *extra],
+                body=obj(
+                    {
+                        item["name"]: array(text(), minItems=1, maxItems=500)
+                        for item in [*TOKEN_FILTERS, *DIMENSION_LISTS]
+                    }
+                ),
+                description="与同路径 GET 含义相同；多选项全部放在 JSON 请求体中，ID 也用字符串。导出需指定 export_scope=filtered。至少传一个非空列表。",
+                header=stat,
+                testable=False,
+            )
+        )
     ops.extend(studio_ops)
     from .features.chat.openapi import paths as chat_paths
 
     paths = chat_paths()
     for path, method, spec in ops:
         paths.setdefault(path, {})[method] = spec
-    export_response = paths["/cockpit/api/statistics/export"]["get"]["responses"]["200"]
-    export_response["content"] = {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
-            "schema": text(format="binary")
+    for spec in paths["/cockpit/api/statistics/export"].values():
+        spec["responses"]["200"]["content"] = {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": text(format="binary")
+            }
         }
-    }
     paths["/cockpit/api/intelligence/preview"]["post"]["responses"]["200"][
         "content"
     ] = {"text/html": {"schema": text()}}

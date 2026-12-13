@@ -8,7 +8,7 @@ const {spawnSync}=require('node:child_process');
 const {chromium}=require('playwright');
 const manual=require('../../src/new_api_cockpit/static/manual-guides.js');
 const root=path.resolve(__dirname,'../..'),staticRoot=path.join(root,'src/new_api_cockpit/static');
-const origin='https://manual.fixture.test',key='sk-offline-fixture-only';
+const origin='https://manual.fixture.test:7443',key='sk-offline-fixture-only';
 const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/python'),['-c',
   'from flask import render_template,g\nfrom new_api_cockpit.app import app\n'
   +'with app.test_request_context("/cockpit/manual"):\n'
@@ -83,13 +83,70 @@ async function verify(browser,viewport){
     await fields.filter({has:page.locator('dt',{hasText:'API 密钥'})}).getByRole('button').click();
     await page.waitForFunction(expected=>window.fixtureClipboard===expected,key);
     assert.equal(calls.length,before+1);assert.ok(!(await page.content()).includes(key));
+    // Check the actual clipboard payload with independent parsers. Never run
+    // a generated command; only the session-local fake clipboard is available.
+    async function copyBlock(index){
+      await page.evaluate(()=>{window.fixtureClipboard=null;});
+      await page.locator('#manual-example-'+index+' > .manual-copy-actions > button').click();
+      await page.waitForFunction(()=>typeof window.fixtureClipboard==='string');
+      assert(!(await page.content()).includes(key));
+      return page.evaluate(()=>window.fixtureClipboard);
+    }
+    function parse(code,text){
+      const result=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/python'),
+        ['-c','import json,shlex,sys,tomllib; text=sys.stdin.read(); print(json.dumps('+code+'))'],
+        {input:text,encoding:'utf8'});
+      assert.equal(result.status,0,result.stderr);
+      return JSON.parse(result.stdout);
+    }
+    await page.selectOption('#manual-tools','codex');
+    for(const platform of ['windows','linux','macos']){
+      await page.selectOption('#manual-platform',platform);
+      const count=calls.length,config=parse('tomllib.loads(text)',await copyBlock(0));
+      assert.equal(calls.length,count);
+      assert.equal(config.model_providers[config.model_provider].base_url,origin+'/v1');
+      assert.equal(config.model_providers[config.model_provider].wire_api,'responses');
+      assert.equal(config.model_providers[config.model_provider].requires_openai_auth,true);
+      assert(!JSON.stringify(config).includes(key));
+      assert.deepEqual(JSON.parse(await copyBlock(1)),{auth_mode:'apikey',OPENAI_API_KEY:key});
+      assert.equal(calls.length,count+1);
+    }
+    await page.selectOption('#manual-tools','curl');
+    await page.selectOption('#manual-platform','linux');
+    for(const [protocol,endpoint] of [['chat','chat/completions'],['responses','responses'],['anthropic','messages']]){
+      await page.selectOption('#manual-protocol',protocol);
+      const args=parse('shlex.split(text)',await copyBlock(0));
+      assert.equal(args[0],'curl');
+      assert(args.includes(origin+'/v1/'+endpoint));
+      assert(args.includes((protocol==='anthropic'?'x-api-key: ':'Authorization: Bearer ')+key));
+      const body=JSON.parse(args[args.indexOf('--data-raw')+1]);
+      assert.equal(body.model,'fixture-model');
+      assert(protocol==='responses'?body.input:Array.isArray(body.messages));
+    }
+    const keyReads=calls.filter(call=>call.endsWith('/key')).length;
+    assert.equal(keyReads,7);
+    await page.selectOption('#manual-tools','trae');
+    const shots=page.locator('.manual-screenshot img');
+    assert.equal(await shots.count(),2);
+    for(const picture of await shots.all()){
+      await picture.scrollIntoViewIfNeeded();
+      const loaded=await picture.evaluate(async img=>{
+        await img.decode();
+        const rect=img.getBoundingClientRect();
+        return rect.width>0 && rect.height>0 && rect.left>=-1 && rect.right<=innerWidth+1
+          && Math.abs(rect.height-rect.width*img.naturalHeight/img.naturalWidth)<2
+          && new URL(img.src).origin===location.origin;
+      });
+      assert(loaded,'both reference images fit the available width without distortion');
+    }
+    assert.equal(calls.filter(call=>call.endsWith('/key')).length,keyReads);
     if(process.env.COCKPIT_MANUAL_SCREENSHOTS){
       fs.mkdirSync(process.env.COCKPIT_MANUAL_SCREENSHOTS,{recursive:true});
       await page.evaluate(()=>window.scrollTo(0,0));
       await page.screenshot({path:path.join(process.env.COCKPIT_MANUAL_SCREENSHOTS,`manual-${viewport.width}.png`)});
     }
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({offline:true,width:viewport.width,clients:15,cases,field_copy:true,key_reads:1,no_extra_queries:true,no_overflow:true}));
+    console.log(JSON.stringify({offline:true,width:viewport.width,clients:15,cases,field_copy:true,key_reads:keyReads,parsed_toml:true,parsed_curl:true,no_extra_queries:true,no_overflow:true}));
   }finally{await context.close();}
 }
 (async()=>{

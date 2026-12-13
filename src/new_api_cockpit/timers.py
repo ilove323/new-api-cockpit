@@ -35,6 +35,39 @@ def record_balance_failure(exc):
         LOG.error("Unable to persist monitor failure")
 
 
+# Busy means that the ledger transaction did not run. No network operation
+# is retried here. Waits are interruptible on shutdown, including on standby.
+BALANCE_BUSY_DELAYS = (5, 15, 60, 180)
+
+
+def check_due(due, now, stopped):
+    pending = None
+    for delay in (0, *BALANCE_BUSY_DELAYS):
+        if delay:
+            if stopped.wait(delay):
+                return
+            now = datetime.now(balance.TZ)
+        if stopped.is_set() or now.date() != due.date():
+            return
+        try:
+            options = {} if pending is None else {"only": pending}
+            results = balance.check_all_enabled(now=now, _stopped=stopped, **options)
+        except (balance.CheckBusy, psycopg.errors.LockNotAvailable):
+            # Even inventory refresh competes with settings saves. Nothing
+            # has been checked yet in this pass.
+            continue
+        pending = {
+            sid for sid, status in results.items() if status == balance.DailyStatus.BUSY
+        }
+        if not pending:
+            return
+    LOG.warning(
+        "Balance check lock still busy on %s for %s; not carried to tomorrow",
+        due.date(),
+        sorted(pending) if pending else "inventory",
+    )
+
+
 def run_balance(stopped):
     # Initial startup always chooses a future 10:00, never a first balance check.
     # Standby processes retain this boundary so leadership handover at 10:00
@@ -71,7 +104,7 @@ def run_balance(stopped):
                         # Do not catch up days missed while disconnected.
                         if now.date() == due.date():
                             try:
-                                balance.check_all_enabled(now=now, _stopped=stopped)
+                                check_due(due, now, stopped)
                             except Exception as exc:
                                 record_balance_failure(exc)
                         LOG.info(

@@ -6,6 +6,7 @@ its own ID. Do not change these IDs during a rolling worker replacement.
 """
 
 BALANCE_LOCK = 90216321
+# Reserved for old workers; current delivery uses per-channel receipts.
 NOTIFICATION_LOCK = 90216322
 QUOTA_SCHEDULER_LOCK = 90216323
 

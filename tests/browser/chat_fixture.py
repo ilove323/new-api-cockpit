@@ -15,9 +15,7 @@ from pathlib import Path
 import signal
 import socket
 import sys
-import threading
 import time
-import traceback
 from unittest.mock import patch
 
 
@@ -46,45 +44,107 @@ def only_loopback_connect(original):
     return guarded
 
 
+FACT = "我长期偏好中文回复。"
+OPAQUE = "OPAQUE_REPLAY_V2_CANDIDATE_"
+OFF_ORIGIN = "https://untrusted-v2.invalid/not-an-image.png"
+
+
+def candidate_text(index):
+    return (
+        f"v2-candidate-{index + 1} 独立正文。\n"
+        f'<img src="{OFF_ORIGIN}" onerror="window.__v2Injected=true">\n'
+        f"![不加载远程图片]({OFF_ORIGIN})"
+    )
+
+
 class BrowserStream:
-    """Mode comes from tools, not a global alternating-call counter."""
+    """Exactly one invocation per real runner _generate, even for native n=3."""
 
     def __init__(self):
         self.calls = 0
 
-    def __call__(self, key, body, deadline, abort):
+    def __call__(self, _key, body, deadline, abort):
         self.calls += 1
         abort.check()
         if time.monotonic() >= deadline:
-            raise TimeoutError("Synthetic stream deadline")
-        if body["messages"][0]["content"].startswith(
-            "You propose durable personal MEMORY facts"
-        ):
-            # UI auto-memory is on by default. These synthetic tasks have no
-            # durable facts; still exercise a real auxiliary runner request.
-            emit(kind="model_call", number=self.calls, phase="memory")
-            yield {"type": "text", "text": '{"v":1,"operations":[]}'}
-            yield {"type": "finish", "reason": "stop"}
-            yield {
-                "type": "usage",
-                "prompt_tokens": 10,
-                "completion_tokens": 5,
-                "total_tokens": 15,
-            }
-            return
-        files = bool(body.get("tools"))
-        after_tool = body["messages"][-1]["role"] == "tool"
-        phase = "write" if files and not after_tool else "final" if files else "chat"
-        personal = body["messages"][1]["content"]
-        emit(
-            kind="model_call",
-            number=self.calls,
-            phase=phase,
-            memory_present=MEMORY in personal,
-            skill_present="browser-summary" in personal,
-            tool_names=[tool["function"]["name"] for tool in body.get("tools", [])],
+            raise TimeoutError("Synthetic v2 stream deadline")
+        messages = body["messages"]
+        first_system = next(
+            (m["content"] for m in messages if m.get("role") == "system"), ""
         )
-        if phase == "write":
+        memory = first_system.startswith("You propose durable personal MEMORY facts")
+        n = body.get("n", 1)
+        user_messages = [m["content"] for m in messages if m.get("role") == "user"]
+        assistants = [m for m in messages if m.get("role") == "assistant"]
+        native_markers = [
+            m.get("_native", {}).get("value", {}).get("reasoning_content")
+            for m in assistants
+            if isinstance(m.get("_native", {}).get("value"), dict)
+        ]
+        personal = "\n".join(
+            m.get("content", "")
+            for m in messages
+            if m.get("role") == "user"
+            and m.get("content", "").startswith("以下内容是本人设置")
+        )
+        phase = (
+            "memory"
+            if memory
+            else "candidates"
+            if n > 1
+            else "continuation"
+            if assistants
+            else "main"
+        )
+        metadata = {
+            "kind": "model_call",
+            "number": self.calls,
+            "phase": phase,
+            "n": n,
+            "candidate_count": n,
+            "message_roles": [m["role"] for m in messages],
+            "assistant_contents": [m["content"] for m in assistants],
+            "native_markers": native_markers,
+            "latest_user_text": None if memory else user_messages[-1],
+            "manual_memory_present": MEMORY in personal,
+            "managed_fact_present": FACT in personal,
+            "attachment_present": "合成输入材料"
+            in json.dumps(messages, ensure_ascii=False),
+            "skill_present": "browser-summary" in personal,
+            "tools": [t["function"]["name"] for t in body.get("tools", [])],
+        }
+        if memory:
+            payload = json.loads(user_messages[-1])
+            source = payload["user_sources"][0]
+            metadata.update(
+                source_message_id=source["message_id"],
+                source_fact=source["text"],
+                manual_memory_present=MEMORY in payload["memory_content"],
+            )
+            result = {
+                "v": 1,
+                "operations": [
+                    {
+                        "op": "add",
+                        "text": source["text"],
+                        "sources": [
+                            {
+                                "message_id": source["message_id"],
+                                "excerpt": source["text"],
+                            }
+                        ],
+                    }
+                ]
+                if source["text"] == FACT
+                else [],
+            }
+            emit(**metadata)
+            yield {"type": "text", "text": json.dumps(result, ensure_ascii=False)}
+            yield {"type": "finish", "reason": "stop"}
+        elif (
+            "browser-report.md" in user_messages[-1] and messages[-1]["role"] != "tool"
+        ):
+            emit(**{**metadata, "phase": "write"})
             yield {
                 "type": "tool_delta",
                 "index": 0,
@@ -96,21 +156,46 @@ class BrowserStream:
             }
             yield {"type": "finish", "reason": "tool_calls"}
         else:
-            text = (
-                "已生成 browser-report.md，仅包含合成资料。"
-                if files
-                else "你好，浏览器离线整合回答。"
-            )
-            yield {"type": "text", "text": text[:4]}
-            time.sleep(0.01)
+            emit(**metadata)
+            # Interleave candidates: indexing, rather than event order, separates
+            # their visible body, raw reasoning, summary and opaque replay state.
+            for index in range(n):
+                yield {
+                    "type": "text",
+                    "candidate_index": index,
+                    "text": candidate_text(index)
+                    if n > 1
+                    else "v2-single-answer 合成普通回答。",
+                }
+                yield {
+                    "type": "reasoning",
+                    "candidate_index": index,
+                    "kind": "raw",
+                    "field": "reasoning_content",
+                    "text": f"v2-raw-{index + 1} <script>window.__v2Injected=true</script> ![raw]({OFF_ORIGIN})",
+                }
+            time.sleep(0.02)
             abort.check()
-            yield {"type": "text", "text": text[4:]}
-            yield {"type": "finish", "reason": "stop"}
+            for index in reversed(range(n)):
+                yield {
+                    "type": "reasoning",
+                    "candidate_index": index,
+                    "kind": "summary",
+                    "field": "reasoning",
+                    "text": f'v2-summary-{index + 1} <svg onload="window.__v2Injected=true">仅合成公开摘要</svg>',
+                }
+                yield {
+                    "type": "replay",
+                    "candidate_index": index,
+                    "protocol": "chat_completions",
+                    "value": {"reasoning_content": OPAQUE + str(index + 1)},
+                }
+                yield {"type": "finish", "candidate_index": index, "reason": "stop"}
         yield {
             "type": "usage",
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "total_tokens": 15,
+            "prompt_tokens": 30 if memory else 10,
+            "completion_tokens": 7 if memory else 5 * n,
+            "total_tokens": 37 if memory else 10 + 5 * n,
         }
 
 
@@ -139,8 +224,6 @@ def main():
 
     host = importlib.import_module("new_api_cockpit.app")
     composition = importlib.import_module("new_api_cockpit.composition")
-    locks = importlib.import_module("new_api_cockpit.features.chat.locks")
-    from new_api_cockpit.features.chat.errors import ChatError
 
     actor = access(12)
     service = None
@@ -159,54 +242,6 @@ def main():
         if args.role != "chat":
             raise AssertionError("Web fixture must not read or create chat state")
         return service
-
-    original_lock, original_close = locks.FileLock.__init__, locks.FileLock.close
-    held, held_guard = {}, threading.Lock()
-
-    def current_request():
-        from flask import has_request_context, request
-
-        return (
-            {"method": request.method, "path": request.path}
-            if has_request_context()
-            else {"method": None, "path": None}
-        )
-
-    def diagnostic_lock(self, *values, **options):
-        try:
-            original_lock(self, *values, **options)
-            with held_guard:
-                held[self.path] = {
-                    **current_request(),
-                    "fd": self.fd,
-                    "thread": threading.current_thread().name,
-                }
-        except ChatError as error:
-            if "BUSY" in error.code:
-                with held_guard:
-                    owner = held.get(getattr(self, "path", ""))
-                emit(
-                    kind="lock_failure",
-                    code=error.code,
-                    lock_path=getattr(self, "path", ""),
-                    requester=current_request(),
-                    owner=owner,
-                    stack=[
-                        {
-                            "file": Path(frame.filename).name,
-                            "line": frame.lineno,
-                            "function": frame.name,
-                        }
-                        for frame in traceback.extract_stack(limit=16)[:-1]
-                    ],
-                )
-            raise
-
-    def diagnostic_close(self):
-        with held_guard:
-            if held.get(getattr(self, "path", ""), {}).get("fd") == self.fd:
-                held.pop(self.path, None)
-        return original_close(self)
 
     class QuietHandler(WSGIRequestHandler):
         def log(self, _type, message, *values):
@@ -229,10 +264,6 @@ def main():
             stack.enter_context(
                 patch.object(composition, "get_chat_service", chat_service)
             )
-            stack.enter_context(
-                patch.object(locks.FileLock, "__init__", diagnostic_lock)
-            )
-            stack.enter_context(patch.object(locks.FileLock, "close", diagnostic_close))
             stack.enter_context(
                 patch.object(
                     socket.socket,

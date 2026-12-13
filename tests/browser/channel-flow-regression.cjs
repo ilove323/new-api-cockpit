@@ -34,6 +34,8 @@ const mime={'.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.w
 async function verify(browser,viewport){
   const context=await browser.newContext({viewport}),page=await context.newPage(),calls=[],errors=[],usageCalls=[];
   let siteCurrency='CNY',release;
+  const ledgerReads=[],notifications=[];
+  page.setDefaultTimeout(6000);
   const slowFilters=new Promise(resolve=>{release=resolve;});
   page.on('pageerror',error=>errors.push(error.message));
   await page.route('**/*',async route=>{
@@ -41,13 +43,27 @@ async function verify(browser,viewport){
     if(url.pathname==='/cockpit/statistics/')return route.fulfill({contentType:'text/html',body:fixture.html});
     const asset=fixture.assets[url.pathname+url.search];
     if(asset)return route.fulfill({contentType:mime[path.extname(url.pathname)],body:asset});
-    if(url.pathname==='/cockpit/api/statistics/balance/status')return route.fulfill({json:{configured:false}});
+    if(url.pathname.startsWith('/cockpit/api/statistics/balance/')){
+      assert.equal(route.request().method(),'GET','opening settings must not send notifications or modify data');
+      if(url.pathname.endsWith('/channel')){
+        assert.equal(url.searchParams.has('scope_id'),false);
+        const channel=url.searchParams.get('channel');
+        notifications.push(channel);
+        return route.fulfill({json:{channel,version:4,enabled:channel==='wecom_webhook',webhook_configured:true}});
+      }
+      const id=url.searchParams.get('scope_id');
+      ledgerReads.push([url.pathname.split('/').at(-1),id]);
+      if(url.pathname.endsWith('/usage-channels'))return route.fulfill({json:{rows:[{channel_id:13,channel_name:'<b>当前渠道</b>',channel_status:1}]}});
+      assert(url.pathname.endsWith('/status'));
+      return route.fulfill({json:{configured:true,valid:false,currency_display:{default_currency:'CNY',quota_per_unit:'500000',usd_cny_rate:'7'},
+        settings:{enabled:false,start_month:'2026-01',version:1,amounts:{USD:{budget:'100',threshold:'5'},CNY:{budget:'700',threshold:'35'}}},months:[],alerts:[]}});
+    }
     if(url.pathname.startsWith('/cockpit/static/')){
       const file=path.resolve(staticRoot,decodeURIComponent(url.pathname.slice('/cockpit/static/'.length)));
       assert(file.startsWith(staticRoot+path.sep)&&fs.existsSync(file));
       return route.fulfill({contentType:mime[path.extname(file)]||'application/octet-stream',body:fs.readFileSync(file)});
     }
-    if(url.pathname==='/cockpit/api/statistics/scopes')return route.fulfill({json:{rows:[{id:1,kind:'all',tag_value:''}]}});
+    if(url.pathname==='/cockpit/api/statistics/scopes')return route.fulfill({json:{rows:[{id:1,kind:'all',tag_value:''},{id:3,kind:'tag',tag_value:'部门甲'}]}});
     if(url.pathname==='/cockpit/api/statistics/channel-flow'){
       assert.deepEqual([...url.searchParams.keys()],['start','end']);calls.push(url);
       return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),rows:channelRows}});
@@ -55,7 +71,9 @@ async function verify(browser,viewport){
     if(url.pathname.startsWith('/cockpit/api/statistics/usage')){
       usageCalls.push(url.pathname);
       if(url.pathname.endsWith('/tokens')||url.pathname.endsWith('/groups'))await slowFilters;
-      const rows=url.pathname.endsWith('/tokens')?[]:url.pathname.endsWith('/groups')?[]:[record];
+      const scope=url.searchParams.get('scope_id');
+      ledgerReads.push([url.pathname.split('/').at(-1),scope]);
+      const rows=url.pathname.endsWith('/tokens')?[]:url.pathname.endsWith('/groups')?[]:[scope==='3'?{...record,amount:'3'}:record];
       return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),rows,currency_display:{default_currency:siteCurrency,usd_cny_rate:'7.2',rate_source:'USDExchangeRate'},totals:{duration_seconds:86400},updated_at:'2026-10-01T23:59:59+08:00'}});
     }
     if(url.pathname==='/favicon.ico')return route.fulfill({status:204});
@@ -65,9 +83,15 @@ async function verify(browser,viewport){
     await page.goto('http://channel-flow.test/cockpit/statistics/');
     await page.waitForFunction(()=>document.getElementById('export').disabled===false);
     assert.equal(await page.locator('#amount').innerText(),'¥ 14.4','Do not wait for filter responses');
-    assert.equal(await page.locator('#token-options').getAttribute('aria-busy'),'true');
+    assert.deepEqual(usageCalls,['/cockpit/api/statistics/usage']);
+    await page.locator('#token-summary').click();
+    await page.waitForFunction(()=>document.getElementById('token-options').getAttribute('aria-busy')==='true');
+    await page.locator('#token-summary').click();
     release();
     await page.waitForFunction(()=>['token','group'].every(k=>document.getElementById(k+'-options').getAttribute('aria-busy')==='false'));
+    await page.locator('#token-summary').click();
+    await page.locator('#token-summary').click();
+    assert.deepEqual(usageCalls,['/cockpit/api/statistics/usage','/cockpit/api/statistics/usage/tokens']);
     assert.equal(calls.length,0,'No channel query on ordinary statistics load');
     await page.locator('.column-picker > summary').click();
     await page.locator('[data-column-toggle="amount_per_million"]').check();
@@ -122,7 +146,7 @@ async function verify(browser,viewport){
       await page.locator('.chart-section').screenshot({path:path.join(process.env.COCKPIT_CHANNEL_FLOW_SCREENSHOTS,`channel-flow-${viewport.width}.png`)});
     }
     await page.locator('#end').fill('2026-10-02T23:59:59');await page.locator('#submit').click();
-    await page.waitForFunction(()=>document.querySelectorAll('.channel-flow-channel').length===3&&!document.getElementById('submit').disabled);
+    await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('2026-10-02')&&document.querySelectorAll('.channel-flow-channel').length===3&&document.querySelector('#chart').getAttribute('aria-busy')==='false');
     assert.equal(calls.length,2);assert.equal(calls[1].searchParams.get('start'),'2026-10-02T00:00');
     assert.equal(calls[1].searchParams.get('end'),'2026-10-02T23:59:59');
     const overflow=await page.locator('#chart').evaluate(el=>el.scrollWidth>el.clientWidth+1);assert.equal(overflow,false);
@@ -140,6 +164,37 @@ async function verify(browser,viewport){
     assert.equal(await amount.innerText(),'14.4');
     assert.equal(await page.locator('#amount').innerText(),'$ 2');
     assert.equal(calls.length,2);
+    const tabs=page.locator('#scope-tabs button');
+    await tabs.first().focus();await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(()=>document.querySelector('#amount').textContent==='$ 3');
+    assert.equal(new URL(page.url()).searchParams.get('scope_id'),'3');
+    await page.locator('#balance-gear').click();
+    await page.locator('#balance-save:enabled').waitFor();
+    assert.equal(await page.locator('#balance-enabled').isChecked(),false);
+    assert.match(await page.locator('#balance-scope-label').innerText(),/部门甲/);
+    assert.equal(await page.locator('#usage-channel-options input,#usage-channel-options b').count(),0);
+    assert.match(await page.locator('#usage-channel-options').innerText(),/<b>当前渠道<\/b>/);
+    assert.deepEqual(ledgerReads.filter(([kind])=>kind==='usage-channels'),[['usage-channels','3']]);
+    assert(!ledgerReads.some(([,id])=>!['1','3'].includes(id)));
+    await page.locator('#settings-tab-balance').focus();await page.keyboard.press('ArrowRight');
+    await page.locator('#settings-panel-notification:visible').waitFor();
+    assert.equal(await page.locator('#settings-tab-notification:focus').count(),1);
+    for(const [channel,id] of [['wecom_webhook','wecom'],['email','email']]){
+      await page.selectOption('#channel-type',channel);
+      await page.locator('#channel-'+id+'-fields:visible').waitFor();
+      await page.locator('#channel-type:enabled').waitFor();
+      assert.equal(await page.isChecked('#channel-enabled'),channel==='wecom_webhook');
+      assert.equal(await page.locator('#balance-enabled').isChecked(),false);
+      const toSwitch=await page.evaluate(()=>{
+        const select=document.getElementById('channel-type'),toggle=document.getElementById('channel-enabled');
+        return {order:select.getBoundingClientRect().bottom<=toggle.getBoundingClientRect().top,
+          unique:new Set([...document.querySelectorAll('[id]')].map(n=>n.id)).size===document.querySelectorAll('[id]').length};
+      });
+      assert.deepEqual(toSwitch,{order:true,unique:true});
+    }
+    assert.deepEqual(notifications,['feishu_app','wecom_webhook','email']);
+    await page.keyboard.press('Escape');
+    await page.locator('#balance-settings').waitFor({state:'hidden'});
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({offline:true,width:viewport.width,channels:3,channel_queries:2,tab_cache:true,range_refresh:true,zero_and_empty:true,no_horizontal_overflow:true}));
   }finally{release();await context.close();}

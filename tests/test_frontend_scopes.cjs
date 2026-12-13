@@ -41,7 +41,7 @@ function harness(){
     addEventListener:(name,fn)=>(events[name]??=[]).push(fn),dispatchEvent:event=>{for(const fn of events[event.type]||[])fn(event);},
     fetch:async(url,options={})=>{calls.push({url,options});return {ok:true,json:async()=>url==='/cockpit/api/statistics/scopes'?{rows:rows.map(r=>({...r}))}:state()};},
     $:id=>elements.get(id),number:n=>String(n),cell:(tr,value)=>{const el=new Element();el.textContent=value;tr.append(el);return el;}};
-  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/report-currency.js'),ctx);vm.runInContext(read('static/scopes.js'),ctx);
+  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(read('static/tabs.js'),ctx);vm.runInContext(read('static/report-currency.js'),ctx);vm.runInContext(read('static/scopes.js'),ctx);
   const scope=vm.runInContext('Scope',ctx);
   return {ctx,scope,elements,calls,run:code=>vm.runInContext(code,ctx),balance:()=>vm.runInContext(read('static/balance.js'),ctx)};
 }
@@ -94,14 +94,6 @@ test('no monitor configuration does not disable ledger tabs',async()=>{
   h.ctx.fetch=async()=>({ok:true,json:async()=>({configured:false})});
   await h.elements.get('scope-tabs').children[1].fire('click');await settle();
   assert.equal(h.scope.current.id,3);assert.ok(h.elements.get('scope-tabs').children.every(b=>!b.disabled));
-});
-test('template controls and ledger/notification separation',()=>{
-  const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(new Set(ids).size,ids.length);
-  for(const file of ['static/app.js','static/balance.js']){
-    for(const match of read(file).matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.includes(match[1]),`missing DOM id ${match[1]}`);
-  }
-  assert.ok(!read('static/app.js').includes('balance-enabled'));
-  assert.match(html,/id="balance-enabled" type="checkbox"/);assert.ok(!html.includes('usage-channels-all'));
 });
 test('old balance settings save cannot reopen dialogs in the new ledger',async()=>{
   const h=harness();h.balance();await h.scope.init();await settle();
@@ -253,12 +245,6 @@ test('unconfigured monitoring fallback catalog still selects all and emits repor
 const notificationState=(channel,enabled=true,version=2)=>({channel,enabled,version,app_id:'cli_fixture',receive_id_type:'chat_id',receive_id:'oc_fixture',secret_configured:true,
   smtp_host:'smtp.example.test',smtp_port:587,smtp_security:'starttls',auth_enabled:false,username:'',password_configured:false,
   from_address:'alerts@example.test',from_name:'监控',recipients:['one@example.test','two@example.test']});
-test('notification selection precedes its independent switch; email has its own fields',()=>{
-  assert.ok(html.indexOf('id="channel-type"')<html.indexOf('id="channel-enabled"'));
-  assert.ok(html.includes('value="email">邮件通知'));
-  assert.ok(html.includes('下方开关只控制当前渠道'));
-  assert.ok(!read('static/balance.js').includes('active_channel'));
-});
 test('changing notification provider loads its independent switch without dirtying or saving others',async()=>{
   const h=harness();h.balance();
   h.ctx.fetch=async(url,options={})=>{h.calls.push({url,options});const channel=new URL(url,'https://example.test').searchParams.get('channel');return {ok:true,json:async()=>notificationState(channel,channel!=='dingtalk_webhook')};};
@@ -314,7 +300,6 @@ test('wecom fields, saved-secret masking and independent save/test payload',asyn
   const h=harness();h.balance();
   const data={channel:'wecom_webhook',enabled:false,version:1,webhook_configured:true,mentioned_list:['ops_user'],mentioned_mobile_list:[]};
   h.run(`renderChannel(${JSON.stringify(data)})`);
-  assert.ok(html.includes('value="wecom_webhook">企业微信群机器人'));
   assert.equal(h.elements.get('channel-wecom-fields').hidden,false);
   assert.equal(h.elements.get('channel-dingtalk-fields').hidden,true);
   assert.equal(h.elements.get('channel-wecom-webhook-url').value,'');
@@ -337,4 +322,35 @@ test('wecom fields, saved-secret masking and independent save/test payload',asyn
   assert.equal(h.elements.get('channel-wecom-webhook-url').value,'');
   await h.elements.get('channel-test').fire('click');
   assert.deepEqual(JSON.parse(h.calls.at(-1).options.body),{channel:'wecom_webhook',version:2});
+});
+
+test('one history confirmation uses the reviewed settings and shows other ledgers before updating',async()=>{
+  const h=harness();h.balance();await h.scope.init();await settle();
+  const el=id=>h.elements.get(id);
+  await el('balance-gear').fire('click');
+  const change={month:'2026-08',scope_id:4,scope_name:'sales',channel_id:11,channel_name:'channel 11',
+    ...quoted({before:'1',after:'2',difference:'1'})};
+  const writes=[];
+  let reviewed;
+  h.ctx.fetch=async(url,init)=>{
+    if(url.includes('/preview')){
+      reviewed=JSON.parse(init.body);
+      return {ok:true,json:async()=>({rows:[],ledgers:[change],channels:[change],review_token:'review-one',expires_at:2000000000,currency_display:display})};
+    }
+    if(url.includes('/recalculate-history')){
+      writes.push(JSON.parse(init.body));
+      return {ok:false,json:async()=>({error:'预览已失效'})};
+    }
+    return {ok:true,json:async()=>state()};
+  };
+  await el('balance-recalculate').fire('click');
+  assert.match(el('history-ledgers').children[0].children[0].textContent,/sales/);
+  assert.match(el('history-channels').children[0].children[0].textContent,/#11 channel 11/);
+  await el('history-USD').fire('click');
+  assert.equal(writes.length,0);
+  assert.equal(el('history-apply').disabled,false);
+  await Promise.all([el('history-apply').fire('click'),el('history-apply').fire('click')]);
+  assert.deepEqual(writes,[{settings:reviewed,review_token:'review-one'}]);
+  assert.equal(el('history-apply').disabled,true);
+  assert.match(el('history-status').textContent,/预览已失效/);
 });

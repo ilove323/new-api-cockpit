@@ -135,15 +135,17 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/statistics/usage/by-token` | 按令牌拆分用量 |
 | `GET` | `/cockpit/api/statistics/usage/tokens` | 区间令牌选项 |
 | `GET` | `/cockpit/api/statistics/usage/groups` | 区间日志分组选项 |
-| `GET` | `/cockpit/api/statistics/usage/by-selection` | 按令牌/日志分组筛选用量 |
+| `GET` | `/cockpit/api/statistics/usage/by-selection` | 按用户、模型、令牌和日志分组筛选用量 |
+| `POST` | `/cockpit/api/statistics/usage/by-selection` | 按用户、模型、令牌和日志分组筛选用量，多选名单放在 JSON 请求体 |
 | `POST` | `/cockpit/api/statistics/usage/details` | 读取不可变公式详情 |
-| `GET` | `/cockpit/api/statistics/export` | 下载 Excel |
+| `GET` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB） |
+| `POST` | `/cockpit/api/statistics/export` | 下载整个账本区间或筛选明细（仅 RMB），多选名单放在 JSON 请求体 |
 | `GET` | `/cockpit/api/statistics/balance/status` | 设置、状态、报警及月度归档 |
 | `PUT` | `/cockpit/api/statistics/balance/settings` | 保存当前账本设置 |
 | `GET` | `/cockpit/api/statistics/balance/usage-channels` | 当前账本的渠道库存 |
 | `POST` | `/cockpit/api/statistics/balance/check` | 手工余额检查与报警 |
 | `POST` | `/cockpit/api/statistics/balance/recalculate-history/preview` | 只读核对历史消费 |
-| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 暂停覆盖归档，返回 409 |
+| `POST` | `/cockpit/api/statistics/balance/recalculate-history` | 确认更新已核对的历史归档 |
 | `GET` | `/cockpit/api/statistics/balance/channel` | 读取指定通知渠道的配置与状态 |
 | `PUT` | `/cockpit/api/statistics/balance/channel` | 保存指定通知渠道的配置与开关 |
 | `POST` | `/cockpit/api/statistics/balance/channel/test` | 发送测试通知 |
@@ -281,10 +283,10 @@ curl --fail-with-body "$BASE_URL/cockpit/api/statistics/alert?scope_id=3" \
 
 - `GET /cockpit/api/statistics/usage`：按用户、模型及请求发生时价格聚合，返回 `scope`、`start`、`end`、`rows`、`totals`、`rankings`、`updated_at`、`currency_display`。
 - `GET /cockpit/api/statistics/usage/by-token`：额外按令牌 ID 分行，返回 `scope`、`start`、`end`、`rows`。
-- 上面两个接口可额外传单个 `user`、`model`，分别精确匹配用户名和模型名，不是模糊搜索或数组。
+- 用户、模型筛选在读取日志时生效。`user` 精确匹配单个日志用户名，用户改名后要覆盖所有历史名称时，改传 `user_id`；两种条件不能混用。`user_id`、`model` 各可多选，重复参数取并集，用户与模型之间取交集。缺失维度参数见下方 Excel。
 - `GET /cockpit/api/statistics/usage/tokens`：返回该区间用到的 `token_id`、最近 `token_name` 选项；不是完整 KEY 或密钥列表。
 - `GET /cockpit/api/statistics/usage/groups`：返回该区间日志中的 `group_name`；不是渠道标签账本。
-- 两个选项接口都返回 `scope`、`start`、`end`、`rows`，支持 `include_failures=1`，不接受用户/模型二次筛选。
+- 两个选项接口都返回 `scope`、`start`、`end`、`rows`，支持 `include_failures=1`，也支持上述用户和模型条件。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
@@ -303,10 +305,12 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 | request_count | 消费请求数，不含失败请求 |
 | total_tokens / input_tokens / output_tokens / cache_read_tokens / cache_write_tokens | 展示口径用量；无法确认时可为 null，不以零替代损坏的元数据 |
 | group_ratio | 请求日志记录的分组倍率，十进制字符串；无法确认时可为 null |
-| input_price / output_price / cache_price / write_price | 请求价格，元/百万 Token，字符串或 null；缓存写按 5 分钟档 |
-| amount | 日志实际消费，十进制字符串，不用当前价格覆盖历史账单 |
+| input_price / output_price / cache_price / write_price | 请求价格，USD / 百万 Token，字符串或 null；缓存写按 5 分钟档 |
+| amount | 日志实际消费（USD），十进制字符串，不用当前价格覆盖历史账单 |
 | failure_count / failure_codes | 勾选失败查询时提供；例如 `3` / `{"429":2,"502":1}`，无法解析错误码为 `未知` |
-| cost_formula | 完整公式对象，含 `calculated`、`actual`、`difference` 等详情；lazy 模式通过详情接口取 |
+| cost_formula | 公式对象；`details=lazy` 时通过详情接口读取 |
+
+行的实际金额始终取 `amount`。公式 `mode=historical` 时，`prices` 是单价，`buckets[].actual` 是按日志倍率拆分的实际消费，`calculated` 为试算合计，`difference` 为实际消费减试算合计。试算依据不足时后两项为 null。`mode=unknown` 时不提供分桶，`actual` 保留日志金额，`calculated` 与 `difference` 均为 null。
 
 相同用户、模型、价格、日志分组倍率（以及分令牌模式的令牌）合并，不同价格或倍率分别成行。
 所有日期的 Token 用量取日志统计值，倍率不随当前分组配置改变。
@@ -315,7 +319,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 
 `totals` 含 Token 各项、金额、消费请求数、用户数、模型数、区间秒数、平均 TPM/RPM；
 `rankings` 含 `model_amount`、`user_tokens`、`user_amount`。用量不可确认的合计可能为 null。
-前端的模型汇总及多选用户/模型是展示行为，不是这个接口的多值参数。
+页面本地的用户和模型选择不重查顶部消费和排行榜；API 显式指定条件时，汇总和排行只含匹配数据。
 
 ### 按令牌、日志分组筛选
 
@@ -325,7 +329,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 - `group`：可重复，精确匹配日志分组，单值最长 128 字符，最多 500 个值；空值匹配空分组。
 - 至少传一种筛选；两种同时传时取交集，各自多值之间取并集。
 - `by_token=1` 按令牌拆行；省略仍按令牌过滤，只是不拆分令牌列。
-- 支持 `include_failures=1`、`details=lazy`。不额外按 `user`、`model` 筛选。
+- 支持 `include_failures=1`、`details=lazy`。可同时使用上述用户、模型条件。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage/by-selection" \
@@ -348,19 +352,32 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage/by-selection
 ```
 
 必须使用原查询账本的 `scope_id`、相同管理员身份；`row_ids` 为 1～500 个非负整数，最大 2147483647。
-返回 `{"rows":[{"row_id":0,"detail":{"cost_formula":{...}}}]}`。
+返回 `{"rows":[{"row_id":0,"ttl_ms":897000,"detail":{"cost_formula":{...}}}]}`。
+`ttl_ms` 是读取时剩余的有效毫秒数，客户端按行复用时不得跨查询或账本。
 详情来自查询时的不可变结果，不重新查日志或当前价格；有效期 15 分钟，每账号最近 10 份，失效返回 410。
 
 ### Excel
 
-`GET /cockpit/api/statistics/export` 使用 `start`、`end`、可选 `scope_id`、单个 `user`、`model`，
-返回 XLSX 附件，不返回 JSON。导出消费汇总，不支持令牌/日志分组筛选、分令牌或失败次数导出。
+`GET /cockpit/api/statistics/export` 使用 `start`、`end`、可选 `scope_id`，返回只含人民币金额的 XLSX 附件。不读取失败记录。
+
+- `export_scope=ledger`：整个账本区间，不接受明细筛选。
+- `export_scope=filtered`：当前筛选明细。`user_id`、`model`、`token_id`、`group` 可各重复最多 500 项，同类取并集、跨类取交集。空分组用 `group=`；`by_token=1` 分令牌，`model_mode=summary` 汇总模型。默认令牌汇总、分模型。
+- 缺失维度可用 `missing_token=1`、`missing_model=1`；无用户 ID 的历史记录用 `unowned_user` 精确匹配日志名，连用户名也为空（NULL）用 `missing_user=1`。和 ID 0、空字符串分别处理。
+- 兼容原调用：不传 `export_scope` 仍接受单个 `user`、`model`。不接受多选或令牌、分组条件，以免导出范围意外扩大。
 
 ```bash
 curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
   -H "Authorization: Bearer $ADMIN_PAT" --data-urlencode 'start=2026-10-01' \
-  --data-urlencode 'end=2026-10-09' -o usage.xlsx
+  --data-urlencode 'end=2026-10-09' --data-urlencode 'export_scope=ledger' -o usage.xlsx
+
+curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/export" \
+  -H "Authorization: Bearer $ADMIN_PAT" --data-urlencode 'start=2026-10-01' \
+  --data-urlencode 'end=2026-10-09' --data-urlencode 'export_scope=filtered' \
+  --data-urlencode 'user_id=12' --data-urlencode 'user_id=35' --data-urlencode 'group=default' \
+  --data-urlencode 'by_token=1' -o details.xlsx
 ```
+
+多选名单较长时，`usage/by-selection` 与 `export` 均可改用同路径的 `POST`。日期、账本、开关与导出方式保留在 URL。所有多选参数改放在 JSON 对象中，不可同时留在 URL。设置 `Content-Type: application/json` 和 `X-Statistics-Request: 1`。例如筛选导出的请求体：`{"user_id":["12","35"],"group":["default"]}`。查询明细的 `usage/by-selection` 仍需指定令牌或日志分组。
 
 导出独立实时查询，不复用页面快照；金额精度和工作表口径见[统计口径](calculation.md)。
 失败时是 JSON 错误，`--fail-with-body` 可避免把错误当作成功下载。
@@ -414,8 +431,11 @@ curl --fail-with-body -X PUT "$BASE_URL/cockpit/api/statistics/balance/settings?
 
 `POST /cockpit/api/statistics/balance/recalculate-history/preview` 请求体与保存余额设置一致，只读。
 读取 `rows[].amounts.CNY` 或 `rows[].amounts.USD` 中的 `before`、`after` 和 `difference`。差额为日志重算减原归档，先相减再换算。
-仅核对当前账本从起始月份到上月的数据；缺归档或日志的值及对应差额为 null。全区间无消费数据或设置版本冲突返回 409。
-`POST /cockpit/api/statistics/balance/recalculate-history` 暂停写入，返回 409，不改变设置或归档。
+`rows` 是当前账本从起始月份到上月的对比，`ledgers` 和 `channels` 分别列出各账本、各渠道的变动，`read_at` 为读取时点。缺归档或日志的值及对应差额为 null。全区间无消费数据或设置版本冲突返回 409。
+
+无变化、缺历史数据或有渠道调低时只供核对，`reason` 说明原因。允许更新时返回 `review_token` 和 `expires_at`（Unix 秒）。逐项核对后，在 15 分钟内用同一管理员、同一 `scope_id` 调用 `POST /cockpit/api/statistics/balance/recalculate-history`，请求体包含 `settings`（原样传入预览请求体）和 `review_token`。仍须有写权限和 `X-Statistics-Request: 1`。
+
+成功返回 `revision_id`、`months`（更新月数）、`channels`（更新的月份与渠道组合数）。确认时重读源日志，任何相关配置、归属或月度渠道金额与预览不符都返回 409，不写入。只更新共享历史归档及相关余额和站内报警，不保存设置、不发送外部通知、不改 New API。断线后先重新核对，不自动重发。
 
 ### 全局通知渠道
 
@@ -592,7 +612,8 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/users/23/action" \
 - 所有写请求携带 `X-Quota-Action: schedule`，包括 DELETE 的 JSON 请求体。版本冲突 409。
 - 保存或重新启用绑定当前实际管理员，不允许请求体冒充执行人；启用时要求目标组当前可用。
 - 保存不立即执行：北京时间每天 00:00、每周一 00:00、每月1日 00:00，只处理组内启用且未删除用户。
-- 执行名单在到期时读取，不在保存时冻结；错过窗口不补发，网络不明确不重试。
+- 启动时读取执行名单。领取和实际启动均检查 5 分钟窗口，超时不补发，已启动的任务不受此时限影响。
+- 定时调额每批最多 10 人。复核时用户不再符合条件，只跳过本人；执行管理员失效或权限降低、上游失败或结果不明时停止后续批次。不会自动重试。
 
 完整调度及停用语义见[用户配额](quota.md)。
 
@@ -665,6 +686,7 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/keys/query/grouped" \
 
 - 名称最多 50 UTF-8 字节；文本限制字段最长 10000 字符；组最长 64 字符且必须可用。
 - 到期时间为整数 Unix 秒，`-1` 永不过期；布尔开关必须传 JSON true/false，不传字符串。
+- 只改名称传 `{"action":"edit","changes":{"name":"develop"}}`。不改有效期就省略 `expired_time`，不要把页面显示的分钟数转回时间戳。Cockpit 保存时读取最新配置再合并变更。
 - `model_limits` 为英文逗号分隔模型；`allow_ips` 为换行分隔 IP；`auto_groups` 为字符串数组。
 - 有限额度 `set` 允许零且关闭无限开关；`add/subtract` 不允许直接对无限 KEY 使用，结果不能小于零。
 - 新建有限 KEY 或调整限额的金额规则同手动调额。示例：`{"action":"quota","changes":{"mode":"add","amount":"73","currency":"CNY"}}`。可附 `changes.quote`（从 KEY 列表 `currency_display` 复制 `quota_per_unit` 和 `usd_cny_rate`），配置变化时停止保存。新建有限 KEY 或 `set` 允许零；`unlimited` 不传金额和币种。兼容旧 `amount_yuan`，两种输入不可混用。
@@ -694,10 +716,11 @@ curl --fail-with-body -X POST "$BASE_URL/cockpit/api/keys/10/action" \
 {"target_group":"default","all_filtered":true,"filters":{"user_statuses":[1],"token_groups":["vip"]}}
 ```
 
-`filters` 规则同合并列表；批量默认仍只选启用用户，KEY 状态未指定时不限状态。
+`filters` 规则同合并列表；批量默认仍只选启用用户，KEY 状态未指定时不限状态。选择全部筛选结果时不要再指定 KEY ID。
 预览冻结具体 ID、所属用户、原组及状态；禁用所属用户或目标组不可用时报错。
-返回 `operation_id`、`count`、`rows`（最多前 100 项）、`preview_truncated`；
+返回 `operation_id`、`operator_id`（操作人）、`target_group`、`all_filtered`（是否全部筛选结果）、`count`、`rows`（最多前 100 项）、`preview_truncated`；
 行含 `id`、`user_id`、`username`、`before_group`、`after_group`。预览只展示前 100 项，执行使用冻结的完整名单。
+确认页的目标组、范围、数量和操作 ID 应取自同一次预览。切换账号、分组或选择范围后，丢弃旧响应并重新预览。
 预览有效期 15 分钟，不修改 KEY、不补 PAT、不进入操作记录。
 
 核对后调用 `POST /cockpit/api/keys/operations/{operation_id}/apply`，请求 `{}`。
@@ -724,6 +747,7 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/operations" \
 `operator_id`、`operator_name`、`action`、`state`、脱敏 `parameters`、`counts`、
 `target_users`、`target_user_count`，规则操作另有 `target_rule`。
 `counts` 含 total/success/failed/uncertain，目标用户最多展示三位及实际已发起人数。
+新定时调额记录的列表和详情还返回 `counts.planned`（计划人数）、`counts.unsent`（计划人数减去已发起人数）、`counts.skipped`（其中因个人资格变化跳过的人数）和 `message`（中断或停止原因）。`skipped` 包含在 `unsent` 内，不要相加。执行中的 `unsent` 包括等待后续批次的用户。旧记录未保存计划人数时不推算。
 只记录已发起的操作；预览、未发起名单及没有发起请求的定时任务不在记录中。
 新调额记录在 `parameters` 中保存输入的 `amount`、`currency`、每项实际 `amount_units` 及操作时的 `quote`。明细顶层也返回 `quote`，缺失时为 null。不要使用当前汇率倒推历史金额。
 

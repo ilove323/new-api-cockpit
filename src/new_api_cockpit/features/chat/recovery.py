@@ -446,7 +446,6 @@ class LogState:
     unpublished: bool = False
     storage_state: str = "ok"
     tail: bytes = b""
-    commit_seq: int = 0
     projection: "Projection | None" = field(default=None, repr=False, compare=False)
 
     @property

@@ -28,7 +28,10 @@ KEY 读取接口需按当前身份核对归属；本页不使用公开 `/api/pri
 仅两个 PAT 配置项均空且请求没有新版凭据时兼容 `users.access_token`；有效窗口由上游 `LegacyAccessTokenRetireAt` 决定，Cockpit 不更改退役时间或绕过上游拒绝。网页登录和账户 MCP 不依赖管理员 PAT 的附加表查询。
 KEY 改组和配置编辑沿用官方 `PUT /api/token/`，不需要修改 New API 镜像。自动分组选项依赖其 `auto_groups` 支持。
 
-消费日志为 `type=2`，`quota / 500000` 为消费金额；明细表勾选“失败请求”时读取
+消费日志为 `type=2`。统计页的美元金额为 `SUM(quota) / QuotaPerUnit`，人民币金额再乘 `USDExchangeRate`。两个参数从本站 `options` 读取，只有未配置时才分别采用 500000 和 7.3。
+网页的默认币种跟随 `general_setting.quota_display_type`，统计 Excel 固定为人民币。不要把监控库的固定账本单位直接当作站点货币，详见[统计口径](calculation.md)。
+
+明细表勾选“失败请求”时读取
 `type=5`，从 `other.status_code` 读取错误码；元数据损坏或缺少可解析错误码时保留失败次数，显示“未知”。
 消费日志元数据损坏时保留消费金额，无法确认的用量为 `null`，详见[异常日志](calculation.md#异常日志与展示详情)。
 网页登录依赖 New API 的短期访问 JWT、`POST /api/user/auth/refresh`、
@@ -45,7 +48,7 @@ KEY 改组和配置编辑沿用官方 `PUT /api/token/`，不需要修改 New AP
 Token 单价可能留空，但消费金额仍取日志，不能用当前单价冒充历史价格。
 金额单位和 quota 换算必须与实际站点一致。
 
-账户 MCP 另按 rc.46 的用户 API PAT 认证及 `profile:read` / `usage:read` 权限核对，支持新式 nap_ PAT，并由上游执行撤销、到期和旧 PAT 退役策略。
+账户 MCP 由上游验证本人用户 API PAT、撤销状态、有效期和权限。`profile:read` 用于余额与身份，`usage:read` 用于本人用量；KEY 查询、修改及显式读取密钥分别检查 `api_key:read`、`api_key:write`、`api_key:reveal`。修改和读取密钥也需要查询权限。
 不因本地源库仍保存旧 PAT 就绕过上游鉴权。使用不同认证方式的旧版本需先评估兼容性，详见[账户 MCP](mcp.md)。
 
 缓存字段和模型语义见[统计口径](calculation.md)。自定义 fork 改动数据库、

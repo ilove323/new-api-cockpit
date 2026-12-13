@@ -16,6 +16,7 @@ SOURCES = {
         "presets",
         "report-currency",
         "money-tooltip",
+        "tabs",
         "scopes",
         "channel-flow",
         "app",

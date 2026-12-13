@@ -9,7 +9,14 @@ let playwright;
 try { playwright = require('playwright'); } catch { /* Optional harness; resolve through normal Node paths. */ }
 const executable = [process.env.COCKPIT_BROWSER_EXECUTABLE, playwright?.chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'].find(p => p && fs.existsSync(p));
 let browser;
-before(async () => { if (playwright && executable) browser = await playwright.chromium.launch({executablePath: executable, headless: true}); });
+before(async () => {
+  if (process.env.COCKPIT_REQUIRE_BROWSER === '1') {
+    if (!playwright) throw new Error('Playwright is required; install the test dependencies.');
+    browser = await playwright.chromium.launch({executablePath: process.env.COCKPIT_BROWSER_EXECUTABLE || undefined, headless: true});
+  } else if (playwright && executable) {
+    browser = await playwright.chromium.launch({executablePath: executable, headless: true});
+  }
+});
 after(async () => { await browser?.close(); });
 const id = n => `${n.toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const CID = id(1), RID = id(2), MID = id(3), RID2 = id(4), MID2 = id(5);
@@ -419,18 +426,33 @@ test('browser: upload beside send creates removable composer chips, history refe
   assert.equal(await page.locator('.chat-user').last().locator('.chat-attachment').count(), 2); assert.equal(await page.locator('.chat-files .chat-file').count(), 2);
   if (process.env.COCKPIT_CHAT_ARTIFACT_DIR) { fs.mkdirSync(process.env.COCKPIT_CHAT_ARTIFACT_DIR, {recursive: true}); await page.screenshot({path: path.join(process.env.COCKPIT_CHAT_ARTIFACT_DIR, 'composer-desktop.png'), fullPage: true}); }
 });
-test('browser: composer accepts file drops; failed batches do not disappear into the output list', async t => {
-  const env = await setup(t); if (!env) return; const {page, f} = env;
-  await page.evaluate(() => {
-    const transfer = new DataTransfer(); transfer.items.add(new File(['hello'], 'dropped.md', {type: 'text/plain'}));
-    document.getElementById('chat-compose').dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));
+for(const snapshot of [false,true])test('browser: upload recovery cannot erase validation of the next selection ('+(snapshot?'sync':'legacy')+')',async t=>{
+  const env=await setup(t,{snapshot});if(!env)return;
+  const {page,f}=env;await chooseModel(page);
+  await page.fill('#chat-text','保留这份草稿');
+  let entered;
+  const arrival=new Promise(resolve=>{entered=resolve;});
+  f.hold={match:(p,method)=>method==='GET'&&p==='/conversations/'+CID+(snapshot?'/sync':'/files'),entered};
+  await page.evaluate(()=>{
+    const transfer=new DataTransfer();transfer.items.add(new File(['hello'],'dropped.md',{type:'text/plain'}));
+    document.getElementById('chat-compose').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));
   });
-  await page.waitForFunction(() => document.getElementById('chat-attachments').textContent.includes('dropped.md') && !document.getElementById('chat-attach').disabled);
-  assert.equal(f.requests.filter(r => /\/files$/.test(r.path) && r.method === 'POST').length, 1); assert.equal(f.requests.some(r => /\/runs$/.test(r.path)), false);
-  await page.setInputFiles('#chat-upload', [{name: 'valid.md', mimeType: 'text/plain', buffer: Buffer.from('ok')}, {name: 'unsupported.exe', mimeType: 'application/octet-stream', buffer: Buffer.from('not accepted')}]);
-  await page.waitForFunction(() => document.getElementById('chat-status').textContent.includes('不支持'));
-  assert.equal(f.requests.filter(r => /\/files$/.test(r.path) && r.method === 'POST').length, 1); assert.match(await page.locator('#chat-attachments').innerText(), /dropped.md/);
-  assert.doesNotMatch(await page.locator('.chat-files').innerText(), /dropped|valid|unsupported/);
+  await arrival;
+  assert.ok(await page.isEnabled('#chat-attach'));assert.ok(await page.isDisabled('#chat-send'));
+  await page.setInputFiles('#chat-upload',[{name:'valid.md',mimeType:'text/plain',buffer:Buffer.from('ok')},{name:'unsupported.exe',mimeType:'application/octet-stream',buffer:Buffer.from('not accepted')}]);
+  assert.match(await page.locator('body').innerText(),/不支持/);
+  f.hold.release();f.hold=null;
+  await page.waitForFunction(()=>!document.getElementById('chat-send').disabled);
+  assert.match(await page.locator('#chat-file-status').innerText(),/不支持/);
+  assert.equal(await page.inputValue('#chat-text'),'保留这份草稿');
+  assert.equal(countWrites(f,'/conversations/'+CID+'/files'),1);
+  assert.doesNotMatch(await page.locator('.chat-files').innerText(),/dropped|valid|unsupported/);
+  await page.getByRole('button',{name:'移除附件 dropped.md',exact:true}).click();
+  await page.getByRole('button',{name:'引用附件 dropped.md',exact:true}).click();
+  await page.locator('#chat-attachments').getByRole('button',{name:'删除附件 dropped.md',exact:true}).click();
+  await page.waitForFunction(()=>!document.getElementById('chat-attachments').textContent.includes('dropped.md'));
+  assert.equal(f.requests.filter(r=>r.method==='DELETE'&&r.path.includes('/files/')).length,1);
+  assert.equal(f.requests.some(r=>r.method==='POST'&&r.path.endsWith('/runs')),false);
 });
 test('browser: narrow composer and long file names stay inside the viewport with accessible attachment actions', async t => {
   const env = await setup(t); if (!env) return; const {page, f} = env; await page.setViewportSize({width: 390, height: 844});

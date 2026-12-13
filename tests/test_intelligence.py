@@ -201,11 +201,8 @@ class IntelligenceTest(unittest.TestCase):
                 patch.object(
                     intel.management,
                     "call_api",
-                    side_effect=[
-                        configured if missing else {**configured, "group": "old"},
-                        configured,
-                        {"key": RAW_KEY},
-                    ],
+                    side_effect=([] if missing else [{**configured, "group": "old"}])
+                    + [configured, {"key": RAW_KEY}],
                 ) as api,
                 patch.object(intel.management, "self_token_action") as write,
                 patch.object(intel.management, "single_action") as admin,
@@ -240,16 +237,75 @@ class IntelligenceTest(unittest.TestCase):
                     patch.object(
                         intel.management,
                         "call_api",
-                        side_effect=[configured, bad] if changed_after_read else [bad],
+                        side_effect=[{**configured, "group": "old"}, bad]
+                        if changed_after_read
+                        else [bad],
                     ) as api,
                     patch.object(intel.management, "self_token_action") as write,
                     self.assertRaises(intel.management.Forbidden),
                 ):
                     intel.test_key(MEMBER, CHOICE, credential="member-jwt")
-                write.assert_not_called()
+                self.assertEqual(write.call_count, int(changed_after_read))
                 self.assertFalse(
                     any("/key" in call.args[2] for call in api.call_args_list)
                 )
+
+    def test_correct_key_reads_its_owner_once_and_reveals_only_for_that_owner(self):
+        for user in [MEMBER, ACTOR]:
+            calls = []
+
+            def read(actor, owner, path, **kwargs):
+                self.assertEqual(actor, user)
+                self.assertEqual(owner, user["id"])
+                calls.append((path, kwargs["required_scope"]))
+                if path.endswith("/key"):
+                    self.assertEqual(kwargs.get("method"), "POST")
+                    return {"key": RAW_KEY}
+                return {**token(), "user_id": owner}
+
+            with (
+                self.subTest(actor=user["role"]),
+                patch.object(intel, "_find_token", return_value=11),
+                patch.object(intel.management, "call_api", side_effect=read),
+                patch.object(intel.management, "single_action") as admin,
+                patch.object(intel.management, "self_token_action") as member,
+            ):
+                self.assertEqual(
+                    intel.test_key(user, CHOICE, credential="fixture"), KEY
+                )
+            self.assertEqual(
+                calls,
+                [
+                    ("/api/token/11", "api_key:read"),
+                    ("/api/token/11/key", "api_key:reveal"),
+                ],
+            )
+            admin.assert_not_called()
+            member.assert_not_called()
+
+    def test_creation_and_edit_both_require_exact_configuration_before_reveal(self):
+        for create in (True, False):
+            changed = {**token(), "group": "elsewhere"}
+            with (
+                self.subTest(create=create),
+                patch.object(
+                    intel, "_find_token", side_effect=[None, 11] if create else [11]
+                ),
+                patch.object(
+                    intel.management, "call_api", return_value=changed
+                ) as read,
+                patch.object(intel.management, "single_action") as action,
+                self.assertRaises(intel.management.Conflict),
+            ):
+                intel.test_key(ACTOR, CHOICE)
+            action.assert_called_once()
+            self.assertEqual(
+                action.call_args.args[3]["action"], "create" if create else "edit"
+            )
+            self.assertEqual(len(read.call_args_list), 1 if create else 2)
+            self.assertTrue(
+                all(c.args[2] == "/api/token/11" for c in read.call_args_list)
+            )
 
     def test_member_generation_uses_own_key_without_admin_channel_suffix(self):
         for endpoint, response in (
@@ -441,7 +497,7 @@ class IntelligenceTest(unittest.TestCase):
             patch.object(
                 intel.management,
                 "call_api",
-                side_effect=[token(), token(), {"key": RAW_KEY}],
+                side_effect=[token(), {"key": RAW_KEY}],
             ) as api,
             patch.object(intel.management, "single_action") as write,
         ):
@@ -479,7 +535,7 @@ class IntelligenceTest(unittest.TestCase):
                 patch.object(
                     intel.management,
                     "call_api",
-                    side_effect=[token(), token(), {"key": value}],
+                    side_effect=[token(), {"key": value}],
                 ),
                 patch.object(intel.management, "single_action") as write,
             ):
