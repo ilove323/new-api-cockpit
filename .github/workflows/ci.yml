@@ -204,13 +204,11 @@ jobs:
       - name: Verify actual activation, isolated drafts and explicit save
         run: |
           test -x "$VSCODE_EXECUTABLE_PATH"
-          # The extracted editor's sandbox helper is not installed setuid.
-          # Reuse the runner's trusted Chrome helper if user namespaces are restricted.
-          if ! unshare --user true 2>/dev/null; then
-            helper=/opt/google/chrome/chrome-sandbox
-            test "$(stat -c '%u:%a' "$helper")" = '0:4755'
-            ln -sfn "$helper" "$(dirname "$VSCODE_EXECUTABLE_PATH")/chrome-sandbox"
-          fi
+          # Electron checks the helper beside the editor, not whether a shell
+          # can start a new user namespace. Only use the runner's installed one.
+          helper=/opt/google/chrome/chrome-sandbox
+          test "$(stat -c '%u:%a' "$helper")" = '0:4755'
+          ln -sfn "$helper" "$(dirname "$VSCODE_EXECUTABLE_PATH")/chrome-sandbox"
           xvfb-run -a npm --prefix vsix run test:host
       - run: npm run --prefix vsix package
       - run: node vsix/scripts/export-download.cjs
