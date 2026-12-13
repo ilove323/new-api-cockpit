@@ -57,7 +57,8 @@ jobs:
       - run: python -m build
 
   browser:
-    runs-on: ubuntu-latest
+    # Playwright 1.60 ships its headless Chromium for Ubuntu 24.04, not 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -171,7 +172,7 @@ jobs:
           docker rm -f -v cockpit-source-grants || true
 
   vsix:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -203,6 +204,13 @@ jobs:
       - name: Verify actual activation, isolated drafts and explicit save
         run: |
           test -x "$VSCODE_EXECUTABLE_PATH"
+          # The extracted editor's sandbox helper is not installed setuid.
+          # Reuse the runner's trusted Chrome helper if user namespaces are restricted.
+          if ! unshare --user true 2>/dev/null; then
+            helper=/opt/google/chrome/chrome-sandbox
+            test "$(stat -c '%u:%a' "$helper")" = '0:4755'
+            ln -sfn "$helper" "$(dirname "$VSCODE_EXECUTABLE_PATH")/chrome-sandbox"
+          fi
           xvfb-run -a npm --prefix vsix run test:host
       - run: npm run --prefix vsix package
       - run: node vsix/scripts/export-download.cjs
