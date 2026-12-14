@@ -715,6 +715,31 @@ def extract_drawing(text):
     raise IntelligenceError("未能从模型输出中提取完整 SVG；可切换源码查看原始输出。")
 
 
+def _response_suffix(prefix, snapshot):
+    """Accept a completed Responses message once, never stitch unrelated SVGs.
+
+    Some relays send a whitespace delta before the first reasoning item and
+    omit it from the terminal snapshot. Preserve the original streamed text.
+    """
+    if snapshot.startswith(prefix):
+        return snapshot[len(prefix) :]
+    visible, final = prefix.lstrip(), snapshot.lstrip()
+    if final.startswith(visible):
+        return final[len(visible) :]
+    if final.rstrip() == visible.rstrip():
+        return ""
+    # Commentary, code fences or the line ending convention can differ.
+    # Both versions must independently contain the very same drawing.
+    try:
+        a, _ = extract_drawing(prefix)
+        b, _ = extract_drawing(snapshot)
+        if a.replace("\r\n", "\n") == b.replace("\r\n", "\n"):
+            return ""
+    except IntelligenceError:
+        pass
+    return None
+
+
 def _artifact(text, reason, oversized):
     html = svg = None
     warning = ""
@@ -818,6 +843,7 @@ def run_events(identity, credential, body):
         meter.started = time.monotonic()
         parts, size, oversized, stop_reason = [], 0, False, None
         artifact = None
+        conflicting_snapshot = False
         events = stream_upstream(
             path,
             channel_key,
@@ -831,10 +857,19 @@ def run_events(identity, credential, body):
         try:
             with closing(events):
                 for event in events:
-                    if event["type"] == "text":
+                    if event["type"] in ("text", "snapshot"):
                         if oversized:
                             continue
-                        encoded = event["text"].encode()
+                        value = event["text"]
+                        if event["type"] == "snapshot":
+                            value = _response_suffix("".join(parts), value)
+                            if value is None:
+                                conflicting_snapshot = True
+                                continue
+                            if not value:
+                                continue
+                            meter.last_text_ms = meter.finished_ms or meter.elapsed()
+                        encoded = value.encode()
                         room = MAX_HTML_BYTES - size
                         oversized = len(encoded) > room
                         text = encoded[:room].decode("utf-8", errors="ignore")
@@ -844,6 +879,13 @@ def run_events(identity, credential, body):
                             yield {"type": "text", "text": text}
                     elif event["type"] in ("terminal", "finish"):
                         stop_reason = event["reason"]
+                        if conflicting_snapshot:
+                            if event["type"] == "finish":
+                                raise GenerationError(
+                                    "流式正文和最终回复不一致，已保留收到的源码。",
+                                    code="RESPONSE_MISMATCH",
+                                )
+                            continue
                         if event["type"] == "terminal":
                             artifact = _artifact("".join(parts), stop_reason, oversized)
                             if artifact["html"]:

@@ -326,7 +326,7 @@ class ResponseAccounting(unittest.TestCase):
     def test_responses_recognizes_reasoning_items_and_recovers_only_the_missing_suffix(
         self,
     ):
-        for prefix in ("\n", SVG[:8], SVG):
+        for prefix in ("\n", SVG[:8], SVG, "\n" + SVG, "\n" + SVG[:8], SVG + "\r\n"):
             wire = (
                 sse({"type": "response.output_text.delta", "delta": prefix})
                 + sse(
@@ -358,6 +358,23 @@ class ResponseAccounting(unittest.TestCase):
             self.assertEqual(result["source"].strip(), SVG)
             self.assertEqual(result["svg"], SVG)
             self.assertEqual(len(calls), 1)
+        # A real compatibility pattern: one blank delta, private reasoning,
+        # then the drawing. The completed response has no blank placeholder.
+        wire = (
+            sse({"type": "response.output_text.delta", "delta": "\n"})
+            + sse({"type": "response.output_item.added", "item": {"type": "reasoning"}})
+            + sse({"type": "response.output_text.delta", "delta": SVG})
+            + sse({"type": "response.completed", "response": responses()})
+        )
+        with gateway(streamed(wire)):
+            events = list(
+                intel.run_events(
+                    ACTOR, "fixture-pat", {"model": LUNA, "protocol": "responses"}
+                )
+            )
+            self.assertNotIn("snapshot", [e["type"] for e in events])
+            self.assertEqual(events[-1]["result"]["source"], "\n" + SVG)
+            self.assertTrue(events[-1]["result"]["complete"])
         mismatch = sse(
             {"type": "response.output_text.delta", "delta": "<svg>unrelated"}
         ) + sse({"type": "response.completed", "response": responses()})

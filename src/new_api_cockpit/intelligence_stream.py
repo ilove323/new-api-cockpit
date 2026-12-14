@@ -1,6 +1,5 @@
 """Strict incremental drawing decoder. Never retain reasoning or arbitrary errors."""
 
-import hashlib
 import json
 import re
 import time
@@ -223,8 +222,6 @@ class DrawingStream:
         self.active = None
         self.blocks = 0
         self.has_text = False
-        self.text_digest = hashlib.sha256() if endpoint == "responses" else None
-        self.text_length = 0
         self.thinking = False
         self.event_name = ""
 
@@ -341,10 +338,9 @@ class DrawingStream:
         if not isinstance(value, str):
             raise ValueError("Invalid text delta")
         if value:
-            raw = value.encode("utf-8")
-            if self.text_digest is not None:
-                self.text_digest.update(raw)
-                self.text_length += len(value)
+            value.encode(
+                "utf-8"
+            )  # reject unpaired surrogate escapes inside the decoder
             # A gateway may open the assistant message with a newline before
             # silent reasoning. Keep source fidelity without starting the
             # shorter post-output timer or counting blank pings as progress.
@@ -427,22 +423,12 @@ class DrawingStream:
                 self.reason = "refusal"
             self.meter.usage(response.get("usage"))
             if text:
-                # A few compatible gateways only stream a prefix. As in chat,
-                # append the missing suffix once, never a second full drawing.
-                # Compare a digest instead of retaining an unbounded transcript.
-                prefix = text[: self.text_length]
-                if (
-                    hashlib.sha256(prefix.encode()).digest()
-                    == self.text_digest.digest()
-                ):
-                    yield from self._text(text[self.text_length :])
-                elif not self.has_text:
+                if not self.has_text:
                     yield from self._text(text)
                 else:
-                    raise GenerationError(
-                        "流式正文和最终回复不一致，已保留收到的源码。",
-                        code="RESPONSE_MISMATCH",
-                    )
+                    # Internal only: reconcile against the bounded source in
+                    # the consumer, without a second transcript in this reader.
+                    yield {"type": "snapshot", "text": text}
             self.done = True
 
     def _anthropic(self, value):
