@@ -15,6 +15,8 @@ services:
     image: postgres:16-alpine@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36
     restart: unless-stopped
     environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_DB: ${SOURCE_DB:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing postgres password}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       TZ: ${TZ:?missing timezone}
@@ -28,7 +30,7 @@ services:
     shm_size: 256m
     stop_grace_period: 90s
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d postgres']
       interval: 5s
       timeout: 4s
       retries: 20
@@ -71,7 +73,7 @@ services:
     env_file:
       - {path: ./config/new-api.env, format: raw}
     environment:
-      SQL_DSN: postgresql://newapi_owner:${SOURCE_DB_AUTH:?missing source password}@postgres:5432/new_api?sslmode=disable
+      SQL_DSN: postgresql://${SOURCE_USER:-newapi_owner}:${SOURCE_DB_AUTH:?missing source password}@postgres:5432/${SOURCE_DB:-new_api}?sslmode=disable
       REDIS_CONN_STRING: redis://:${REDIS_AUTH:?missing redis password}@redis:6379/0
       SESSION_SECRET: ${SESSION_SECRET:?missing session secret}
       CRYPTO_SECRET: ${CRYPTO_SECRET:?missing crypto secret}

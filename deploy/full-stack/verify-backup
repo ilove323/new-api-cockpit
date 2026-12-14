@@ -31,11 +31,13 @@ for _ in {1..90}; do
 done
 step=roles
 docker exec -i "$container" psql -XqU "$admin" -d postgres -v ON_ERROR_STOP=1 <private/roles.sql >"$tmp/roles" 2>&1
-for db in new_api new_api_cockpit; do
-    if [[ $db == new_api_cockpit && ! -f database/$db.dump ]]; then continue; fi
+mapfile -t databases < databases
+(( ${#databases[@]} == 1 || ${#databases[@]} == 2 ))
+for db in "${databases[@]}"; do
+    [[ $db =~ ^[A-Za-z_][A-Za-z0-9_-]{0,62}$ ]] || exit 1
     step=$db
     docker exec -i "$container" pg_restore -U "$admin" --exit-on-error --create -d postgres <"database/$db.dump" >"$tmp/restore" 2>&1
-    if [[ $db == new_api ]]; then
+    if [[ $db == "${databases[0]}" ]]; then
         sql='select (select count(*) from users), (select count(*) from tokens), (select count(*) from logs), (select count(*) from channels)'
         label='用户/令牌/日志/渠道'
     else

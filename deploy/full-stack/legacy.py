@@ -113,9 +113,16 @@ def pin(ref, image):
     return f"{tag}@{digest}"
 
 
-def inventory(src, oldroot, require_stopped):
-    config, containers, images = src
+def inventory(src, oldroot, require_stopped, paired=None):
+    config, containers, images, cockpit = src
     services = config["services"]
+    if paired:
+        require(
+            set(services) == set(BASE)
+            and set(cockpit["services"]) == set((*POOLS, "image-studio-receipts")),
+            "两套 Compose 的服务组成与标准拓扑不一致。",
+        )
+        services = {**services, **cockpit["services"]}
     project = config["name"]
     require(re.fullmatch("[a-z0-9][a-z0-9_-]*", project), "项目名无效。")
     require(
@@ -128,9 +135,12 @@ def inventory(src, oldroot, require_stopped):
         original = c["Config"]
         labels = original["Labels"]
         name = labels["com.docker.compose.service"]
+        separate = paired and name not in BASE
         require(
-            labels["com.docker.compose.project"] == project
-            and labels["com.docker.compose.project.working_dir"] == oldroot
+            labels["com.docker.compose.project"]
+            == (cockpit["name"] if separate else project)
+            and labels["com.docker.compose.project.working_dir"]
+            == (paired["root"] if separate else oldroot)
             and name not in env
             and c["Image"] == i["Id"],
             "容器与当前项目、路径或镜像不一致。",
@@ -141,11 +151,42 @@ def inventory(src, oldroot, require_stopped):
             all(active.get(k) == v for k, v in env[name].items()),
             "运行中的环境与 Compose 有差异，请先核对未应用配置。",
         )
-        if require_stopped and name in POOLS:
-            require(not c["State"]["Running"], "请先停旧版三个写入进程。")
+        if require_stopped and (name in POOLS or (paired and name == "new-api")):
+            require(not c["State"]["Running"], "请先停止对应站点的旧版写入进程。")
         if name in BASE:
-            pins[name] = pin(original["Image"], i)
+            ref = original["Image"]
+            if paired and name in ("redis", "new-api"):
+                tag, _, digest = ref.partition("@")
+                repo = tag.rsplit(":", 1)[0] if ":" in tag.rsplit("/", 1)[-1] else tag
+                version = paired[name]
+                require(
+                    re.fullmatch(
+                        r"v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][a-zA-Z0-9]+)*", version
+                    ),
+                    "无法确定实际网关或缓存版本。",
+                )
+                ref = f"{repo}:{version}" + (f"@{digest}" if digest else "")
+            pins[name] = pin(ref, i)
         mounts = {m["Destination"]: m["Source"] for m in c["Mounts"]}
+        if paired:
+            if name == "postgres":
+                require(
+                    "/var/lib/postgresql/data" in mounts
+                    and active.get("PGDATA") == "/var/lib/postgresql/data",
+                    "需先核对实际 PostgreSQL 持久数据目录。",
+                )
+            if name in ("chat", "new-api"):
+                expected = "/app/data/chat" if name == "chat" else "/data"
+                require(
+                    mounts.get(expected)
+                    == (
+                        paired["root"] + "/data/chat"
+                        if name == "chat"
+                        else oldroot + "/data"
+                    ),
+                    "旧站文件目录不符合合并条件。",
+                )
+            continue
         if name in (*BASE, "chat", "image-studio-receipts"):
             expected = {
                 "chat": "/app/data/chat",
@@ -318,12 +359,151 @@ def configuration(env, subnet, mode):
     return gateway, shared, keys, old_keys, namespace
 
 
+def _db_parts(url):
+    parts = urlsplit(url)
+    require(
+        parts.scheme in ("postgresql", "postgres")
+        and parts.hostname == "postgres"
+        and parts.port in (None, 5432)
+        and parts.query in ("", "sslmode=disable")
+        and not parts.fragment
+        and parts.username
+        and parts.password,
+        "仅能自动合并同一 PostgreSQL 服务上的标准连接；有其他连接选项请人工核对。",
+    )
+    return unquote(parts.username), unquote(parts.password), unquote(parts.path[1:])
+
+
+def paired_config(env, entry, *, accepted, prepared=None):
+    """Normalize the old official gateway and a separate Cockpit project.
+
+    Never create an account, derive a password from host names, or substitute
+    defaults for an existing database. Normalize client URI syntax, not data.
+    """
+    import secrets
+
+    pg = env["postgres"]
+    gateway = env["new-api"].copy()
+    app, legacy, ns, web = old_app(env)
+    source_user, source_password, source = _db_parts(gateway.pop("SQL_DSN"))
+    monitor_user, monitor_password, monitor = _db_parts(web["MONITOR_DATABASE_URL"])
+    admin = pg.get("POSTGRES_USER", "postgres")
+    require(
+        source == app.pop("SOURCE_DB") == pg["POSTGRES_DB"]
+        and source != monitor
+        and app.pop("SOURCE_HOST") == "postgres"
+        and str(app.pop("SOURCE_PORT")) == "5432"
+        and app.pop("GATEWAY_URL").rstrip("/") == "http://new-api:3000",
+        "网关和旧 Cockpit 的库名或内部地址不匹配。",
+    )
+    names = dict(
+        POSTGRES_USER=admin,
+        SOURCE_USER=source_user,
+        SOURCE_DB=source,
+        READER_USER=app.pop("READER_USER"),
+        MONITOR_USER=monitor_user,
+        MONITOR_DB=monitor,
+    )
+    require(
+        all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", n) for n in names.values())
+        and names["READER_USER"] not in (admin, source_user, monitor_user)
+        and monitor_user not in (admin, source_user),
+        "请核对源库、监控库与角色名称。",
+    )
+    keys = dict(
+        **names,
+        POSTGRES_PASSWORD=pg["POSTGRES_PASSWORD"],
+        READER_DB_PASSWORD=web["PGPASSWORD"],
+        MONITOR_DB_PASSWORD=monitor_password,
+    )
+    if source_user == admin:
+        require(
+            keys["POSTGRES_PASSWORD"] == source_password,
+            "旧网关的数据库凭据与初始化参数不一致。",
+        )
+    else:
+        keys["SOURCE_DB_PASSWORD"] = source_password
+    redis = urlsplit(gateway.pop("REDIS_CONN_STRING"))
+    require(
+        redis.hostname == "redis"
+        and redis.scheme == "redis"
+        and redis.port in (None, 6379)
+        and redis.username in (None, "", "default")
+        and redis.path in ("", "/", "/0")
+        and not redis.query
+        and not redis.fragment,
+        "原缓存使用了其他数据库、主机或认证形式。",
+    )
+
+    def stable(field):
+        if prepared is not None:
+            return prepared[field]
+        return secrets.token_hex(32)
+
+    keys["REDIS_PASSWORD"] = (
+        unquote(redis.password) if redis.password else stable("REDIS_PASSWORD")
+    )
+    session = gateway.pop("SESSION_SECRET", "")
+    crypto = gateway.pop("CRYPTO_SECRET", "")
+    require(
+        session or accepted,
+        "旧网关没有固定 SESSION_SECRET。重建后需重新登录，确认后加 --accept-session-reset。",
+    )
+    keys["SESSION_SECRET"] = session or stable("SESSION_SECRET")
+    # In rc.52 CRYPTO_SECRET defaults to the *effective* SESSION_SECRET.
+    keys["CRYPTO_SECRET"] = crypto or session or stable("CRYPTO_SECRET")
+    require(all(keys.values()), "缺少旧站必要凭据。")
+    old_secure = app.pop("SESSION_COOKIE_SECURE")
+    tz = app.pop("TZ")
+    require(gateway.get("TZ", tz) == tz, "两套服务的时区配置冲突。")
+    gateway["TZ"] = tz
+    tls = entry["mode"] in ("redirect", "https")
+    require(
+        "COCKPIT_COOKIE_SECURE" not in web or old_secure.lower() == str(tls).lower(),
+        "旧 Cockpit Cookie 策略与新入口冲突。",
+    )
+    require(not gateway.get("TRUSTED_PROXIES"), "原网关另有代理信任设置，不自动覆盖。")
+    if tls:
+        require(
+            gateway.get("SESSION_COOKIE_TRUSTED_URL", entry["origin"]).rstrip("/")
+            == entry["origin"],
+            "原网关登录地址与计划入口不同。",
+        )
+        gateway["SESSION_COOKIE_TRUSTED_URL"] = entry["origin"]
+    require(
+        gateway.get("SESSION_COOKIE_SECURE", str(tls).lower()) == str(tls).lower(),
+        "原 Cookie 策略与新入口冲突。",
+    )
+    gateway.update(
+        SESSION_COOKIE_SECURE=str(tls).lower(),
+        TRUSTED_PROXIES=entry["address"] + "/32,127.0.0.1/32",
+    )
+    return gateway, app, keys, legacy, ns
+
+
 def stage(command, oldroot, mode, db):
     src = json.load(sys.stdin)
-    project, env, pins = inventory(src, oldroot, command == "capture")
-    gateway, app, keys, legacy, namespace = configuration(
-        env, src[0]["networks"]["backend"]["ipam"]["config"][0]["subnet"], mode
+    paired = (
+        json.loads(read(BATCH / "pair.json"))
+        if (BATCH / "pair.json").exists()
+        else None
     )
+    project, env, pins = inventory(src, oldroot, command == "capture", paired)
+    if not paired:
+        gateway, app, keys, legacy, namespace = configuration(
+            env, src[0]["networks"]["backend"]["ipam"]["config"][0]["subnet"], mode
+        )
+    else:
+        prepared = None
+        if command == "capture":
+            prepared = dict(
+                line.split("=", 1)
+                for line in read(ROOT / "config/secrets.env").decode().splitlines()
+            )
+        entry = {"mode": mode, "origin": paired["origin"], "address": paired["address"]}
+        gateway, app, keys, legacy, namespace = paired_config(
+            env, entry, accepted=paired["accept"], prepared=prepared
+        )
     chat = read(FILES / "chat-capabilities.json")
     image = read(FILES / "image-studio-capabilities.json")
     models = {
@@ -356,7 +536,8 @@ def stage(command, oldroot, mode, db):
     Fernet(master.encode())
     require(current == keys, "旧站关键密码或新站暂存密钥发生变化。")
     material = json.dumps(
-        [project, db, env, pins, chat.decode(), image.decode()], sort_keys=True
+        [project, db, env, pins, chat.decode(), image.decode(), keys, paired],
+        sort_keys=True,
     ).encode()
     fingerprint = hmac.new(master.encode(), material, hashlib.sha256).hexdigest()
     if command == "prepare":
@@ -441,9 +622,17 @@ def external():
         and all(not c["State"]["Running"] for c in containers),
         "请先停止外接站的应用池。",
     )
-    web = old["statistics"]
+    return external_files(*old_app(old))
+
+
+def old_app(old):
+    web = old["statistics"].copy()
     image = old["image-studio"]
     chat = old.get("chat", web)
+    # Match the effective defaults used by pre-configuration deployments.
+    web.setdefault("NEW_API_INTERNAL_URL", "http://new-api:3000")
+    web.setdefault("PGPORT", "5432")
+    require(web["NEW_API_INTERNAL_URL"] and web["PGPORT"], "旧网关连接不完整。")
     require(
         web.get("PGPASSWORD")
         and web.get("MONITOR_DATABASE_URL")
@@ -502,6 +691,10 @@ def external():
         ),
     ):
         app.update({k: env[k] for k in opts if env.get(k)})
+    return app, legacy, ns, web
+
+
+def external_files(app, legacy, ns, web):
     cfg = ROOT / "config"
     secrets = dict(
         line.split("=", 1) for line in read(cfg / "secrets.env").decode().splitlines()

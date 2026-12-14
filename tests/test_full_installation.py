@@ -98,6 +98,84 @@ class UpgradeTest(unittest.TestCase):
     def run_config(self, env=None, mode="redirect"):
         return legacy.configuration(env or self.old, "172.28.241.0/24", mode)
 
+    def paired(self):
+        env = self.old
+        pg = env["postgres"]
+        pg.update(POSTGRES_DB="new-api", POSTGRES_USER="legacy_owner")
+        gateway = env["new-api"]
+        gateway.pop("TRUSTED_PROXIES")
+        gateway.pop("CRYPTO_SECRET")
+        gateway["SQL_DSN"] = (
+            gateway["SQL_DSN"]
+            .replace("newapi_owner:", "legacy_owner:")
+            .replace("/new_api?", "/new-api?")
+            .replace("postgresql:", "postgres:")
+        )
+        gateway["REDIS_CONN_STRING"] = "redis://redis"
+        for role in ("statistics", "chat", "image-studio"):
+            pool = env[role]
+            pool.pop("NEW_API_INTERNAL_URL")
+            pool.update(CHAT_ENABLED="false", PGDATABASE="new-api")
+            pool["MONITOR_DATABASE_URL"] = pool["MONITOR_DATABASE_URL"].replace(
+                "new_api_cockpit?", "legacy_stats?"
+            )
+        return dict(
+            mode="redirect", address="192.168.26.3", origin="https://gateway.invalid"
+        )
+
+    def test_paired_legacy_database_names_and_previous_effective_secrets(self):
+        entry = self.paired()
+        before = deepcopy(self.old)
+        gateway, app, keys, old, ns = legacy.paired_config(
+            self.old, entry, accepted=False
+        )
+        self.assertEqual(self.old, before)
+        self.assertEqual(keys["SOURCE_DB"], "new-api")
+        self.assertEqual(keys["MONITOR_DB"], "legacy_stats")
+        self.assertEqual(keys["SOURCE_USER"], keys["POSTGRES_USER"])
+        self.assertNotIn("SOURCE_DB_PASSWORD", keys)
+        self.assertEqual(keys["CRYPTO_SECRET"], self.old["new-api"]["SESSION_SECRET"])
+        self.assertEqual(
+            keys["MONITOR_DB_PASSWORD"], self.old["postgres"]["POSTGRES_PASSWORD"]
+        )
+        self.assertTrue(keys["REDIS_PASSWORD"])
+        self.assertEqual(set(old), set(legacy.OLD_KEYS))
+        self.assertEqual(ns, "cockpit:image-receipts:v1")
+        self.assertEqual(gateway["CRITICAL_RATE_LIMIT"], "31")
+        self.assertEqual(gateway["TRUSTED_PROXIES"], "192.168.26.3/32,127.0.0.1/32")
+        self.assertFalse(set(keys) & (set(app) | set(gateway)))
+
+    def test_paired_missing_session_requires_ack_and_reuses_prepared_values(self):
+        entry = self.paired()
+        self.old["new-api"].pop("SESSION_SECRET")
+        with self.assertRaisesRegex(legacy.Stop, "accept-session-reset"):
+            legacy.paired_config(self.old, entry, accepted=False)
+        initial = legacy.paired_config(self.old, entry, accepted=True)
+        keys = initial[2]
+        self.assertEqual(
+            len(
+                {keys[k] for k in ("SESSION_SECRET", "CRYPTO_SECRET", "REDIS_PASSWORD")}
+            ),
+            3,
+        )
+        self.assertEqual(
+            initial, legacy.paired_config(self.old, entry, accepted=True, prepared=keys)
+        )
+
+    def test_paired_does_not_retarget_a_different_database_or_elevate_reader(self):
+        entry = self.paired()
+        for role, field, value in (
+            ("statistics", "PGDATABASE", "other_db"),
+            ("statistics", "PGUSER", "legacy_owner"),
+            ("statistics", "COCKPIT_COOKIE_SECURE", "false"),
+            ("postgres", "POSTGRES_PASSWORD", secrets.token_hex(8)),
+            ("new-api", "REDIS_CONN_STRING", "redis://redis/3"),
+        ):
+            bad = deepcopy(self.old)
+            bad[role][field] = value
+            with self.subTest(role=role, field=field), self.assertRaises(legacy.Stop):
+                legacy.paired_config(bad, entry, accepted=True)
+
     def test_preserve_live_limits_cookie_material_and_special_characters_without_cross_injection(
         self,
     ):

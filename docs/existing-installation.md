@@ -2,6 +2,8 @@
 
 适用场景：网关、数据库、缓存和入口已经在运行，**只增加一个 Cockpit 容器**。如果原来已有 Cockpit，先看[旧版独立接入实例](upgrading.md#旧版独立接入实例)，不能直接连接原监控库启动新程序。
 
+如果旧版 Cockpit 和网关是同机两个项目，想让新版统一管理 Nginx、数据库、缓存和数据目录，走[双项目合并](upgrading.md#同机两个旧项目合并)，不要重复接入。
+
 ## 1. 确认网络和账号
 
 - 现有 New API 使用 PostgreSQL，符合[兼容范围](compatibility.md)。不要改用 SQLite、MySQL 或 New API 的只读从库作为监控库。
