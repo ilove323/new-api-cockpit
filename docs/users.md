@@ -63,16 +63,9 @@ New API 的 `user_access_tokens` 保存哈希，Cockpit 监控库保存可还原
 
 ### 配置与保管
 
-网页池需要配置两个稳定值，所有网页副本一致；图片池和聊天池不接收 PAT 密钥：
+`config/secrets.env` 中的 `COCKPIT_MASTER_KEY` 是本站主密钥。只有 Web 工作池和离线迁移任务需要它。程序分别派生 PAT 和通知两把用途不同的密钥；源实例 UUID 和校验值保存在监控库 `cockpit_site_identity`。图片池与聊天池没有这把密钥。
 
-| 参数 | 用途 |
-|---|---|
-| `COCKPIT_PAT_SOURCE_INSTANCE_ID` | 标识此 New API 源实例的 UUID，迁移同一实例时保留 |
-| `COCKPIT_PAT_ENCRYPTION_KEY` | PAT 专用 Fernet 加密密钥，与通知密钥分开 |
-
-全量安装由首次配置脚本写入 `config/web.env`；接入已有系统时写入受保护的 `.env`。已有值不得因升级重新生成。
-首次缺失时可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成一次加密密钥，不填写 PAT 本身。
-监控库须完成 013、014 迁移。`cockpit_admin_pats` 虽保留历史表名，实际按源实例和用户 ID 统一存储所有托管 PAT，没有管理员专用库。
+旧站需要先用原实例 UUID 和旧密钥完成[离线交接](upgrading.md#旧版全量实例)。新机器恢复同一实例时，保留监控库与对应主密钥；不能直接换一把新密钥。监控库须完成 013、014 和 019 迁移。`cockpit_admin_pats` 虽保留历史表名，实际按源实例和用户 ID 统一存储所有托管 PAT，没有管理员专用库。
 
 密钥与监控库分开备份，源库签发回执随源库备份保留。密钥丢失不能从哈希恢复 PAT；不要删除密文或回执来强制重签。
 更换密钥前暂停相关操作和调度，完成受控重加密或恢复既有密文并验证后再恢复服务。
@@ -81,7 +74,7 @@ New API 的 `user_access_tokens` 保存哈希，Cockpit 监控库保存可还原
 ### 安装补建函数与最小权限
 
 在 New API PostgreSQL 数据库，由表所有者执行同版本 [source_pat_function.sql](../sql/source_pat_function.sql)，安装 v2 函数及 `cockpit_pat_issuances` 回执结构。
-已经安装 v2 的实例也须更新配套 SQL，不能只更新镜像；监控库迁移不会安装或授权源库函数。
+只有版本涉及源库接口变动或原授权不完整时才需补齐。v0.5.3 至 v0.6.0 不改变源库授权；监控库迁移不会安装或授权源库函数。
 
 查询角色只需原有业务读取权限、PAT 四个验证字段的 SELECT，以及函数 EXECUTE：
 
@@ -113,12 +106,12 @@ TO cockpit_reader;
 | 无法解密 / PAT 配置不完整 | 检查原 UUID、密钥和备份，不回退另一种凭据 |
 | 函数缺失、未授权或达到 20 把上限 | 按部署授权或清理上游无用凭据后再核对，不绕过限制 |
 
-两个 PAT 配置项均为空，且请求未提供新版 PAT 时才保留旧 `users.access_token` 兼容路径；其有效性仍由 New API 的退役策略决定。
+全量及独立安装都要求有效的主密钥，不通过清空配置改用旧凭据。
 
 ### 登记新版管理员 PAT
 
 这是显式选用已有合法 PAT 的可选兼容入口，不是自动补建的前置步骤。
-在网页池交互终端执行 `python -m new_api_cockpit.admin_pat bind <管理员ID>`，Compose 可加 `docker compose exec statistics` 前缀；仅在隐藏输入提示符输入 PAT，不放命令参数或管道。
+在网页池交互终端执行 `python -m new_api_cockpit.admin_pat bind <管理员ID>`，Compose 可加 `./ctl compose exec --user 10002:10002 cockpit` 前缀；仅在隐藏输入提示符输入 PAT，不放命令参数或管道。
 登记凭据仍按其原权限使用，不自动补齐 scope。`python -m new_api_cockpit.admin_pat unbind <管理员ID>` 只移除本地登记，不撤销上游令牌；不要用它删除托管记录来强制重签。
 
 ## 批量改 KEY 分组

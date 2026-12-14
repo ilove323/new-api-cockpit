@@ -20,7 +20,7 @@
 
 普通用户允许访问辅助工具、登录后的插件下载、模型使用、智力测试、生图工作站及其 `/cockpit/api/manual/`、`/cockpit/api/intelligence/`、`/cockpit/api/image-studio/` 接口，以及会话接口和自动选择落地页的 `/cockpit`。模型使用仅查询本人令牌，智力测试仅创建或配置本人专用测试 KEY，生图工作站使用本人有生图权限的 KEY，不限定分组名称。其余路由默认要求 `role >= 10`，不是只隐藏菜单。所有访问都要求启用账号；新增管理接口不会自动继承普通用户权限。
 
-New API 的 `user_sessions` 属于上游自身结构。Cockpit 登录不新增会话表、不读写 New API Redis、不共享 SESSION_SECRET，不读取密码哈希。生图工作站的独立 Redis 只保存短期派发回执，与登录无关。
+New API 的 `user_sessions` 属于上游自身结构。Cockpit 登录不新增会话表、不读写 New API Redis、不共享 SESSION_SECRET，不读取密码哈希。生图派发回执保存在监控库，与登录无关。
 访问 JWT 只短暂出现在内存和 HttpOnly Cookie；密码、验证码、JWT、PAT 明文不进入 URL、localStorage、sessionStorage、日志或监控库。统一用户 PAT 保管仅在监控库保存绑定所属用户的密文，见[用户 PAT](users.md#使用所属用户-pat)。
 官方同步事件只包含会话 ID 和事件元信息，不包含令牌。
 

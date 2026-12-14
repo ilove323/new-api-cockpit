@@ -21,12 +21,11 @@
 
 [VS Code 账户与 KEY 插件](vsix/README.md) 随镜像提供，可从“文档 → 辅助工具”直接下载：使用本人用户 API PAT 查看状态栏余额，在余额下方独立分区申请、复制、删除 KEY 和切换分组；选择 KEY 后可生成 Claude Code / Codex 配置草稿，自行编辑、手动保存才覆盖生效。KEY 按需加载并缓存，手动查询无时间间隔限制，每次修改前后各查一次，不需要另装 MCP 客户端，不调用模型。
 
-本项目需要已部署的 New API，目前支持 PostgreSQL 后端。应用用 Flask 编写，网页与图片请求使用独立容器，
-和 New API 共用 Docker 网络，通过同一 HTTPS 入口访问。
+支持已有 New API 接入和全新安装，数据库使用 PostgreSQL。全量站有五个容器：New API、PostgreSQL、New API 的 Redis、Cockpit 和 Nginx。Cockpit 在一个容器内分别处理网页、图片和聊天。
 
 ## 功能
 
-> AI 助手默认关闭，需配置聊天请求池后启用；具体功能与制品以所选 [Release](https://github.com/ilove323/new-api-cockpit/releases) 为准。
+> 新安装默认开启 AI 助手，升级保留原开关；具体功能与制品以所选 [Release](https://github.com/ilove323/new-api-cockpit/releases) 为准。
 
 页面通过侧边栏切换；“文档”下的模型使用、辅助工具、API 文档为三个平级入口：
 
@@ -34,9 +33,9 @@
 | --- | --- | --- |
 | 用量统计 | `/cockpit/statistics/` | 按用户、模型、令牌和分组筛选，查看 Token、消费排名、渠道用户消费占比和价格明细，按账本或筛选结果导出 Excel；从明细跳到相同时间段的 New API 日志 |
 | 渠道质量 | `/cockpit/quality/` | 查看性能健康和高频模型，比较渠道成功率、失败码、首字与总耗时分位数、平均输出 token/s 和费用，跳到对应日志 |
-| 智力测试 | `/cockpit/intelligence/` | 原题生成 SVG，可选协议、思考档位与输出上限；查看效果、Token、耗时和本次费用 |
+| 智力测试 | `/cockpit/intelligence/` | 创建鹈鹕骑自行车的 HTML/SVG 2D 动画，可选协议、思考档位与输出上限；看动画、源码、Token、耗时和本次费用 |
 | 生图工作站 | `/cockpit/image-studio` | 使用本人 KEY 中可用的生图模型创作图片，选区、文字和箭头指导修改，编辑标注并放大比较候选 |
-| AI 助手（默认关闭） | `/cockpit/chat/` | 本人 KEY 三协议聊天、附件读取与引用、文档和图片输出、按需联网、完整历史与自适应上下文、自动 Memory |
+| AI 助手 | `/cockpit/chat/` | 本人 KEY 三协议聊天、附件读取与引用、文档和图片输出、按需联网、完整历史与自适应上下文、自动 Memory |
 | 用户管理 | `/cockpit/users/` | 编辑资料、密码、用户组和状态；按组选择用户，预览后批量增减额度；设置每天、每周或每月执行的额度规则 |
 | 令牌管理 | `/cockpit/keys/` | 按用户查看 KEY，搜索、查看和复制令牌，修改分组、限额及状态，批量把 KEY 切换到其他分组 |
 | 操作记录 | `/cockpit/operations/` | 查看用户、KEY、配额和定时规则的操作，定位目标用户及逐条执行结果 |
@@ -87,7 +86,7 @@ Codex 使用 `config.toml + auth.json` 双文件配置，不再依赖模型 KEY 
 
 ## 部署
 
-默认使用 GitHub Release 的预构建镜像，不在服务器上编译应用：
+从 GitHub Release 下载安装包和预构建镜像，运行目录只留 `docker-compose.yml`、`cockpit.yml`、`ctl`、`config/`、`data/`、`backups/`。聊天和图片模型优先读取 New API 目录，缺少的协议或参数可在页面「模型设置」里补充。
 
 - **新服务器全量安装**：[发布镜像部署手册](docs/deployment.md)，下载同一 Release 的安装包和镜像，完成建库、账号、Nginx 与登录。
 - **已有 New API，只安装 Cockpit**：[已有系统接入](docs/existing-installation.md)，使用对应 Release 的 Compose 和环境示例，不替换现有数据库。
@@ -117,7 +116,7 @@ New API 与 Cockpit 的浏览器入口须同协议、同主机、同端口，账
 - 管理功能：[用户与令牌](docs/users.md) · [手工与定时配额](docs/quota.md) · [登录与会话](docs/authentication.md)
 - 程序接入：[交互式文档](docs/interactive-api.md) · [API 参考](docs/api.md)
 - 开发：[架构](docs/architecture.md) · [性能机制](docs/performance.md) · [界面规范](docs/ui.md) · [工作站源码维护](docs/image-studio-sources.md) · [贡献指南](CONTRIBUTING.md)
-- AI 助手：[使用、隔离与配置](docs/chat.md) · [开发说明](docs/chat-internals.md)（默认关闭，需单独配置聊天请求池）
+- AI 助手：[使用、隔离与配置](docs/chat.md) · [开发说明](docs/chat-internals.md)（随 Cockpit 启动，可按站点关闭）
 
 完整分类见[文档导航](docs/README.md)，版本差异见 [GitHub Releases](https://github.com/ilove323/new-api-cockpit/releases)。公共文档不记录具体服务器的部署状态。
 

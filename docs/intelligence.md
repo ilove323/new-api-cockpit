@@ -42,7 +42,7 @@ Anthropic 渠道优先用 Messages，其余优先 Chat；只有 Responses 可用
 
 ### 为自定义模型指定能力（可选）
 
-不需要改 New API。若渠道别名不在内置配置中，或服务商限制更低，可在网页服务的环境文件（全量安装为 `config/web.env`）中加入一行，按真实能力填写，重新创建 `statistics` 服务后生效。例如，别名 `team-model` 只允许 Chat 和 Responses 两种接口：
+不需要改 New API。若渠道别名不在内置配置中，或服务商限制更低，可在`config/cockpit.env`中加入一行，按真实能力填写，重新创建 `cockpit` 服务后生效。例如，别名 `team-model` 只允许 Chat 和 Responses 两种接口：
 
 ```dotenv
 COCKPIT_INTELLIGENCE_PROFILES='{"team-model":{"openai":{"limit":16384,"parameter":"max_tokens","efforts":["low","high"]},"responses":{"limit":32768,"efforts":["high","max"]}}}'
@@ -84,7 +84,7 @@ KEY 创建、配置沿用现有操作审计，完整 KEY、PAT 和生成内容�
 
 用量优先取匹配的消费日志，没有时用模型返回值。Claude 输出用量为累计值，不逐帧相加。只用 `X-Oneapi-Request-Id` 与本人的专用 KEY ID、名称、模型和消费类型匹配唯一日志，最多读两次。匹配不到不会拿最近一条消费或按单价估算；不另读密钥。网关记录的档位和收尾状态可用于核对，但不代表浏览器已渲染成功。
 
-智力测试和预览使用网页池的通用 `/cockpit/` 路由，沿用站点代理设置，不需要单独的 Nginx 配置。网页有 SSE 心跳；一次性 JSON 等模型结束才返回。应用时限和网关、提供商的时限彼此独立。见[统一入口配置](deployment.md#8-配置-nginx-统一入口)。
+智力测试和预览使用网页池的通用 `/cockpit/` 路由，沿用站点代理设置，不需要单独的 Nginx 配置。网页有 SSE 心跳；一次性 JSON 等模型结束才返回。应用时限和网关、提供商的时限彼此独立。见[统一入口配置](deployment.md#7-nginx-入口与换证)。
 
 ## HTML 动画与 SVG 预览
 

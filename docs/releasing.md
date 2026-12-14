@@ -14,7 +14,7 @@ GitHub Actions 需要 `packages:write` 和 `contents:write`。GHCR 包须设为 
 2. 通过 PR 合并到 `main` 并通过 CI，按下方 [Release Note 写作规范](#release-note-写作规范)编写正文草稿，在推送标签前完成。
 3. 创建与版本匹配的 `vX.Y.Z` 标签并推送标签；目前仅支持正式标签，不接受预发布后缀。
 4. `release.yml` 复用 CI，校验标签与版本后构建 AMD64/ARM64 镜像，推送 `ghcr.io/ilove323/new-api-cockpit:X.Y.Z`；保留 `latest` 供发现，部署固定精确版本或 digest。
-5. 工作流执行 `deploy/build_release_bundle.py`，生成全量安装包及独立校验文件，同时保留已有 New API 接入所用的散文件附件。
+5. 工作流执行 `deploy/build_release_bundle.py`，把构建返回的镜像摘要写入统一安装包，生成独立校验文件。新装、升级和已有系统接入使用同一个包。
 6. 工作流从已推送的镜像导出 VSIX 和校验清单，与安装包、`image-digest.txt` 一起上传 Release；提前创建 Release 时仅补充附件，不覆盖手写说明。人工核对最终正文、镜像和附件全部就绪后再部署；只创建 Release 页面不表示镜像和安装包已就绪。
 
 GitHub 的测试只在 Linux 上运行，不安装 VS Code，也不运行插件检查。涉及插件改动时，在开发机按[本地验收步骤](../CONTRIBUTING.md#开发环境)完成类型检查、单元测试和真实编辑器验收。发布镜像仍内置 VSIX，Release 附件从镜像直接导出。
@@ -36,27 +36,18 @@ Python 依赖使用 `requirements.txt`；前端构建由 `frontend/studio/packag
 
 ## 发布附件
 
-| 使用方式 | 附件 | 校验 |
-|---|---|---|
-| 新服务器全量安装 | `new-api-cockpit-vX.Y.Z-deploy.tar.gz` | 同名 `.tar.gz.sha256` |
-| 接入已有 New API | `compose.release.yml`、`default.env.example`、`nginx.conf.example`、`image-studio-capabilities.example.json`、`source_pat_function.sql` | `SHA256SUMS`，只覆盖这组散文件 |
-| VS Code 插件 | `new-api-cockpit-balance-A.B.C.vsix`、`vscode-extension.json` | 清单中的 SHA-256；安装包从发布镜像导出，不单独重建 |
-| 固定镜像 | `image-digest.txt` | 记录发布镜像的多架构索引 digest，可用于拉取和固定部署 |
+| 附件 | 内容 |
+| --- | --- |
+| `new-api-cockpit-vX.Y.Z-deploy.tar.gz`、`.tar.gz.sha256` | 安装、升级和外接系统共用的发布包及校验值 |
+| `new-api-cockpit-balance-A.B.C.vsix`、`vscode-extension.json` | 从发布镜像导出的 VS Code 插件，清单含版本、文件名、大小与 SHA-256 |
+| `image-digest.txt` | GHCR 多架构索引摘要 |
+| `SHA256SUMS` | 安装包、VSIX、客户端清单及镜像摘要文件的校验值 |
 
-完整安装包只包含 `install/` 下的公开部署文件：
+安装包 `install/` 内只有七个公开文件。全量实例只复制 `docker-compose.yml`、`cockpit.yml` 和 `ctl`。旧站交接用 `migrate` 和 `legacy.py`；还原演练用 `verify-backup`；已有代理可用 `nginx.conf.example`。实际初始化、授权、迁移 SQL 随应用镜像交付。`ctl package-check` 比较包版本、迁移和安装资源的内容摘要；缺失、错配均不得继续。
 
-- 不含 `build` 的七服务 Compose，三池共用同一 `COCKPIT_IMAGE`。
-- `release.env` 与 `release.json`：固定版本、标签和 GHCR 镜像。
-- 首次私有配置生成器、交互式管理员初始化器、建库/授权/PAT SQL。
-- HTTP 默认站和 Cockpit Nginx location、图片能力示例。
-- `migrations.txt`：由同一提交生成的监控迁移文件名清单；真正的迁移 SQL 随应用镜像分发。
+发布前按[开发指南](../CONTRIBUTING.md)用当前提交的构建结果验证实际服务、登录、聊天持久化和回退。正式发布后检查：
 
-安装包不包含应用源码、构建 override、`.env`、真实账号、密钥、数据或部署日志。部署密钥在目标服务器首次生成，不从构建环境打包带出。
-
-## 使用预构建镜像
-
-- **全量安装：** 按[发布镜像部署](deployment.md)选择正式版本，校验安装包，直接 `pull` / `up --no-build`。
-- **接入已有 New API：** 按[已有系统接入](existing-installation.md)下载和校验散文件，填写同版本 `IMAGE_TAG` 后拉取镜像。
-- **升级：** 保留原配置、密钥、instance ID 和数据，按[升级与回退](upgrading.md)核对差异；不自动清库或重建账号。
-
-`IMAGE_TAG=X.Y.Z` 用于已有系统接入模板；完整安装使用安装包生成的 `COCKPIT_IMAGE=ghcr.io/ilove323/new-api-cockpit:X.Y.Z`。两套模板和参数不混用。
+1. GitHub Release 不是草稿或预发布，标签指向验收通过的 main 提交。
+2. 从 GHCR 按摘要读取索引，至少包括 `linux/amd64` 与 `linux/arm64`，安装包内 `cockpit.yml` 和 `image-digest.txt` 记录同一摘要。
+3. 实际下载发行附件，核对 `sha256sum -c SHA256SUMS`，用发布镜像验证 `package-check`。VSIX 与镜像内文件一致。
+4. 对照[全量安装](deployment.md)、[已有系统接入](existing-installation.md)、[升级与回退](upgrading.md)抽查命令，不保留旧模板或多份版本真值。

@@ -1,6 +1,6 @@
 # AI 助手：多协议、联网、长期记忆与工作上下文
 
-本页描述当前源码；站点功能总开关 `CHAT_ENABLED` 默认关闭，启用后还须启动聊天请求池。
+新装站点默认启用 AI 助手。旧站升级保留原来的 `CHAT_ENABLED` 开关，聊天进程由 Cockpit 容器管理。
 上传上限为 50 MiB（界面显示 50 MB），通过发送按钮旁的“上传附件”选择文件，或拖入输入区；空页面会自动新建聊天。升级时须同时更新应用和 Nginx 请求体上限。
 公共文档不代表任意站点的部署状态。**部署和健康检查不等于真实渠道生成/计费已联调**，真实渠道、能力和搜索服务需按站点单独验证。
 页面 `/cockpit/chat/`，个人设置 `/cockpit/chat/settings/`。只使用当前账号自己已有的 KEY，不创建 KEY、不换组、不改额度。
@@ -148,46 +148,24 @@ Skill 是单文件提示模板，在个人设置中维护模板库，通过管�
 
 ## 配置与可选请求池
 
-聊天使用同一个应用镜像、独立 `COCKPIT_PROCESS_ROLE=chat` 池，默认端口 8093；不运行迁移、余额或配额定时器。
-以下 profile 说明用于[接入已有 New API](existing-installation.md)；[全量部署](deployment.md)使用独立的七服务 Compose，默认已启用聊天池，不需要再合并这套配置。
-Compose 的 chat 是可选 profile，原有默认启动不受影响。聊天池通过环境白名单只接收 New API 内部地址和聊天配置，不继承 `.env` 中的数据库或通知凭据。
-
-在 Compose 所在目录准备仅供此实例使用的本地 POSIX 目录，禁止 NAS/NFS、共享多主机副本或软链接：
+`config/cockpit.env` 中 `CHAT_ENABLED=true` 会随应用启动聊天池。要停用，改成 `false`，待本轮结束后执行：
 
 ```bash
-mkdir -p ./data/chat
-sudo chown 10001:10001 ./data/chat
-chmod 700 ./data/chat
+./ctl compose up -d --no-deps --no-build --pull never --wait cockpit
+./ctl check
 ```
 
-设置 `CHAT_ENABLED=true`、稳定唯一的 `CHAT_INSTANCE_ID`（如 `site-a`）及 `CHAT_DATA_DIR=/app/data/chat`。
-chat 服务 bind mount `./data/chat:/app/data/chat`，源目录缺失应拒绝启动，不回退 `/tmp` 或 chmod777。
-Nginx 将 `/cockpit/api/chat/` 转到 chat 池，响应缓冲由站点统一关闭；页面/静态资源仍走 web，不公开 data 静态目录。
-上传路径的 `client_max_body_size` 使用 `51264k`，容纳 50 MiB 文件与 multipart 头；不要放大所有 API、Skill、工具输出或上下文限制。
-选择包含聊天组件的 Release，准备数据与配置后执行 `docker compose --profile chat pull`，再执行 `docker compose --profile chat up -d --no-build --pull never`。旧发布镜像不能通过添加 profile 获得新功能；源码构建另见[源码部署](deployment-source.md)。
+聊天 API 经同源入口转到 8093。数据存储于 `data/chat`，仅 UID 10001 可读写，不另建聊天数据库。实例目录由 `storage.json` 确认，空目录首次启动只初始化一次；发现多个候选或错误标记时停止该池。不要手工重命名、删除已有目录或改为临时文件系统。
 
 ### 模型能力
 
-能力文件仅能确认本人 KEY 目录内模型，不能添加 KEY 本无权限的模型。v1 配置兼容原 64 KiB 上限；v2 显式设置协议、输出上限、推理参数和压缩能力，输入最多 2 MiB。
-示例 ID 是虚构占位值，必须替换并先确认渠道实际兼容：
+选择本人 KEY 后打开「模型设置」。先从 New API 读取当前 KEY 可用的模型和协议。若缺少相关信息，选实际使用的 Chat Completions、Responses 或 Anthropic Messages，再按渠道支持情况填写工具、推理或上限。设置保存在监控库，保存后重新载入，无需重启。管理员可以维护站点默认值，个人设置仅对当前账号和适用分组生效。
 
-```json
-{
-  "schema_version": 2,
-  "models": {
-    "example-chat": {"protocol": "chat_completions", "tools": true, "stream_usage": true, "max_input_bytes": 65536, "compaction": "summary"},
-    "example-responses": {"protocol": "responses", "tools": true, "max_input_bytes": 262144, "max_output_tokens": 8192, "reasoning": {"effort": "medium", "summary": "auto"}, "compaction": "native"},
-    "example-messages": {"protocol": "anthropic", "tools": true, "max_input_bytes": 262144, "max_output_tokens": 8192, "thinking": {"type": "adaptive"}, "compaction": "summary"}
-  }
-}
-```
-
-将能力文件只读挂载并设置 `CHAT_CAPABILITIES_FILE=/app/config/chat-capabilities.json`。不是每个 Anthropic 模型都接受 adaptive thinking，也不是每个 Responses 网关都支持 compact；按渠道设置，错误不隐式降级。
-`reasoning_effort` 只用于 Chat，`reasoning` 只用于 Responses，`thinking` 只用于 Anthropic。工具 schema 固定，不能透传任意请求参数。
+已知的协议、令牌权限、禁用规则和安全限制不能靠手填放宽。旧站的有效模型配置由迁移工具导入。目录读取失败或返回 429 时应先处理上游错误，不要误判为需要添加模型。不要给不支持的接口指定推理档位，提交错误不会自动换模型重发。
 
 ### 搜索后端
 
-可选配置（端点为虚构示例，不附带凭据）：
+在 `config/cockpit.env` 中填写搜索服务，重建 cockpit 后生效。示例：
 
 ```dotenv
 CHAT_WEB_SEARCH_BACKEND=searxng
@@ -199,7 +177,7 @@ SearXNG 须开放 JSON 查询，端点也必须是标准端口公网 HTTP(S)，�
 ## 存储、备份与升级
 
 历史、附件、完整原生连续状态、个人快照、工作检查点和 Memory 审计都在本人文件作用域内，不进统计业务数据库。日志按顺序提交，列表/运行索引可重建；个人 manifest 是权威设置提交点，不能当缓存删除。
-备份应在停止 chat 写入后覆盖完整 `data/chat`；保留稳定 instance ID。宿主管理员/备份操作者仍可读取磁盘明文，应用隔离不是磁盘加密承诺。
+备份应在停止 chat 写入后覆盖完整 `data/chat`；保留原存储标记和文件属主。宿主管理员/备份操作者仍可读取磁盘明文，应用隔离不是磁盘加密承诺。
 
 聊天日志按版本读取，字段和事件使用严格白名单。**旧程序不一定理解扩展事件**：降级前须停写、使用兼容版本或恢复升级前一致备份，不可直接换回旧镜像继续写新数据，更不能清空记录规避兼容问题。
 

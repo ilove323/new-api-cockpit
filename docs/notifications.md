@@ -66,17 +66,13 @@ Webhook 加密保存，重新编辑时不回显；地址留空沿用已保存值
 
 ## 凭据与数据库
 
-在安装依赖的环境中生成一次加密密钥，写入部署环境 `.env` 的 `NOTIFICATION_ENCRYPTION_KEY`：
-
-```bash
-.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
-```
+安装时生成的 `COCKPIT_MASTER_KEY` 只交给 Web 进程使用。通知凭据和托管 PAT 使用不同用途的派生密钥。旧站迁移时保留原来的通知密钥，按[升级说明](upgrading.md)完成离线转换，不能删除旧密钥后直接启动。
 
 密钥必须持久保留并安全备份，不要每次部署重新生成。
 飞书 App Secret、钉钉 Webhook 和加签密钥、企业微信 Webhook、邮件密码均加密保存在独立监控库；
 API 不回传凭据或密文。编辑凭据时留空沿用原值。
 更改飞书 App ID 后需重新填写 Secret；更改邮件主机、端口、加密方式或用户名后需重新填写密码，避免向新服务器发送旧凭据。
-匿名邮件不需要 SMTP 密码；未保存凭据时不要求通知加密密钥。
+匿名邮件不需要 SMTP 密码。
 
 `notification_settings` 以 `channel` 为主键，每个渠道一行，保存独立开关、版本号与发送状态。
 凭据及其他提供方字段分别保存在 `notification_feishu_settings`、
@@ -101,4 +97,4 @@ API 不回传凭据或密文。编辑凭据时留空沿用原值。
 `notification_channels/feishu_app.py`、`dingtalk_webhook.py`、`wecom_webhook.py`、`email_smtp.py`。
 通知配置不影响消费金额、月度归档、用户额度或 Excel 导出。
 
-企业微信通过追加的 `012_wecom_webhook.sql` 迁移初始化，首次升级默认关闭、配置为空；不覆盖飞书、钉钉、邮件或余额设置。只变更 Cockpit 监控库，不需要 New API 新权限、镜像升级或新增环境变量，继续使用已有的 `NOTIFICATION_ENCRYPTION_KEY`。
+企业微信通过追加的 `012_wecom_webhook.sql` 迁移初始化，首次升级默认关闭、配置为空；不覆盖飞书、钉钉、邮件或余额设置。只变更 Cockpit 监控库，不需要 New API 新权限、镜像升级或新增环境变量，沿用当前实例的通知加密配置。

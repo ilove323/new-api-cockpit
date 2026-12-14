@@ -14,7 +14,7 @@
 
 ### 一次生图的请求数
 
-本地模拟一次参数正确的生成请求，统计 Cockpit 发给 New API 的准备请求，不含登录校验、页面预先加载目录或最后一次生成。两次现场路由核对是源库查询，回执占位和结束是 Redis 操作，不是新的模型请求。
+本地模拟一次参数正确的生成请求，统计 Cockpit 发给 New API 的准备请求，不含登录校验、页面预先加载目录或最后一次生成。两次现场路由核对是源库查询，回执占位和结束是 监控库短事务，不是新的模型请求。
 
 | KEY | 完整密钥未命中 | 已命中 |
 |---|---:|---:|
@@ -113,7 +113,7 @@
 需要重新完整发现时，在统计项目目录执行：
 
 ```bash
-docker compose exec statistics python -m new_api_cockpit.catalog_sync --full
+./ctl compose exec --user 10002:10002 cockpit python -m new_api_cockpit.catalog_sync --full
 # 非 Docker：python -m new_api_cockpit.catalog_sync --full
 ```
 
