@@ -9,7 +9,7 @@ async function verifyPreview(cryptoMode){
   class Element{
     constructor(tag='div'){this.tag=tag;this.children=[];this.events={};this.value='';this.textContent='';this.disabled=false;this.style={};this.contentWindow={};this.clientWidth=1280;this.clientHeight=720;}
     append(...nodes){this.children.push(...nodes);}
-    replaceChildren(...nodes){this.children=nodes;}
+    replaceChildren(...nodes){this.children=nodes;this.textContent="";for(const node of nodes)node.parent=this;}
     setAttribute(key,value){this[key]=value;}
     addEventListener(name,fn){this.events[name]=fn;}
     fire(name){return this.events[name]?.({preventDefault(){}});}
@@ -18,7 +18,7 @@ async function verifyPreview(cryptoMode){
   }
   const elements=new Map([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],new Element()]));
   const forms=[],calls=[],pending=[],events={},timers=new Map();let unique=0,authChecks=0,nextTimer=0;
-  const context={document:{getElementById:id=>elements.get(id),createElement:tag=>new Element(tag),body:new Element('body'),querySelector:()=>({content:'fixture-session'}),addEventListener:(name,fn)=>events[name]=fn},window:{addEventListener:(name,fn)=>events[name]=fn,CockpitAuth:{ensure:async()=>{authChecks++;}}},AbortSignal,AbortController,TextDecoder,setTimeout:fn=>{timers.set(++nextTimer,fn);return nextTimer;},clearTimeout:id=>timers.delete(id),crypto:{randomUUID:()=>String(++unique)},console,fetch:(url,init)=>{calls.push({url,init});return new Promise(resolve=>pending.push(resolve));}};
+  const context={document:{getElementById:id=>elements.get(id),createElement:tag=>new Element(tag),createTextNode:()=>({appendData(value){this.parent.textContent+=value;}}),body:new Element('body'),querySelector:()=>({content:'fixture-session'}),addEventListener:(name,fn)=>events[name]=fn},window:{addEventListener:(name,fn)=>events[name]=fn,CockpitAuth:{ensure:async()=>{authChecks++;}}},AbortSignal,AbortController,TextDecoder,setTimeout:fn=>{timers.set(++nextTimer,fn);return nextTimer;},clearTimeout:id=>timers.delete(id),crypto:{randomUUID:()=>String(++unique)},console,fetch:(url,init)=>{calls.push({url,init});return new Promise(resolve=>pending.push(resolve));}};
   if(cryptoMode==='without-randomUUID')context.crypto={};
   if(cryptoMode==='without-crypto')delete context.crypto;
   const settle=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};

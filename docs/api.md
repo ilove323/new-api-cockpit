@@ -863,30 +863,39 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 | `POST` | `/cockpit/api/intelligence/test` | 生成鹈鹕骑车 SVG；按 Accept 返回 SSE 或一次性 JSON，正常计费 |
 | `POST` | `/cockpit/api/intelligence/preview` | 当前请求内沙箱预览 HTML，不调用模型、不保存 |
 
-均接受启用用户的有效登录会话或管理员 PAT，不能指定另一用户的身份。普通用户读取官方 `/api/user/models`，使用自己的会话操作测试 KEY，不创建 PAT；管理员继续使用本人 PAT 和受限补建能力。
-测试只接受 `{"model":"模型名"}`，必须携带 `X-Intelligence-Request: 1`；分组与题目由后端决定。
-模型目录的每行包含 `model`、`group`、`available_groups`、`channel_id`、`channel_type`、`endpoint`。
-优先当前用户组，否则按组名排序；组内按渠道优先级降序、ID 升序选择当前启用渠道。
-`endpoint` 只有 `anthropic` 和 `openai`：Anthropic 渠道（`channel_type: 14`）使用 `/v1/messages`，其他使用 `/v1/chat/completions`。
-开始时重新核对可用模型和分组。管理员固定选中的渠道；普通用户不使用指定渠道后缀，由 New API 在所选分组内正常路由，目录中的渠道字段仅用于选择测试协议。不按模型名猜协议，不自动切换协议或重试。
-测试返回 `model`、`group`、`channel_id`、`channel_type`、`endpoint`、`key_name`、`elapsed_ms`、`html`、`svg`、`source`、`warning`。普通用户请求没有固定实际渠道，响应中的 `channel_id`、`channel_type` 为 null。
-Cockpit 不发送输出 Token 上限参数；Claude 必需的 `max_tokens` 由 New API 的模型配置补齐，实际仍受上游限制。
-`html` 为 null 表示结果不能预览，仍可查看 `source` 与 `warning`；不代表可以原样重试而不计费。
-题目固定为 `Generate an SVG of a pelican riding a bicycle`，不附加系统提示词；原题不要求动画。完整、带命名空间的 SVG 原文同时放入 `svg`，网页直接作为图片显示，不执行脚本或加载外部资源，不调用预览接口。`html` 继续保留预览外壳，兼容已有客户端；完整 HTML 内嵌 SVG 或无命名空间 SVG 的 `svg` 为 null，使用 HTTP 沙箱。`source` 始终保留模型实际输出。
-同一用户并发返回 409，不排队。模型生成使用 `stream: true`，总时限 300 秒，不因持续输出延长，不自动重试。
-默认返回一次性 JSON；网页及需要实时状态的调用加 `Accept: text/event-stream`，在同一个 POST 响应中接收以下 SSE 事件：
+均接受启用用户的有效登录会话或管理员 PAT。不能指定另一用户。普通用户通过本人会话操作专用 KEY，不创建 PAT；管理员使用本人 PAT。提交测试必须带 `X-Intelligence-Request: 1`。
+
+`GET /models` 返回 `rows`、`key_name`、`prompt` 和 `limits`。每行提供 `model`、`group`、`available_groups`、默认 `endpoint`、可选协议 `protocols`，以及仅管理员可见的 `channel_id`、`channel_type`（普通用户为 null）。每个协议提供 `efforts`（从低到高）、`limit`、`parameter` 和 `stream_usage`。目录只读，不修改 KEY。
+
+`POST /test` 仍可只传 `{"model":"模型名"}`。其余三个字段都可省略：
+
+| 字段 | 可选值 | 默认行为 |
+|---|---|---|
+| `protocol` | `auto`、`openai`、`responses`、`anthropic` | 使用当前目录的默认协议；手选必须在对应的 `protocols` 内 |
+| `effort` | `auto`、`default` 或该协议的 `efforts` 项 | `auto` 取支持的最高档；`default` 或能力未知时不传档位 |
+| `max_tokens` | 整数 8192、16384、32768、65536，且不大于该协议的 `limit` | 普通 16384、深度 32768，受配置限制；`limit` 为 null 时不传上限，也不可指定 |
+
+题目为 `Generate an SVG of a pelican riding a bicycle`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
+
+默认一次性 JSON。传 `Accept: text/event-stream` 时，在同一次 POST 响应中接收：
 
 | event | data 内容 |
 |---|---|
-| `status` | `{"type":"status","stage":"checking/key/waiting/thinking"}`，分别表示模型核验、准备 KEY、等待响应、上游报告思考 |
-| `text` | `{"type":"text","text":"新增源码"}`，不是完整文档；不可提前执行或当作完成结果 |
-| `heartbeat` | `{"type":"heartbeat"}`，表示连接仍有上游活动；不是固定周期推送 |
-| `result` | `{"type":"result","result":{...}}`，`result` 与原 JSON 成功响应结构一致 |
-| `error` | `{"type":"error","status":504,"error":"模型生成超时…","uncertain":true}`，结束本次调用，不自动重试 |
+| `status` | `stage` 为 checking、key、waiting、thinking；waiting 附带本轮 settings |
+| `text` | `text` 为新增源码，不包含协议中的思考内容。不要在父页面执行 |
+| `heartbeat` | 服务端仍在等待，不表示模型有新输出 |
+| `artifact_ready` | 可选；已能预览，包含 html、svg、warning 等作品信息。仍需继续读取 |
+| `result` | 最终事件，`result` 对象与一次性 JSON 相同 |
+| `error` | 最终事件，含 status、error，可含 code、upstream_status、uncertain、usage、cost 等。不能自动重放 |
 
-输入或并发错误发生在响应头发出前时，仍返回 HTTP 400/409 等错误；响应开始后发生的错误通过 `error` 事件返回。JSON 客户端生成超时仍返回 HTTP 504、`uncertain: true`。SSE 客户端不能仅凭 HTTP 200 判断成功，需要等到 `result`；断流后不得自动重放收费请求。
-OpenAI/Claude 的思考内容不返回；只有状态。若上游忽略流式参数而返回 JSON，直接消费这一份响应，不另发调用。
-生成响应没有任务 ID，不提供历史或结果查询接口，刷新页面不能找回。
+结果字段：
+
+- `model`、`group`、`key_name`、`endpoint`、`channel_id`、`channel_type`：本轮模型与路由信息。普通用户的渠道字段为 null。`settings` 是实际请求的协议、档位、上限和生成时间预算。上游未确认时不能把请求档位当执行证明。
+- `source` 为原始正文（最多 512 KiB），`html` 是兼容预览文档，`svg` 是可作为只读图片的独立 SVG，否则为 null。`stop_reason` 为协议停止原因，`artifact_status` 为 svg / html / oversized / unavailable。`complete` 表示服务端完成检查，不代表浏览器已渲染。输出截断但有完整独立 SVG 时 `complete=false` 也可能有图。检查 `warning`、`tail_warning`。
+- `usage.input_tokens`、`output_tokens`、`reasoning_tokens`：未知为 null，推理明细不重复加到输出中。`usage.source` 为 log、response 或 null。`cost.status` 为 confirmed、pending 或 unknown；只有 confirmed 才有 `cost.amount_usd`（十进制字符串）和 `cost.currency_display`。按 `request_id`、所属用户、专用 KEY、模型精确核对唯一消费日志，不估价。
+- 从发起上游请求起，`first_event_ms`、`first_text_ms`、`last_text_ms`、`generation_ms`、`elapsed_ms` 分别为首个有效事件、首段正文、末段正文、协议结束和 HTTP 收尾的累计毫秒数。`wire_bytes` 为读取的响应体字节数；`tokens_per_second` 为输出 Token 除以生成耗时（秒）。
+
+同一用户并发返回 409，站点已有两轮或上游限频返回 429。输入错误为 400。普通生成最多 600 秒、深度或大预算最多 900 秒，JSON 客户端超时可收到 504。SSE 开始后须等 `result` 或 `error`，不能只看 HTTP 200。未知结果可能已经计费。没有任务 ID、后台续跑或结果查询接口。
 
 测试 KEY 名为 `cockpit-智力测试专用`，只在当前用户名下查找或创建，永久保留。
 首次创建永久有效、无限 KEY 额度，仍扣账户余额；已有 KEY 的额度、到期、启禁与 IP 配置不重置。
@@ -899,13 +908,13 @@ curl --fail-with-body "$BASE_URL/cockpit/api/intelligence/test" \
   --data '{"model":"gpt-6-astra"}'
 ```
 
-流式调用使用相同路径及请求体，增加 Accept 并禁用客户端输出缓冲：
+流式调用使用相同路径。下面以已开放 Responses 和 high 的模型为例，发送前请对照本站目录：
 
 ```bash
 curl -N --fail-with-body "$BASE_URL/cockpit/api/intelligence/test" \
   -H "Authorization: Bearer $ADMIN_PAT" \
   -H 'Content-Type: application/json' -H 'X-Intelligence-Request: 1' \
-  -H 'Accept: text/event-stream' --data '{"model":"gpt-6-astra"}'
+  -H 'Accept: text/event-stream' --data '{"model":"gpt-6-astra","protocol":"responses","effort":"high","max_tokens":16384}'
 ```
 
 预览 JSON 只接受 `{"html":"完整 HTML 文档"}`，同样携带确认头，最多 512 KiB，返回 `text/html`。

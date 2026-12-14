@@ -42,7 +42,10 @@ async function openPage(context,origin,tab,kind='html'){
       await route.fulfill({contentType:mime[path.extname(file)]||'application/octet-stream',body:fs.readFileSync(file)});return;
     }
     if(url.pathname==='/cockpit/api/intelligence/models'){
-      await route.fulfill({json:{rows:[{model:'fixture-model',group:'fixture-group'}]}});return;
+      const rows=[{model:'fixture-model',group:'fixture-group'}];
+      if(kind==='profile')rows.unshift({model:'profile',group:'test',endpoint:'openai',
+        protocols:{openai:{efforts:['medium','high','max'],limit:65536},responses:{efforts:['medium','high'],limit:16384}}});
+      await route.fulfill({json:{rows}});return;
     }
     if(url.pathname==='/cockpit/api/intelligence/test'){
       assert.equal(request.method(),'POST');
@@ -88,12 +91,90 @@ async function expectPreview(target,name,tag){
   assert.equal(await page.locator('#intelligence-status').innerText(),'生成完成。');
 }
 
+// Hold a real ReadableStream open across the preview and its accounting
+// trailer. The synthetic stream is independent of the page's parser.
+async function expectSettingsAndBilling(context,origin){
+  const {page,state}=await openPage(context,origin,'tab-a','profile');
+  const el=id=>page.locator('#intelligence-'+id);
+  const label=id=>el(id).locator('option:checked').innerText();
+  assert.match(await label('effort'),/max/);
+  assert.match(await label('budget'),/32,768/);
+  await el('protocol').selectOption('responses');
+  assert.match(await label('effort'),/high/);
+  assert.match(await label('budget'),/16,384/);
+  assert.equal(await el('budget').locator('option[value="32768"]').count(),0);
+  await el('effort').selectOption('medium');
+  await el('budget').selectOption('8192');
+  await page.evaluate(()=>{
+    const original=window.fetch,encoder=new TextEncoder();
+    window.draws=[];
+    window.fetch=async(url,options)=>{
+      if(url!=='/cockpit/api/intelligence/test')return original(url,options);
+      const test={payload:JSON.parse(options.body),aborted:false};
+      window.draws.push(test);
+      return new Response(new ReadableStream({
+        start(stream){
+          test.emit=event=>stream.enqueue(encoder.encode('event: '+event.type+'\r\ndata: '+JSON.stringify(event)+'\r\n\r\n'));
+          options.signal.addEventListener('abort',()=>{test.aborted=true;stream.error(options.signal.reason);});
+        },
+        cancel(){test.closed=true;},
+      }),{headers:{'Content-Type':'text/event-stream'}});
+    };
+  });
+  await el('start').click();
+  assert.deepEqual(await page.evaluate(()=>draws[0].payload),
+    {model:'profile',protocol:'responses',effort:'medium',max_tokens:8192});
+  const {svg,source,html}=fixture.images['tab-a-1'];
+  await page.evaluate(({svg,source,html})=>{
+    draws[0].emit({type:'text',text:source});
+    draws[0].emit({type:'artifact_ready',svg,html});
+  },{svg,source,html});
+  await el('preview').locator('img').waitFor();
+  assert.equal(await page.evaluate(()=>!!draws[0].closed),false);
+  assert.equal(await el('stop').isDisabled(),true);
+  const result={model:'profile',group:'test',svg,source,html,elapsed_ms:2000,stop_reason:'completed',
+    settings:{endpoint:'responses',effort:'medium',max_tokens:8192},
+    usage:{input_tokens:60,output_tokens:3000,reasoning_tokens:null,source:'log'},
+    cost:{status:'confirmed',amount_usd:'0.0625',currency_display:{default_currency:'CNY',usd_cny_rate:'6.8'}},
+    request_id:'offline-only-test',first_text_ms:1100,tokens_per_second:1500};
+  await page.evaluate(result=>draws[0].emit({type:'result',result}),result);
+  await el('start').waitFor();
+  assert.equal((await el('price').innerText()).replace(/\s/g,''),'¥0.425');
+  assert.equal(await el('reasoning').innerText(),'—');
+  assert.equal(await el('output').innerText(),'3,000');
+  await page.click('[data-drawing-currency="USD"]');
+  assert.equal((await el('price').innerText()).replace(/\s/g,''),'$0.0625');
+  assert.ok(await page.evaluate(()=>draws[0].closed&&draws.length===1));
+  await el('model').selectOption('fixture-model');
+  assert.equal(await el('budget').isDisabled(),true);
+  await el('start').click();
+  await page.evaluate(()=>draws[1].emit({type:'text',text:'partial'}));
+  await el('source').waitFor();await el('stop').click();await el('start').waitFor();
+  assert.match(await el('status').innerText(),/已停止/);
+  assert.equal(await el('source').innerText(),'partial');
+  assert.equal(await el('price').textContent(),'');
+  assert.equal(await el('log').textContent(),'');
+  assert.ok(await page.evaluate(()=>draws.length===2&&draws[1].aborted));
+  await el('start').click();
+  await page.evaluate(result=>draws[2].emit({type:'result',result:{...result,svg:'<svg>',source:'unrenderable',cost:{status:'pending'}}}),result);
+  await el('start').waitFor();
+  assert.match(await el('status').innerText(),/预览加载失败/);
+  assert.equal(await el('source').innerText(),'unrenderable');
+  assert.equal(await el('price').innerText(),'待入账');
+  assert.equal(await el('currency').isVisible(),false);
+  assert.deepEqual(state.errors,[]);assert.deepEqual(state.unexpected,[]);
+  assert.ok(await page.evaluate(()=>draws.length===3));
+  console.log(JSON.stringify({origin,offline:true,preview_before_billing:true,price_switch:true,stopped:true,render_error:true}));
+  await page.close();
+}
+
 async function main(){
   const browser=await chromium.launch({headless:true,...(process.env.COCKPIT_BROWSER_EXECUTABLE?{executablePath:process.env.COCKPIT_BROWSER_EXECUTABLE}:{})});
   try{
     for(const origin of ['http://cockpit-preview.test','https://cockpit-preview.test']){
       const context=await browser.newContext();
       try{
+        await expectSettingsAndBilling(context,origin);
         const a=await openPage(context,origin,'tab-a'),b=await openPage(context,origin,'tab-b');
         await a.page.click('#intelligence-start');await expectPreview(a,'cockpit-pelican-1','tab-a-1');
         await b.page.click('#intelligence-start');await expectPreview(b,'cockpit-pelican-1','tab-b-1');

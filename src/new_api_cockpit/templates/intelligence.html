@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/cockpit/static/intelligence.css">
   {% include "partials/auth.html" %}
   <script defer src="/cockpit/static/navigation.js"></script>
+  <script defer src="/cockpit/static/report-currency.js"></script>
   <script defer src="/cockpit/static/intelligence.js"></script>
 </head>
 <body class="app-layout">
@@ -20,20 +21,46 @@
       <div class="page-heading"><h1>智力测试</h1></div>
       <h2>鹈鹕骑车测试</h2>
       <p class="intelligence-prompt">{{ prompt }}</p>
-      <p class="intelligence-hint">原版 SVG 绘图题目，单次生成最多 5 分钟。生成时可查看实时源码。</p>
       <form id="intelligence-test" class="intelligence-controls">
         <label class="intelligence-model-control">模型
           <input id="intelligence-search" type="search" placeholder="搜索模型" autocomplete="off" aria-label="搜索可测试模型">
           <select id="intelligence-model" aria-label="选择测试模型" required disabled><option value="">正在加载模型…</option></select>
         </label>
-        <label>自动分组<input id="intelligence-group" readonly value="—" aria-label="自动匹配的分组"></label>
-        <button id="intelligence-start" type="submit" disabled>{{ icon('flask-conical') }}开始测试</button>
+        <label class="intelligence-group-control">自动分组<input id="intelligence-group" readonly value="—" aria-label="自动匹配的分组"></label>
+        <label class="intelligence-protocol-control">调用协议<select id="intelligence-protocol" disabled></select></label>
+        <label>思考等级<select id="intelligence-effort" disabled></select></label>
+        <label>输出上限（Token）<select id="intelligence-budget" disabled></select></label>
+        <div class="intelligence-actions">
+          <button class="button-primary" id="intelligence-start" type="submit" disabled>{{ icon('flask-conical') }}开始测试</button>
+          <button class="danger" id="intelligence-stop" type="button" hidden>停止生成</button>
+        </div>
       </form>
-      <p class="intelligence-hint">使用当前用户的专用测试 KEY，正常扣除账户余额。结果仅在当前页面，刷新即清空。</p>
+      <p class="intelligence-hint"><span id="intelligence-deadline"></span>使用当前用户的专用测试 KEY，按实际用量计费。结果仅保留在本页。</p>
       <p id="intelligence-status" role="status" aria-live="polite" hidden></p>
     </section>
     <section id="intelligence-result" class="page-panel" hidden>
       <div class="page-heading"><h2>生成结果</h2><span id="intelligence-result-info"></span></div>
+      <div id="intelligence-metrics" hidden>
+        <dl class="intelligence-values">
+          <div><dt>输入 Token</dt><dd id="intelligence-input"></dd></div>
+          <div><dt>输出 Token</dt><dd id="intelligence-output"></dd></div>
+          <div><dt>推理 Token</dt><dd id="intelligence-reasoning"></dd></div>
+          <div><dt>首段正文</dt><dd id="intelligence-first"></dd></div>
+          <div><dt>平均速度</dt><dd id="intelligence-speed"></dd></div>
+          <div><dt>本次消费</dt><dd id="intelligence-price"></dd></div>
+        </dl>
+        <div class="intelligence-summary">
+          <span id="intelligence-params"></span>
+          <div class="detail-mode currency-switch" id="intelligence-currency" role="group" aria-label="测试费用币种" hidden>
+            <button type="button" data-drawing-currency="CNY">RMB</button>
+            <button type="button" data-drawing-currency="USD">USD</button>
+          </div>
+        </div>
+        <details id="intelligence-details">
+          <summary>请求详情</summary>
+          <dl id="intelligence-log"></dl>
+        </details>
+      </div>
       <div class="table-toolbar">
         <button id="intelligence-effect" type="button" aria-pressed="true">效果</button>
         <button id="intelligence-source-button" type="button" aria-pressed="false">源码</button>

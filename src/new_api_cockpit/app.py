@@ -832,7 +832,13 @@ def intelligence_preview():
 
 @app.errorhandler(intelligence.IntelligenceError)
 def intelligence_error(exc):
-    return jsonify(error=str(exc), uncertain=exc.uncertain), exc.status
+    return jsonify(
+        error=str(exc),
+        uncertain=exc.uncertain,
+        code=exc.code,
+        upstream_status=exc.upstream_status,
+        **exc.details,
+    ), exc.status
 
 
 @app.get("/cockpit/users")

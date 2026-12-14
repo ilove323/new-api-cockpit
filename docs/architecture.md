@@ -63,7 +63,7 @@ chat：独立有限运行池（默认关闭）
 | `openapi.py`、`static/api-docs*.js` | 显式接口契约、请求示例、单次调试与操作确认；不替代后端授权 |
 | `runtime.py`、`gunicorn_conf.py`、`timers.py`、`quota_timer.py` | 启动迁移、进程生命周期、两种内置调度与健康检查 |
 | `quality.py`、`quality.sql`、`static/quality.js` | 只读渠道尝试去重、当前标签对比、结果分类、性能健康、耗时分位数和历史价格查询 |
-| `intelligence.py`、`intelligence_stream.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 SVG 测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
+| `intelligence*.py`、`platform/model_http.py`、`platform/resolver.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 SVG 测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
 | `manual.py`、`static/manual*.js` | 本人令牌和模型查询、十五类工具的详细接入教程、脱敏预览及显式含 KEY 复制，不生成内容或保存凭据 |
 | `features/account_mcp/` | 无状态 MCP HTTP；校验本人 PAT 与权限，提供本人余额、用量和 KEY 管理。用量按已认证用户 ID 聚合，不读取其他账号的日志 |
 | `integrations/new_api/`、`platform/` | 注入式本人令牌、模型限制/目录、源库只读连接和已验证身份契约；旧personal_tokens是兼容别名 |
@@ -160,10 +160,10 @@ HTTP 接口为 `/cockpit/api/quality/summary` 和 `/cockpit/api/quality/trends`�
 
 ## 智力测试
 
-`/cockpit/intelligence/` 发起流式生成，请求内完成模型目录核验、专用 KEY 准备和调用，生成部分最多 300 秒。
-OpenAI/Claude SSE 在当前请求内解析为状态与文本，不转发思考原文；完成后才允许预览。非 SSE API 客户端收集同一次调用后返回 JSON。
-当前用户在不同 Web 进程间通过 session advisory lock 串行使用其测试 KEY；不创建后台任务、线程池或新表。
-生成结果只返回浏览器。预览把当前 HTML 同源 POST 到独立沙箱响应，不放在 URL、文件或服务端缓存里。
+`/cockpit/intelligence/` 只做一次模型提交。按目录与模型配置确定协议、预算和档位，重核本人权限与测试 KEY。普通生成 600 秒，深度或大预算 900 秒。
+监控库会话锁限制单用户一轮、全站两轮。每轮在当前请求内启动一个可取消的上游读取线程，通过有界队列发送状态、文本与预览；等待期间独立发心跳，关停时先回收读取线程再释放锁。不创建持久任务。
+Chat、Responses 和 Messages 共用时间、用量与错误处理。分别处理协议终点与 HTTP 收尾；先预览、后核账。只按本轮网关请求 ID 和归属信息读取源库消费记录。一次性 JSON 复用同一生成流程。
+图片在浏览器内存预览，HTML 使用同源 POST 至独立沙箱，不放在 URL、文件或服务端缓存里。
 尺寸测量脚本是随包分发的固定资源，每个应用进程加载一次；生成内容不参与缓存。
 KEY 创建/配置沿用现有操作审计。新版模式下管理员的本人 KEY 也走统一 PAT 服务，已有凭据权限足够就复用，缺失凭据时按该用户角色经同一受限规则补建，之后用户管理和本人 KEY 复用同一 PAT；普通用户仍使用自己的已验证会话，不额外补建 PAT。源库 v2 函数和签发回执属于统一 PAT 能力，不是智力测试单独的写权限或存储。
 接口在 `/cockpit/api/intelligence/` 下，细节见[智力测试](intelligence.md)。

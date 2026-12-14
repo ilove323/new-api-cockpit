@@ -11,7 +11,6 @@ import subprocess
 import sys
 import time
 
-from .errors import ChatError
 
 _RESOLVER_CODE = (
     "import json,socket,sys; "
@@ -28,7 +27,15 @@ def resolve_address(host, port, deadline, abort):
     """
     abort.check()
     if time.monotonic() >= deadline:
-        raise ChatError("上游地址解析超时。", 504, "CHAT_UPSTREAM_ERROR")
+        raise TimeoutError()
+    # No subprocess for Docker configurations using a literal IP.
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+        return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, (str(ip), port)
     process = None
     try:
         process = subprocess.Popen(
@@ -43,7 +50,7 @@ def resolve_address(host, port, deadline, abort):
             abort.check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ChatError("上游地址解析超时。", 504, "CHAT_UPSTREAM_ERROR")
+                raise TimeoutError()
             try:
                 output, _ = process.communicate(timeout=min(remaining, 0.05))
                 break
@@ -51,7 +58,7 @@ def resolve_address(host, port, deadline, abort):
                 continue
         abort.check()
         if time.monotonic() >= deadline:
-            raise ChatError("上游地址解析超时。", 504, "CHAT_UPSTREAM_ERROR")
+            raise TimeoutError()
         if process.returncode or len(output) > 4096:
             raise ValueError()
         family, kind, protocol, address = json.loads(output)
@@ -73,10 +80,11 @@ def resolve_address(host, port, deadline, abort):
         if any(type(part) is not int or part < 0 for part in address[1:]):
             raise ValueError()
         return family, kind, protocol, tuple(address)
-    except ChatError:
+    except TimeoutError:
         raise
     except (OSError, ValueError, TypeError, IndexError, UnicodeError):
-        raise ChatError("无法解析固定上游地址。", 502, "CHAT_UPSTREAM_ERROR") from None
+        abort.check()
+        raise OSError("address lookup failed") from None
     finally:
         if process is not None:
             if process.poll() is None:

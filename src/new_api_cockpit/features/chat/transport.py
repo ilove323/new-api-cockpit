@@ -6,9 +6,7 @@ No request credentials are persisted/logged; no redirects, proxies or SDKs.
 """
 
 import codecs
-import errno
 from http.client import HTTPException, HTTPResponse
-import io
 import json
 import math
 import os
@@ -20,9 +18,19 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from ...platform import resolver
+from ...platform.model_http import DeadlineReader, ResponseSocket, connect_stream
 from . import config
 from .errors import ChatError
-from .resolver import resolve_address
+
+
+def resolve_address(host, port, deadline, abort):
+    try:
+        return resolver.resolve_address(host, port, deadline, abort)
+    except TimeoutError:
+        raise ChatError("上游地址解析超时。", 504, "CHAT_UPSTREAM_ERROR") from None
+    except OSError:
+        raise ChatError("无法解析固定上游地址。", 502, "CHAT_UPSTREAM_ERROR") from None
 
 
 def _close(sock):
@@ -326,48 +334,26 @@ class _SSE:
             raise _bad_stream()
 
 
-class _SocketReader(io.RawIOBase):
-    """Enforce idle/deadline even inside HTTP headers and chunk-size lines."""
-
+class _SocketReader(DeadlineReader):
     def __init__(self, sock, deadline, abort):
-        super().__init__()
-        self.sock, self.deadline, self.abort = sock, deadline, abort
+        super().__init__(
+            sock, self._remaining, config.UPSTREAM_BYTES_PER_REQUEST, _bad_stream
+        )
+        self.deadline, self.abort = deadline, abort
         self.last_valid = time.monotonic()
-        self.total = 0
 
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        while True:
-            self.abort.check()
-            remaining = _remaining(self.deadline)
-            idle = config.UPSTREAM_IDLE_SECONDS - (time.monotonic() - self.last_valid)
-            if idle <= 0:
-                raise ChatError(
-                    "上游长时间没有有效数据。",
-                    504,
-                    "CHAT_UPSTREAM_INTERRUPTED",
-                    uncertain=True,
-                )
-            try:
-                count = self.sock.recv_into(buffer)
-                self.total += count
-                if self.total > config.UPSTREAM_BYTES_PER_REQUEST:
-                    raise _bad_stream()
-                return count
-            except (BlockingIOError, ssl.SSLWantReadError):
-                select.select([self.sock], [], [], min(0.05, idle, remaining))
-            except ssl.SSLWantWriteError:
-                select.select([], [self.sock], [], min(0.05, idle, remaining))
-
-
-class _ResponseSocket:
-    def __init__(self, reader):
-        self.reader = reader
-
-    def makefile(self, mode):
-        return io.BufferedReader(self.reader, buffer_size=8192)
+    def _remaining(self):
+        self.abort.check()
+        remaining = _remaining(self.deadline)
+        idle = config.UPSTREAM_IDLE_SECONDS - (time.monotonic() - self.last_valid)
+        if idle <= 0:
+            raise ChatError(
+                "上游长时间没有有效数据。",
+                504,
+                "CHAT_UPSTREAM_INTERRUPTED",
+                uncertain=True,
+            )
+        return min(remaining, idle)
 
 
 def _request(key, body):
@@ -570,41 +556,22 @@ def _stream(
         connect_deadline = min(
             deadline, time.monotonic() + config.CONNECT_TIMEOUT_SECONDS
         )
-        family, kind, socket_protocol, address = resolve_address(
-            host, port, connect_deadline, abort
-        )
+        target = resolve_address(host, port, connect_deadline, abort)
         abort.check()
         _remaining(deadline)
-        sock = abort.register(socket.socket(family, kind, socket_protocol))
-        sock.setblocking(False)
-        result = abort.guard(sock.connect_ex, address)
-        if result not in (0, errno.EISCONN):
-            if result not in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
-                raise OSError("connect failed")
-            _wait(sock, False, connect_deadline, abort)
-            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
-                raise OSError("connect failed")
-        if scheme == "https":
-            wrapped = ssl.create_default_context().wrap_socket(
-                sock, server_hostname=host, do_handshake_on_connect=False
-            )
-            abort.unregister(sock)
-            sock = abort.register(wrapped)
-            sock.setblocking(False)
-            while True:
-                try:
-                    abort.guard(sock.do_handshake)
-                    break
-                except ssl.SSLWantReadError:
-                    _wait(sock, True, connect_deadline, abort)
-                except ssl.SSLWantWriteError:
-                    _wait(sock, False, connect_deadline, abort)
+        sock = connect_stream(
+            target,
+            host if scheme == "https" else None,
+            guard=abort.guard,
+            wait=lambda sock, reading: _wait(sock, reading, connect_deadline, abort),
+            tracker=abort,
+        )
         abort.check()
         _remaining(deadline)
         sent = True  # Conservative dispatch boundary; never retry any exception.
         abort.sendall(sock, payload, deadline)
         reader = _SocketReader(sock, deadline, abort)
-        response = HTTPResponse(_ResponseSocket(reader))
+        response = HTTPResponse(ResponseSocket(reader))
         response.begin()
         if (
             response.status != 200

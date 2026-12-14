@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from new_api_cockpit.features.chat import config, resolver, transport
+from new_api_cockpit.features.chat import config, transport
+from new_api_cockpit.platform import resolver
 from new_api_cockpit.features.chat.errors import ChatError
 
 KEY = "fake-test-key-not-real"
@@ -627,7 +628,7 @@ class ResolverTest(unittest.TestCase):
             patch.dict(os.environ, {"OPENAI_API_KEY": "secret-never-inherit"}),
             patch.object(resolver.subprocess, "Popen", return_value=fake) as popen,
         ):
-            result = resolver.resolve_address(
+            result = transport.resolve_address(
                 "fixed.invalid", 3000, time.monotonic() + 1, transport.AbortControl()
             )
         self.assertEqual(result[3], ("127.0.0.1", 3000))
@@ -656,7 +657,7 @@ class ResolverTest(unittest.TestCase):
                 patch.object(resolver.subprocess, "Popen", side_effect=record),
                 self.assertRaises(ChatError),
             ):
-                resolver.resolve_address(
+                transport.resolve_address(
                     "fixed.invalid", 3000, started + (1 if cancel else 0.08), abort
                 )
             if timer:

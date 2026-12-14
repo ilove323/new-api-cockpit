@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | 用量统计 | `/cockpit/statistics/` | 按用户、模型、令牌和分组筛选，查看 Token、消费排名、渠道用户消费占比和价格明细，按账本或筛选结果导出 Excel；从明细跳到相同时间段的 New API 日志 |
 | 渠道质量 | `/cockpit/quality/` | 查看性能健康和高频模型，比较渠道成功率、失败码、首字与总耗时分位数、平均输出 token/s 和费用，跳到对应日志 |
-| 智力测试 | `/cockpit/intelligence/` | 原版鹈鹕骑车 SVG 测试，流式显示状态和源码，完成后预览；结果仅留在当前页面 |
+| 智力测试 | `/cockpit/intelligence/` | 原题生成 SVG，可选协议、思考档位与输出上限；查看效果、Token、耗时和本次费用 |
 | 生图工作站 | `/cockpit/image-studio` | 使用本人 KEY 中可用的生图模型创作图片，选区、文字和箭头指导修改，编辑标注并放大比较候选 |
 | AI 助手（默认关闭） | `/cockpit/chat/` | 本人 KEY 三协议聊天、附件读取与引用、文档和图片输出、按需联网、完整历史与自适应上下文、自动 Memory |
 | 用户管理 | `/cockpit/users/` | 编辑资料、密码、用户组和状态；按组选择用户，预览后批量增减额度；设置每天、每周或每月执行的额度规则 |
@@ -68,8 +68,8 @@ Token 按消费日志统计，倍率显示请求当时的值。
 它只读取已有日志，不改变渠道或计费，口径与限制见[渠道质量](docs/quality.md)。
 
 智力测试向所有已登录且启用的用户开放，使用当前用户名下的专用 KEY，没有才创建，按所选模型自动换组。
-Anthropic 渠道用 Claude Messages，其他渠道用 OpenAI Chat Completions。
-直接等待并显示结果，不保存测试历史；Cockpit 不设置输出 Token 上限，预览会按窗口缩放，也支持调整高度和全屏。
+支持 Chat Completions、Responses 和 Messages，默认优先最高已知思考档。点击“停止生成”可中断本轮。
+收到完整图画就能预览和重播，页面显示用量、停止原因及 New API 实际消费。刷新后清空，不保存测试历史。
 调用正常计费，实际输出仍受 New API 和上游限制，详见[智力测试](docs/intelligence.md)。
 
 模型使用教程覆盖 Claude Code、Codex、WorkBuddy、Hermes、Claude App、Cursor、CC Switch、TRAE、Qoder、Chatbox、OpenClaw、Pi Agent、DeepSeek Harness、CodeBuddy 和 curl。
