@@ -72,7 +72,7 @@ def upstream(reply, protocol="HTTP/1.1"):
             self.serve()
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            self.request_body = self.rfile.read(int(self.headers["Content-Length"]))
             self.serve()
 
         def serve(self):

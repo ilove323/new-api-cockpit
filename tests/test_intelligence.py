@@ -150,7 +150,12 @@ class IntelligenceTest(unittest.TestCase):
         conn.__enter__.return_value = conn
         conn.execute.return_value = [
             {"id": 25, "type": 14, "models": "model-a,foreign", "group": "g"},
-            {"id": 26, "type": 1, "models": "model-a,model-b", "group": "own"},
+            {
+                "id": 26,
+                "type": 1,
+                "models": "model-a,model-b,gpt-image-2",
+                "group": "own",
+            },
             {"id": 27, "type": 1, "models": "not-permitted", "group": "other"},
         ]
         with (
@@ -168,7 +173,7 @@ class IntelligenceTest(unittest.TestCase):
                 "upstream",
                 return_value={
                     "success": True,
-                    "data": ["model-a", "model-b", "not-permitted"],
+                    "data": ["model-a", "model-b", "gpt-image-2", "not-permitted"],
                 },
             ) as api,
             patch.object(intel, "model_catalog") as catalog,
@@ -177,6 +182,12 @@ class IntelligenceTest(unittest.TestCase):
             rows = intel.model_options(MEMBER, "member-jwt")["rows"]
         self.assertEqual([row["model"] for row in rows], ["model-a", "model-b"])
         self.assertEqual(rows[0]["group"], "own")
+        self.assertTrue(
+            all(
+                row["channel_id"] is None and row["channel_type"] is None
+                for row in rows
+            )
+        )
         api.assert_called_once_with("/api/user/models", "member-jwt", 12)
         admin.assert_not_called()
         catalog.assert_not_called()
@@ -309,8 +320,17 @@ class IntelligenceTest(unittest.TestCase):
 
     def test_member_generation_uses_own_key_without_admin_channel_suffix(self):
         for endpoint, response in (
-            ("openai", {"choices": [{"message": {"content": HTML}}]}),
-            ("anthropic", {"content": [{"type": "text", "text": HTML}]}),
+            (
+                "openai",
+                {"choices": [{"message": {"content": HTML}, "finish_reason": "stop"}]},
+            ),
+            (
+                "anthropic",
+                {
+                    "content": [{"type": "text", "text": HTML}],
+                    "stop_reason": "end_turn",
+                },
+            ),
         ):
             choice = {**CHOICE, "endpoint": endpoint}
             with (
@@ -335,7 +355,10 @@ class IntelligenceTest(unittest.TestCase):
             ):
                 result = intel.run(MEMBER, "member-jwt", {"model": "model-a"})
             lock.assert_called_once_with(12)
-            key.assert_called_once_with(MEMBER, choice, credential="member-jwt")
+            key.assert_called_once()
+            self.assertEqual(key.call_args.args, (MEMBER, choice))
+            self.assertEqual(key.call_args.kwargs.get("credential"), "member-jwt")
+            self.assertNotIn("pat_credential", key.call_args.kwargs)
             self.assertEqual(api.call_args.args[1:], (KEY, 12))
             self.assertEqual(
                 api.call_args.kwargs["headers"].get("x-api-key"),
@@ -404,12 +427,9 @@ class IntelligenceTest(unittest.TestCase):
         self.assertEqual(result["rows"][1]["group"], "own")
         self.assertEqual(result["rows"][1]["endpoint"], "openai")
         self.assertEqual(result["rows"][1]["channel_id"], 26)
-        self.assertEqual(result["rows"][0]["endpoint"], "anthropic")
-        self.assertEqual(result["rows"][2]["endpoint"], "openai")
-        self.assertIn("WHERE status=1", conn.execute.call_args.args[0])
-        self.assertIn(
-            "ORDER BY COALESCE(priority,0) DESC,id", conn.execute.call_args.args[0]
-        )
+        self.assertEqual(result["rows"][0]["endpoint"], "openai")
+        self.assertEqual(result["rows"][2]["endpoint"], "anthropic")
+        self.assertEqual(set(result["rows"][1]["protocols"]), {"openai", "responses"})
         self.assertIn("/api/models/?include_channel_models=true", api.call_args.args[0])
         pat.assert_not_called()
         write.assert_not_called()
@@ -463,6 +483,25 @@ class IntelligenceTest(unittest.TestCase):
             self.assertRaises(intel.Unavailable),
         ):
             intel.model_catalog("fixture-session", 1)
+
+    def test_dispatch_checks_exact_model_without_reading_later_pages(self):
+        wildcard = {"name_rule": 1, "matched_models": ["model-a"]}
+        exact = {"model_name": "model-a", "supported_endpoints": ["openai-response"]}
+        pages = [
+            {
+                "success": True,
+                "data": {"page": 1, "total": 201, "items": [wildcard] + [{}] * 99},
+            },
+            {
+                "success": True,
+                "data": {"page": 2, "total": 201, "items": [exact] + [{}] * 99},
+            },
+        ]
+        with patch.object(intel, "upstream", side_effect=pages) as api:
+            self.assertEqual(
+                intel.model_catalog("fixture", 1, selected="model-a"), [exact]
+            )
+            self.assertEqual(api.call_count, 2)
 
     def test_existing_key_reused_and_only_group_model_fields_updated(self):
         configured = token()
@@ -595,7 +634,10 @@ class IntelligenceTest(unittest.TestCase):
         ]
         for endpoint, response in cases:
             with self.subTest(endpoint=endpoint):
-                self.assertEqual(intel.generated_text(response, endpoint), (HTML, None))
+                self.assertEqual(
+                    intel.generated_text(response, endpoint),
+                    (HTML, "stop" if endpoint == "openai" else "end_turn"),
+                )
                 path, payload, headers = intel.generation_request(
                     {**CHOICE, "endpoint": endpoint}
                 )
@@ -634,7 +676,8 @@ class IntelligenceTest(unittest.TestCase):
                 1
             ]
         )
-        self.assertEqual(intel.generated_text({"choices": None}, "openai"), ("", None))
+        with self.assertRaises(intel.GenerationError):
+            intel.generated_text({"choices": None}, "openai")
         self.assertEqual(
             intel.generated_text({"stop_reason": "max_tokens"}, "anthropic"),
             ("", "max_tokens"),
@@ -653,13 +696,16 @@ class IntelligenceTest(unittest.TestCase):
             (
                 "openai",
                 1,
-                {"choices": [{"message": {"content": HTML}}]},
+                {"choices": [{"message": {"content": HTML}, "finish_reason": "stop"}]},
                 "/v1/chat/completions",
             ),
             (
                 "anthropic",
                 14,
-                {"content": [{"type": "text", "text": HTML}]},
+                {
+                    "content": [{"type": "text", "text": HTML}],
+                    "stop_reason": "end_turn",
+                },
                 "/v1/messages",
             ),
         ):
@@ -854,7 +900,6 @@ class IntelligenceTest(unittest.TestCase):
                 self.assertRaises(intel.IntelligenceError),
             ):
                 intel.extract_html(source)
-        self.assertEqual(intel.GENERATION_TIMEOUT, 300)
 
     def test_standalone_namespaced_svg_can_render_as_an_image_without_rewriting(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400"><title>鹈鹕</title><circle r="10"/></svg>'
@@ -1053,6 +1098,13 @@ class IntelligenceLockTest(unittest.TestCase):
                     with intel.exclusive_test(1):
                         self.fail("same user must not run concurrently")
                 with intel.exclusive_test(2):
+                    with self.assertRaises(intel.Unavailable) as full:
+                        with intel.exclusive_test(3):
+                            self.fail(
+                                "a third concurrent user would exhaust the web pool"
+                            )
+                    self.assertEqual(full.exception.status, 429)
+                with intel.exclusive_test(3):
                     pass
             with self.assertRaises(RuntimeError):
                 with intel.exclusive_test(1):

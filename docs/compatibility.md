@@ -10,7 +10,7 @@ KEY 读取接口需按当前身份核对归属；本页不使用公开 `/api/pri
 
 | 表 | 字段 |
 | --- | --- |
-| logs | id, created_at, user_id, username, token_id, token_name, model_name, quota, prompt_tokens, completion_tokens, other, type, group, channel_id, channel_name |
+| logs | id, request_id, created_at, user_id, username, token_id, token_name, model_name, quota, prompt_tokens, completion_tokens, other, type, group, channel_id, channel_name |
 | users | access_token, id, username, display_name, group, role, status, quota, used_quota, deleted_at |
 | tokens | id, user_id, key, name, status, created_time, accessed_time, expired_time, remain_quota, used_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, group, cross_group_retry, auto_groups, deleted_at |
 | options | key, value |
@@ -59,9 +59,7 @@ Token 单价可能留空，但消费金额仍取日志，不能用当前单价�
 首响应依赖 `other.frt`，异常流式状态依赖 `other.stream_status`。没有这些字段时不能还原相同质量口径，见[渠道质量](quality.md)。
 
 智力测试向启用的登录用户开放。管理员模型目录使用 `/api/models/`（含渠道模型），普通用户使用 `/api/user/models` 读取本人可用模型；两者都与当前启用渠道及所属用户可用分组核对。管理员通过本人 PAT 操作专用 KEY 并可指定渠道；普通用户使用本人登录会话操作专用 KEY，模型调用交给 New API 正常路由，不附加管理员专用的渠道 ID 后缀。
-Anthropic 类型 14 使用 `/v1/messages`，其他渠道使用 `/v1/chat/completions`。
-管理员目录按文本能力筛选；普通用户接口仅返回本人可用模型名，不提供文本能力声明。测试前以本人专用 KEY 再核对模型权限；对应渠道不接受上述协议时直接报错，不切换协议重试。
-Claude 必需的 `max_tokens` 由 New API 常规转发按配置补齐，请求体透传模式需由上游提供默认值，见[智力测试](intelligence.md)。
+根据目录和配置选择 Chat Completions、Responses 或 Messages，不自动切换或重试。已确认能力的线路按协议下发档位与预算，别名或有特殊限制的线路可单独配置。费用依靠网关响应头与源库消费日志精确匹配；无法确认时保留作品与可用的用量信息。见[智力测试](intelligence.md)。
 
 生图工作站通过本人令牌接口获取本人 KEY，使用 `/v1/models` 核对模型授权；生成和编辑分别调用 `/v1/images/generations` 与 `/v1/images/edits`。
 路由契约额外读取 `channels.type/model_mapping/base_url/setting/settings/param_override/header_override`，只投影必要字段与摘要，不读取渠道 KEY。

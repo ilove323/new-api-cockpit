@@ -62,3 +62,12 @@ test('examples use environment credentials and confirmation display redacts secr
   assert.ok(!target.includes('fixture-secret')); assert.ok(target.includes('23'));
   for (const language of ['curl', 'python', 'javascript']) assert.ok(example(outgoing, language).includes('ADMIN_PAT'));
 });
+
+test('the drawing examples allow for a deep run without extending ordinary endpoints', () => {
+  for (const [endpoint, seconds] of [['intelligence/test', 1020], ['intelligence/models', 60]]) {
+    const request = {url: origin + '/cockpit/api/' + endpoint, init: {method: endpoint.endsWith('test') ? 'POST' : 'GET'}};
+    assert.ok(example(request, 'curl').includes('--max-time ' + seconds + ' '));
+    assert.ok(example(request, 'python').includes('timeout=' + seconds + ','));
+    assert.ok(example(request, 'javascript').includes('AbortSignal.timeout(' + (seconds * 1000) + ')'));
+  }
+});

@@ -172,11 +172,29 @@ class DrawingDecoderTest(unittest.TestCase):
                 ]
             }
         )
-        for trailer in (
-            b"",
-            sse({"choices": [], "usage": {"total_tokens": 20}}) + sse("[DONE]"),
-            b"data: {broken-usage\n\n",
-            sse({"error": {"message": "fixture-private-tail"}}),
+        for trailer, warning, tokens in (
+            (b"", None, None),
+            (
+                sse(
+                    {
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 3,
+                            "completion_tokens": 17,
+                            "total_tokens": 20,
+                        },
+                    }
+                )
+                + sse("[DONE]"),
+                None,
+                17,
+            ),
+            (b"data: {broken-usage\n\n", "INVALID_TRAILER", None),
+            (
+                sse({"error": {"message": "fixture-private-tail"}}),
+                "UPSTREAM_ERROR",
+                None,
+            ),
         ):
             for chunk_size in (1, 7, len(complete + trailer)):
                 with self.subTest(trailer=trailer[:20], chunk_size=chunk_size):
@@ -187,6 +205,8 @@ class DrawingDecoderTest(unittest.TestCase):
                         events.extend(decoder.feed(wire[index : index + chunk_size]))
                     decoder.end()
                     self.assertTrue(decoder.done)
+                    self.assertEqual(decoder.meter.tail_warning, warning)
+                    self.assertEqual(decoder.meter.output_tokens, tokens)
                     self.assertEqual(decoder.reason, "stop")
                     self.assertEqual(events, [{"type": "text", "text": SVG}])
 
@@ -257,7 +277,8 @@ class DrawingTransportTest(unittest.TestCase):
 
         with (
             upstream(reply) as attempts,
-            patch.object(intel, "GENERATION_TIMEOUT", 0.2),
+            patch.object(intel, "GENERATION_TIMEOUT", 5),
+            patch.object(intel.policy, "TAIL_SECONDS", 0.2),
         ):
             try:
                 started = time.monotonic()
@@ -330,11 +351,14 @@ class DrawingTransportTest(unittest.TestCase):
 
         with (
             upstream(reply) as attempts,
-            patch.object(intel, "GENERATION_TIMEOUT", 0.3),
+            patch.object(intel, "GENERATION_TIMEOUT", 5),
+            patch.object(intel.policy, "TAIL_SECONDS", 0.3),
         ):
             try:
+                start = time.monotonic()
                 events = list(drawing_request())
                 self.assertEqual(events[-1], {"type": "finish", "reason": "stop"})
+                self.assertLess(time.monotonic() - start, 1.0)
                 self.assertEqual(len(attempts), 1)
             finally:
                 release.set()
@@ -409,7 +433,7 @@ class DrawingTransportTest(unittest.TestCase):
                         "type": "text",
                         "text": RESULT["choices"][0]["message"]["content"],
                     },
-                    {"type": "finish", "reason": None},
+                    {"type": "finish", "reason": "stop"},
                 ],
             )
             self.assertEqual(len(attempts), 1)

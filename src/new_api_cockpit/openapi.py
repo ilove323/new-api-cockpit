@@ -11,6 +11,8 @@ import re
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 
+from . import intelligence_policy as drawing_policy
+
 
 def obj(properties=None, required=(), **extra):
     return {
@@ -2388,6 +2390,23 @@ def document():
                 description="只读文本生成日志，默认统计当前启用渠道的全部上游，不按余额账本、计费分组或档位筛选，不应用余额渠道屏蔽规则。不接受 scope_id/group/tier 参数。按 request_id/attempt 去重路由记录；明确错误（含 400 等业务拒绝）计入失败，客户端取消和未知结果不计入成功率分母。关联同请求、同渠道、同尝试的错误日志读取 HTTP 错误码；没有错误码的流式失败明确标注，不推测成 500。页面不展示排除/未知列，API 保留相应计数。缺失指标 null；非完整可用率。全局 P50/P95 从原始有效样本重算，费用取历史 quota。summary 不加载历史价格组合；trends 才加载。超过 1000 个模型/渠道组合或异常 JSON 回退上限时返回 503，不返回部分合计。",
             )
         )
+    drawing_endpoint = choice(*drawing_policy.PATHS)
+    drawing_int = {"type": ["integer", "null"], "minimum": 0}
+    drawing_text = {"type": ["string", "null"]}
+    drawing_profile = obj(
+        {
+            "efforts": array(
+                choice(*drawing_policy.LEVELS),
+                description="由低到高；空列表仅使用模型默认。",
+            ),
+            "limit": {
+                **drawing_int,
+                "description": "该配置允许的最大输出预算，null 表示不下发上限。",
+            },
+            "parameter": drawing_text,
+            "stream_usage": BOOL,
+        }
+    )
     intelligence_models = obj(
         {
             "rows": array(
@@ -2396,16 +2415,75 @@ def document():
                         "model": text(),
                         "group": text(),
                         "available_groups": array(text()),
-                        "channel_id": integer(),
-                        "channel_type": integer(),
-                        "endpoint": choice("openai", "anthropic"),
+                        "channel_id": drawing_int,
+                        "channel_type": drawing_int,
+                        "endpoint": drawing_endpoint,
+                        "protocols": obj(
+                            {name: drawing_profile for name in drawing_policy.PATHS},
+                            description="仅列当前可选的协议。",
+                        ),
                     }
                 )
             ),
             "key_name": text(),
             "prompt": text(),
+            "limits": obj(
+                {
+                    "outputs": array(integer()),
+                    "standard": integer(),
+                    "deep": integer(),
+                    "margin": integer(),
+                },
+                description="可选输出预算及普通、长时、客户端余量秒数。",
+            ),
         }
     )
+    drawing_details = {
+        "settings": obj(
+            {
+                "endpoint": drawing_endpoint,
+                "effort": drawing_text,
+                "max_tokens": drawing_int,
+                "timeout_seconds": integer(),
+            },
+            description="本轮发给 New API 的协议、档位、上限及生成期限。null 表示省略参数。",
+        ),
+        "request_id": drawing_text,
+        "first_event_ms": drawing_int,
+        "first_text_ms": drawing_int,
+        "last_text_ms": drawing_int,
+        "generation_ms": drawing_int,
+        "elapsed_ms": integer(),
+        "wire_bytes": integer(),
+        "tokens_per_second": {
+            "type": ["number", "null"],
+            "description": "输出 Token / 生成用时，含等待和思考。",
+        },
+        "tail_warning": drawing_text,
+        "usage": obj(
+            {
+                "input_tokens": drawing_int,
+                "output_tokens": drawing_int,
+                "reasoning_tokens": drawing_int,
+                "source": {
+                    "type": ["string", "null"],
+                    "enum": ["response", "log", None],
+                },
+            },
+            description="推理 Token 为明细，不要再加到输出中。未知为 null。",
+        ),
+        "cost": obj(
+            {
+                "status": choice("confirmed", "pending", "unknown"),
+                "amount_usd": REPORT_MONEY,
+                "currency_display": CURRENCY_DISPLAY,
+                "reported_effort": drawing_text,
+                "channel_id": drawing_int,
+                "stream_error": BOOL,
+            },
+            description="仅凭匹配的 New API 消费日志确认费用。未确认无金额；普通用户无渠道信息。",
+        ),
+    }
     ops.extend(
         [
             operation(
@@ -2414,7 +2492,7 @@ def document():
                 "查询可测试模型与自动分组",
                 "智力测试",
                 intelligence_models,
-                description="允许启用用户的登录会话或管理员 PAT。管理员查询官方 /api/models/ 管理目录（含渠道模型，最多 2000 条记录），并按文本能力过滤；普通用户通过自己的会话查询 /api/user/models（最多 10000 个模型名），不借用管理员凭据。两者均与当前启用渠道和本人可用分组取交集，不依赖公开价格页开关。优先用户组，否则按组名排序；组内按优先级降序、ID 升序选择测试协议的参考渠道。channel_id/channel_type 表示该参考渠道，类型 14 用 anthropic（Messages），其他用 openai（Chat Completions）；普通用户请求不会固定渠道。不创建 PAT/KEY，不保存测试结果。",
+                description="仅当前账号。管理员查看管理目录中的文本模型，普通用户查看本人可用模型，均与可用分组及启用渠道交叉核验。endpoint 为默认协议，protocols 为可选配置。优先当前用户组，其次按组名；组内优先高优先级、低 ID 的渠道。普通用户的渠道字段为 null。读取目录不创建 PAT 或 KEY。",
             ),
             operation(
                 "POST",
@@ -2425,7 +2503,7 @@ def document():
                     {
                         "model": text(),
                         "group": text(),
-                        "endpoint": choice("openai", "anthropic"),
+                        "endpoint": drawing_endpoint,
                         "channel_id": {
                             "type": ["integer", "null"],
                             "description": "管理员固定渠道的 ID；普通用户为 null。",
@@ -2435,7 +2513,12 @@ def document():
                             "description": "管理员固定渠道的类型；普通用户为 null。",
                         },
                         "key_name": text(),
-                        "elapsed_ms": integer(),
+                        **drawing_details,
+                        "stop_reason": drawing_text,
+                        "complete": BOOL,
+                        "artifact_status": choice(
+                            "oversized", "svg", "html", "unavailable"
+                        ),
                         "html": {"type": ["string", "null"]},
                         "svg": {
                             "type": ["string", "null"],
@@ -2446,14 +2529,39 @@ def document():
                     }
                 ),
                 body=obj(
-                    {"model": text(maxLength=256)},
+                    {
+                        "model": text(minLength=1, maxLength=256),
+                        "protocol": {
+                            **choice("auto", *drawing_policy.PATHS),
+                            "default": "auto",
+                        },
+                        "effort": {
+                            **choice("auto", "default", *drawing_policy.LEVELS),
+                            "default": "auto",
+                            "description": "auto 使用该协议配置的最高档，default 不传档位。",
+                        },
+                        "max_tokens": integer(
+                            1,
+                            enum=list(drawing_policy.LIMITS),
+                            description="省略则按协议及思考档位自动选择；不能超过该模型的 limit。",
+                        ),
+                    },
                     ("model",),
                     additionalProperties=False,
                 ),
                 example={"model": "gpt-6-astra"},
                 header=("X-Intelligence-Request", "1"),
                 effect="write",
-                description="使用原始英文提示词 Generate an SVG of a pelican riding a bicycle，不附加系统提示词；不要求动画。使用流式模型调用，不创建后台任务或测试历史。Accept: text/event-stream 返回 status/text/heartbeat/result/error 事件；默认收集同一次调用后返回 JSON。SSE 响应开始后的错误通过 error 事件返回，不能仅凭 HTTP 200 判断成功。所有启用用户的登录会话均可使用。开始时重新选择本人可用分组及渠道，Anthropic 渠道（类型 14）调用 /v1/messages，其他调用 /v1/chat/completions；管理员通过指定渠道机制固定路由；普通用户使用不带渠道后缀的 KEY，交给 New API 在所选分组正常路由，响应 channel_id/channel_type 为 null。失败不自动换协议或重试。当前用户名下复用 cockpit-智力测试专用 KEY，没有才通过官方 API 创建；普通用户使用本人的已验证登录会话操作 KEY，不补建 PAT；自动改组并限制为所选模型。首次创建永久有效、无限 KEY 额度，仍扣账户余额；已有 KEY 额度/到期/启禁配置不重置。只允许 model，不允许指定用户、渠道、分组、凭据或题目。同一用户并发返回 409；生成总时限 300 秒，持续输出不重置时限；Cockpit 不设置输出 Token 上限参数；Claude 必需的 max_tokens 由 New API 配置补齐，实际仍受上游限制。超时/失败不自动重试，可能已产生费用。测试结果只在响应中；KEY 创建/配置沿用现有审计。不支持接续或按 ID 取回结果。完整且带命名空间的 SVG 原文放入 svg，网页作为图片预览，不执行脚本或加载外部资源；html 保留兼容预览外壳，HTML 文档仍用 HTTP 沙箱；source 保留原始输出。html 为 null 时看 source/warning，不自动补代码或再次调用模型。",
+                description=(
+                    "固定原题 Generate an SVG of a pelican riding a bicycle，不加系统提示，不要求动画。"
+                    "除 model 外只接受目录支持的 protocol、effort、max_tokens。只用当前账号的专用测试 KEY（没有时创建），"
+                    "重核模型和分组。管理员固定所选渠道，普通用户走组内正常路由。默认优先最高已知思考档，可能增加费用。"
+                    "普通生成 600 秒，深度或大预算 900 秒。单用户同时一轮，全站两轮，超额不排队。"
+                    "Accept: text/event-stream 接收 status、text、heartbeat、artifact_ready、result 或 error。"
+                    "artifact_ready 可先预览，仍须等最终事件。complete 为服务端检查结果，不保证浏览器渲染或绘图质量。"
+                    "已截断时也可能提供只读 SVG，查看 stop_reason 和 warning。费用仅在 cost.status=confirmed 时有值。"
+                    "一次点击只提交一次，失败可能已计费，不能自动重放。结果不保存。"
+                ),
             ),
             operation(
                 "POST",
@@ -2654,10 +2762,27 @@ def document():
         "schema": text(),
         "example": 'event: status\ndata: {"type":"status","stage":"waiting"}\n\nevent: text\ndata: {"type":"text","text":"<svg>"}\n\n',
     }
-    paths["/cockpit/api/intelligence/test"]["post"]["responses"]["504"] = {
-        "description": "JSON 调用生成超时，可能已计费；SSE 开始后的超时通过 error 事件返回，不自动重试。",
-        "content": {"application/json": {"schema": ref("Error")}},
-    }
+    for code, meaning in [
+        ("409", "该账号已有一轮测试或配置发生变化。"),
+        ("429", "站点测试已满或上游限频，不排队、不重试。"),
+        ("502", "生成响应失败，可能已计费。"),
+        ("504", "连接、首事件、空闲或生成期限超时。"),
+    ]:
+        drawing["responses"][code] = {
+            "description": meaning + " SSE 开始后的错误通过 error 事件返回。",
+            "content": {
+                "application/json": {
+                    "schema": obj(
+                        {
+                            **SCHEMAS["Error"]["properties"],
+                            **drawing_details,
+                            "upstream_status": drawing_int,
+                        },
+                        ("error",),
+                    )
+                }
+            },
+        }
     paths["/cockpit/api/statistics/balance"]["get"]["responses"]["503"] = {
         "description": "余额不可用时返回 code/message；认证或数据库故障也可能返回通用错误。",
         "content": {

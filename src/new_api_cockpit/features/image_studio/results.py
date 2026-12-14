@@ -24,7 +24,13 @@ import struct
 import subprocess
 import sys
 import time
-from urllib.parse import quote, unquote_plus, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
+
+from ...platform.model_http import (
+    UPSTREAM_CODES,
+    contains_secret as _contains_secret,
+    safe_request_id,
+)
 
 RESULT_TIMEOUT = 30.0
 DECODE_TIMEOUT = 20.0
@@ -47,15 +53,7 @@ _PARAMS = {
     "mask",
 }
 _CODES = {
-    "moderation": {
-        "content_policy_violation",
-        "moderation_blocked",
-        "moderation",
-        "safety_violations",
-        "safety_violation",
-        "content_filter",
-        "content_filter_error",
-    },
+    **UPSTREAM_CODES,
     "params": {
         "invalid_request_error",
         "invalid_parameter",
@@ -67,24 +65,6 @@ _CODES = {
     }
     | {"invalid_" + field for field in _PARAMS}
     | {field + "_not_supported" for field in _PARAMS},
-    "quota": {
-        "insufficient_quota",
-        "quota_exceeded",
-        "billing_hard_limit_reached",
-        "billing_not_active",
-        "insufficient_balance",
-        "insufficient_user_quota",
-        "insufficient_token_quota",
-    },
-    "auth": {
-        "invalid_api_key",
-        "authentication_error",
-        "permission_denied",
-        "unauthorized",
-        "access_denied",
-        "ip_not_allowed",
-    },
-    "rate": {"rate_limit_exceeded", "rate_limit_error", "too_many_requests"},
 }
 _KNOWN_CODES = set().union(*_CODES.values())
 _ID_HEADERS = ("X-Request-Id", "X-Oneapi-Request-Id", "Request-Id")
@@ -107,43 +87,6 @@ kind = {'image/png': 0, 'image/jpeg': 1, 'image/webp': 2}[image['mime']]
 sys.stdout.buffer.write(struct.pack('!IIB', image['width'], image['height'], kind))
 sys.stdout.buffer.write(image['data'])
 """
-
-
-def _contains_secret(value, secrets, *, identifiers=True):
-    lowered = value.casefold()
-    if not identifiers:
-        # Catch partially percent-escaped secrets in provider URLs as well as
-        # whole-string URL/base64 encodings; never pass the model key in a GET.
-        lowered += "\n" + unquote_plus(value).casefold()
-    if identifiers and (
-        re.search(r"(?:^|[^a-z0-9])sk[-_]", lowered)
-        or "bearer" in lowered
-        or "://" in lowered
-    ):
-        return True
-    for secret in secrets:
-        if not isinstance(secret, str) or not secret:
-            continue
-        raw = secret.encode("utf-8", errors="replace")
-        variants = (
-            secret,
-            quote(secret, safe=""),
-            base64.b64encode(raw).decode().rstrip("="),
-            base64.urlsafe_b64encode(raw).decode().rstrip("="),
-        )
-        if any(item.casefold() in lowered for item in variants):
-            return True
-    return False
-
-
-def safe_request_id(value, secrets=()):
-    if (
-        isinstance(value, str)
-        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value)
-        and not _contains_secret(value, secrets)
-    ):
-        return value
-    return None
 
 
 def request_id(headers, secrets=()):

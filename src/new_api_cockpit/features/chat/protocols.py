@@ -7,6 +7,7 @@ with opaque provider state; no state is decrypted, guessed, or logged here.
 import json
 import re
 
+from ...platform.model_http import token_usage as _usage
 from . import config, media
 from .errors import ChatError
 from .transport import _SSE, _bad_stream, _strict_json
@@ -138,21 +139,6 @@ def validate_window(value):
         else:
             validate_state("responses", [item])
     return _bounded(value, config.EXTENDED_CONTEXT_BYTES)
-
-
-def _usage(input_tokens, output_tokens, total=None):
-    values = (input_tokens, output_tokens)
-    if any(type(v) is not int or not 0 <= v <= 9007199254740991 for v in values):
-        return None
-    total = sum(values) if total is None else total
-    if type(total) is not int or not 0 <= total <= 9007199254740991:
-        return None
-    return {
-        "type": "usage",
-        "prompt_tokens": input_tokens,
-        "completion_tokens": output_tokens,
-        "total_tokens": total,
-    }
 
 
 def validate_state(protocol, value):

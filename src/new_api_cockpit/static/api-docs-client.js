@@ -59,6 +59,9 @@
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(Object.entries(value).map(([key, data]) => [key, /password|secret|access_token|webhook_url|^key$/i.test(key) ? '（已隐藏）' : redact(data)]));
   }
+  function timeoutSeconds(request) {
+    return new URL(request.url).pathname === '/cockpit/api/intelligence/test' ? 1020 : 60;
+  }
   function createTransport({spec, origin, fetchOnce, authenticate, confirm}) {
     const checkPolicy = createPolicy(spec);
     let busy = false;
@@ -83,30 +86,30 @@
         } else {
           headers.delete('Authorization');
         }
-        return await fetchOnce(request.url, {...request.init, headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(60000)});
+        return await fetchOnce(request.url, {...request.init, headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeoutSeconds(request) * 1000)});
       } finally { busy = false; }
     };
   }
   const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
   function example(request, language) {
     const headers = {...request.init.headers};
-    const body = request.init.body;
+    const body = request.init.body, timeout = timeoutSeconds(request);
     if (language === 'python') {
       return 'import os\nimport requests\n\nheaders = ' + JSON.stringify(headers, null, 2)
         + '\nheaders["Authorization"] = "Bearer " + os.environ["ADMIN_PAT"]\n'
         + 'response = requests.request(' + JSON.stringify(request.init.method) + ', ' + JSON.stringify(request.url)
-        + ', headers=headers' + (body ? ', data=' + JSON.stringify(body) : '') + ', timeout=60, allow_redirects=False)\n'
+        + ', headers=headers' + (body ? ', data=' + JSON.stringify(body) : '') + ', timeout=' + timeout + ', allow_redirects=False)\n'
         + 'response.raise_for_status()\n' + (new URL(request.url).pathname.endsWith('/export') ? 'with open("usage.xlsx", "wb") as output:\n    output.write(response.content)' : 'print(response.json())')
         + '\n# 写请求结果不明确时先核对，不自动重试；HTTP 200 也要检查逐项结果。';
     }
     if (language === 'javascript') {
       return 'const headers = ' + JSON.stringify(headers, null, 2) + ';\nheaders.Authorization = `Bearer ${process.env.ADMIN_PAT}`;\n'
-        + 'const response = await fetch(' + JSON.stringify(request.url) + ', {\n  method: ' + JSON.stringify(request.init.method) + ',\n  headers,\n  redirect: "error",\n  signal: AbortSignal.timeout(60000),'
+        + 'const response = await fetch(' + JSON.stringify(request.url) + ', {\n  method: ' + JSON.stringify(request.init.method) + ',\n  headers,\n  redirect: "error",\n  signal: AbortSignal.timeout(' + (timeout * 1000) + '),'
         + (body ? '\n  body: ' + JSON.stringify(body) + ',' : '') + '\n});\n'
         + 'if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);\n'
         + (new URL(request.url).pathname.endsWith('/export') ? 'const bytes = await response.arrayBuffer(); // 保存为 usage.xlsx' : 'console.log(await response.json());') + '\n// 不自动重试；批量响应需要核对逐项结果。';
     }
-    return ['curl --fail-with-body --max-time 60 -X ' + request.init.method + ' ' + shellQuote(request.url),
+    return ['curl --fail-with-body --max-time ' + timeout + ' -X ' + request.init.method + ' ' + shellQuote(request.url),
       '  -H "Authorization: Bearer $ADMIN_PAT"', ...Object.entries(headers).map(([key, value]) => '  -H ' + shellQuote(key + ': ' + value)),
       ...(body ? ['  --data-raw ' + shellQuote(body)] : []), ...(new URL(request.url).pathname.endsWith('/export') ? ['  -o usage.xlsx'] : [])].join(' \\\n');
   }
