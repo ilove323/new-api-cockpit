@@ -14,15 +14,13 @@ from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 import psycopg
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import auth, balance
+from . import auth, balance, site_keys
 from .locks import USER_PAT_NAMESPACE
 
-SOURCE = "COCKPIT_PAT_SOURCE_INSTANCE_ID"
-ENCRYPTION_KEY = "COCKPIT_PAT_ENCRYPTION_KEY"
 PAT_FORMAT = re.compile(r"nap_[A-Za-z0-9]{43}")
 # Historical serialization tag, not a role or a selection key. Keep writing it
 # so registrations remain readable after a Cockpit-only rollback.
@@ -79,17 +77,24 @@ def for_request(identity, value):
 
 
 def configured():
-    # A partial configuration must fail closed, not use a legacy credential.
-    return bool(os.environ.get(SOURCE) or os.environ.get(ENCRYPTION_KEY))
+    # Reject a partial/obsolete setup instead of silently switching identity.
+    return any(
+        name in os.environ
+        for name in (
+            site_keys.MASTER,
+            "COCKPIT_PAT_SOURCE_INSTANCE_ID",
+            "COCKPIT_PAT_ENCRYPTION_KEY",
+        )
+    )
 
 
 def _settings():
     try:
-        source = str(UUID(os.environ[SOURCE]))
-        cipher = Fernet(os.environ[ENCRYPTION_KEY].encode("ascii"))
-    except (KeyError, ValueError, UnicodeError):
-        raise CredentialError("请配置有效的 Cockpit PAT 实例 ID 和加密密钥。") from None
-    return source, cipher
+        return site_keys.source_id(), site_keys.cipher("pat")
+    except (ValueError, psycopg.Error):
+        raise CredentialError(
+            "PAT 无法解密或实例未初始化，请核对 Cockpit 主密钥和监控库。"
+        ) from None
 
 
 def _check_identity(identity, user_id, scopes, role):

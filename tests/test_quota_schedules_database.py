@@ -602,7 +602,7 @@ class ScheduleDatabaseTest(unittest.TestCase):
         with (
             patch.dict(
                 os.environ,
-                {"NOTIFICATION_ENCRYPTION_KEY": Fernet.generate_key().decode()},
+                {"COCKPIT_MASTER_KEY": Fernet.generate_key().decode()},
             ),
             patch.object(
                 notifications, "load_site_name", return_value="Fixture Gateway"

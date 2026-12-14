@@ -196,9 +196,7 @@ class WecomWebhookTest(unittest.TestCase):
 
     def test_saved_webhook_is_encrypted_retained_and_not_returned(self):
         conn = MagicMock()
-        with patch.dict(
-            os.environ, NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode()
-        ):
+        with patch.dict(os.environ, COCKPIT_MASTER_KEY=Fernet.generate_key().decode()):
             notifications.save_wecom(
                 conn, {**CONFIG, "enabled": True}, {"webhook_encrypted": ""}
             )

@@ -20,6 +20,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from cryptography.fernet import Fernet
+from new_api_cockpit import site_keys, key_migration
 
 from database import MonitorTestCase
 from new_api_cockpit import (
@@ -331,7 +332,6 @@ class UserPatIssuanceTest(MonitorTestCase):
             )
         self.instance = str(uuid4())
         self.key = Fernet.generate_key()
-        self.cipher = Fernet(self.key)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), OwnerApiHandler)
         self.server.daemon_threads = True
         self.server.source_dsn = self.source_dsn
@@ -346,12 +346,15 @@ class UserPatIssuanceTest(MonitorTestCase):
             patch.dict(
                 os.environ,
                 {
-                    user_pat.SOURCE: self.instance,
-                    user_pat.ENCRYPTION_KEY: self.key.decode(),
+                    site_keys.MASTER: self.key.decode(),
                     "NEW_API_INTERNAL_URL": f"http://127.0.0.1:{self.server.server_port}",
                 },
             )
         )
+        with self.connect() as conn:
+            key_migration.initialize(
+                conn, {"COCKPIT_PAT_SOURCE_INSTANCE_ID": self.instance}
+            )
         self.enterContext(patch.object(user_pat, "_source_connection", self.source))
         self.enterContext(patch.object(quota, "connect", self.source))
         self.enterContext(
@@ -896,9 +899,7 @@ class UserPatIssuanceTest(MonitorTestCase):
     def test_wrong_key_and_swapped_owner_ciphertext_never_reach_upstream(self):
         self.resolve()
         count = len(self.server.events)
-        with patch.dict(
-            os.environ, {user_pat.ENCRYPTION_KEY: Fernet.generate_key().decode()}
-        ):
+        with patch.dict(os.environ, {site_keys.MASTER: Fernet.generate_key().decode()}):
             with self.assertRaisesRegex(user_pat.CredentialError, "无法解密"):
                 self.resolve()
         with self.connect() as conn:

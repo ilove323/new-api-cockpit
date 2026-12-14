@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
+from new_api_cockpit import site_keys, key_migration
 from database import MonitorTestCase
 
 from new_api_cockpit import (
@@ -240,11 +241,14 @@ class AdminPatStorageTest(MonitorTestCase):
             patch.dict(
                 os.environ,
                 {
-                    user_pat.SOURCE: self.source,
-                    user_pat.ENCRYPTION_KEY: Fernet.generate_key().decode("ascii"),
+                    site_keys.MASTER: Fernet.generate_key().decode("ascii"),
                 },
             )
         )
+        with self.connect() as conn:
+            key_migration.initialize(
+                conn, {"COCKPIT_PAT_SOURCE_INSTANCE_ID": self.source}
+            )
         self.verify = self.enterContext(
             patch.object(auth, "verify_pat", return_value=identity())
         )
@@ -310,18 +314,18 @@ class AdminPatStorageTest(MonitorTestCase):
                 "SELECT %s,user_id,ciphertext FROM cockpit_admin_pats",
                 (other_source,),
             )
-        with patch.dict(os.environ, {user_pat.SOURCE: other_source}):
+        with patch.object(site_keys, "source_id", return_value=other_source):
             with self.assertRaisesRegex(user_pat.CredentialError, "无法解密"):
                 user_pat.get_user_pat(ADMIN, {"user:write"}, actor_id=ADMIN["id"])
         with patch.dict(
             os.environ,
-            {user_pat.ENCRYPTION_KEY: Fernet.generate_key().decode("ascii")},
+            {site_keys.MASTER: Fernet.generate_key().decode("ascii")},
         ):
             with self.assertRaisesRegex(user_pat.CredentialError, "无法解密"):
                 user_pat.get_user_pat(ADMIN, {"user:write"}, actor_id=ADMIN["id"])
 
     def test_pre_refactor_ciphertext_works_for_both_scopes_without_rebinding(self):
-        key = Fernet(os.environ[user_pat.ENCRYPTION_KEY].encode("ascii"))
+        key = site_keys.cipher("pat")
         original = key.encrypt(
             json.dumps([self.source, ADMIN["id"], "admin-management", PAT]).encode()
         ).decode("ascii")

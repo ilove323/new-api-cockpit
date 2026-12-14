@@ -95,7 +95,7 @@ class NotificationsTest(unittest.TestCase):
 
     def test_encryption_and_public_allowlist(self):
         with patch.dict(
-            "os.environ", NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode()
+            "os.environ", COCKPIT_MASTER_KEY=Fernet.generate_key().decode()
         ):
             encrypted = notifications.cipher().encrypt(b"fixture-secret").decode()
             self.assertEqual(notifications.decrypt(encrypted), "fixture-secret")
