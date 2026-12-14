@@ -31,14 +31,19 @@ STANDARD_SECONDS = 600
 DEEP_SECONDS = 900
 CONNECT_SECONDS = 15
 FIRST_EVENT_SECONDS = 180
+DEEP_FIRST_EVENT_SECONDS = 420
 IDLE_SECONDS = 120
+DEEP_IDLE_SECONDS = 300
 TAIL_SECONDS = 4
 HEARTBEAT_SECONDS = 5
 # Leave time for KEY preparation, the accounting tail, session and proxy overhead.
 CLIENT_MARGIN = PREPARE_SECONDS + TAIL_SECONDS + 45
 
 
-class IntelligenceError(ValueError):
+# http.client treats *any* ValueError inside _read_next_chunk_size as a
+# malformed chunk and replaces it with IncompleteRead. Keep our timeouts and
+# cancellation outside that hierarchy, including when stalled between chunks.
+class IntelligenceError(Exception):
     status = 400
     uncertain = False
     code = "INVALID_TEST"

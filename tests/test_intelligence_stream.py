@@ -158,7 +158,7 @@ class DrawingDecoderTest(unittest.TestCase):
         for endpoint, wire in cases:
             with (
                 self.subTest(endpoint=endpoint, size=len(wire)),
-                self.assertRaises(ValueError),
+                self.assertRaises((ValueError, intel.GenerationError)),
             ):
                 decoder = DrawingStream(endpoint)
                 list(decoder.feed(wire))

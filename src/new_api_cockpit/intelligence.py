@@ -141,7 +141,14 @@ def _response(
                     else:
                         sock.settimeout(min(2, timeout))
                     detail = json.loads(response.read(16384))
-                except (HTTPException, ValueError, TypeError, RecursionError, OSError):
+                except (
+                    HTTPException,
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                    OSError,
+                    GenerationTimeout,
+                ):
                     pass
                 failure = upstream_failure(detail, response.status)
                 if not generation:
@@ -200,8 +207,6 @@ def _response(
             else Unavailable("New API 查询超时，请稍后重新选择模型。")
         ) from None
     except (OSError, HTTPException, ValueError, RecursionError, TypeError) as exc:
-        if isinstance(exc, IntelligenceError):
-            raise
         if connecting:
             raise Unavailable(
                 "无法连接 New API，尚未发起生成。", code="CONNECT_FAILED"
@@ -291,7 +296,8 @@ def stream_upstream(
                 meter.usage(result.get("usage"))
                 text, reason = generated_text(result, endpoint)
                 if text:
-                    meter.progress(text=True)
+                    if text.strip():
+                        meter.progress(text=True)
                     yield {"type": "text", "text": text}
                 clock.terminal()
                 yield {"type": "finish", "reason": reason}

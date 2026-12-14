@@ -35,9 +35,16 @@
   .intelligence-actions { grid-column: span 2; }
 }
 @media (max-width:550px) {
+  .intelligence-controls .intelligence-group-control,
+  .intelligence-controls .intelligence-protocol-control { grid-column: span 2; }
   .intelligence-preview { height: 60vh; }
   .intelligence-page .page-heading { flex-wrap: wrap; }
   #intelligence-result-info { overflow-wrap: anywhere; }
   .intelligence-values { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .intelligence-page .table-toolbar { flex-wrap: wrap; }
+}
+
+@media (max-width:370px) {
+  .intelligence-controls label { grid-column: span 2; }
+  .intelligence-values { grid-template-columns: repeat(auto-fit, minmax(100px,1fr)); }
 }

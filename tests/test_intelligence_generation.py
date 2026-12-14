@@ -323,6 +323,51 @@ class ResponseAccounting(unittest.TestCase):
                 )
                 self.assertEqual(result["cost"], {"status": "unknown"})
 
+    def test_responses_recognizes_reasoning_items_and_recovers_only_the_missing_suffix(
+        self,
+    ):
+        for prefix in ("\n", SVG[:8], SVG):
+            wire = (
+                sse({"type": "response.output_text.delta", "delta": prefix})
+                + sse(
+                    {
+                        "type": "response.output_item.added",
+                        "item": {"type": "reasoning"},
+                    }
+                )
+                + sse(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "reasoning",
+                            "encrypted_content": "fixture-never-visible",
+                        },
+                    }
+                )
+                + sse({"type": "response.completed", "response": responses()})
+            )
+            with self.subTest(prefix=prefix), gateway(streamed(wire)) as (calls, _):
+                events = list(
+                    intel.run_events(
+                        ACTOR, "fixture-pat", {"model": LUNA, "protocol": "responses"}
+                    )
+                )
+            self.assertIn({"type": "status", "stage": "thinking"}, events)
+            result = events[-1]["result"]
+            self.assertNotIn("fixture-never-visible", str(events))
+            self.assertEqual(result["source"].strip(), SVG)
+            self.assertEqual(result["svg"], SVG)
+            self.assertEqual(len(calls), 1)
+        mismatch = sse(
+            {"type": "response.output_text.delta", "delta": "<svg>unrelated"}
+        ) + sse({"type": "response.completed", "response": responses()})
+        with (
+            gateway(streamed(mismatch)),
+            self.assertRaises(intel.GenerationError) as changed,
+        ):
+            draw(protocol="responses")
+        self.assertEqual(changed.exception.code, "RESPONSE_MISMATCH")
+
     def test_claude_cache_and_cumulative_output_do_not_double_count(self):
         parser = stream.DrawingStream("anthropic")
         initial = {
@@ -546,6 +591,82 @@ class WireBudget(unittest.TestCase):
 
 
 class TimeAndCancellation(unittest.TestCase):
+    def test_silent_reasoning_after_first_character_uses_a_deep_budget_without_resetting_absolute_deadline(
+        self,
+    ):
+        meter = Meter(started=0)
+        clock = intel.Clock(meter, policy.DEEP_SECONDS)
+        with patch("time.monotonic", return_value=0):
+            decoder = stream.DrawingStream("responses", meter)
+        with patch("time.monotonic", return_value=4.11):
+            list(
+                decoder.feed(sse({"type": "response.output_text.delta", "delta": "\n"}))
+            )
+            self.assertIsNone(meter.first_text_ms)
+            list(
+                decoder.feed(sse({"type": "response.output_text.delta", "delta": "<"}))
+            )
+        with patch("time.monotonic", return_value=124.12):
+            self.assertGreater(clock.remaining(), 0)
+        with patch("time.monotonic", return_value=235):
+            list(
+                decoder.feed(
+                    sse(
+                        {
+                            "type": "response.output_item.done",
+                            "item": {"type": "reasoning"},
+                        }
+                    )
+                )
+            )
+        with patch("time.monotonic", return_value=400):
+            self.assertGreater(clock.remaining(), 0)
+            list(
+                decoder.feed(
+                    b": heartbeat\n\n"
+                    + sse({"type": "response.output_text.delta", "delta": " "})
+                )
+            )
+        with (
+            patch("time.monotonic", return_value=536),
+            self.assertRaises(intel.GenerationTimeout) as raised,
+        ):
+            clock.remaining()
+        self.assertEqual(raised.exception.code, "IDLE_TIMEOUT")
+        with (
+            patch("time.monotonic", return_value=901),
+            self.assertRaises(intel.GenerationTimeout) as raised,
+        ):
+            clock.remaining()
+        self.assertEqual(raised.exception.code, "GENERATION_TIMEOUT")
+
+    def test_idle_between_http_chunk_sizes_is_not_misreported_as_a_broken_socket(self):
+        release = threading.Event()
+
+        def hold(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            chunk = sse({"type": "response.output_text.delta", "delta": "<"})
+            handler.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+            handler.wfile.flush()
+            release.wait(2)
+
+        try:
+            with (
+                gateway(hold) as (calls, _),
+                patch.object(policy, "DEEP_IDLE_SECONDS", 0.15),
+            ):
+                with self.assertRaises(intel.GenerationTimeout) as raised:
+                    draw(protocol="responses")
+                self.assertEqual(raised.exception.code, "IDLE_TIMEOUT")
+                self.assertEqual(raised.exception.status, 504)
+                self.assertEqual(raised.exception.upstream_status, 200)
+                self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+
     def test_heartbeats_and_close_while_waiting_for_response_headers(self):
         closed = threading.Event()
 

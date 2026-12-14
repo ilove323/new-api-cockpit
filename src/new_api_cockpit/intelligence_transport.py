@@ -25,9 +25,11 @@ class Clock:
         self.cancel = Event()
         self.deadline = meter.started + seconds
         self.tail = None
-        self.first = max(
-            policy.FIRST_EVENT_SECONDS, 300 if seconds >= policy.DEEP_SECONDS else 0
+        deep = seconds >= policy.DEEP_SECONDS
+        self.first = (
+            policy.DEEP_FIRST_EVENT_SECONDS if deep else policy.FIRST_EVENT_SECONDS
         )
+        self.idle = policy.DEEP_IDLE_SECONDS if deep else policy.IDLE_SECONDS
 
     def check(self):
         if self.cancel.is_set():
@@ -50,7 +52,7 @@ class Clock:
                     "等待模型首个有效响应超时。", code="FIRST_EVENT_TIMEOUT"
                 )
         else:
-            idle = self.meter.progress_at + policy.IDLE_SECONDS - now
+            idle = self.meter.progress_at + self.idle - now
             if idle <= 0:
                 raise GenerationTimeout(
                     "模型长时间没有新的思考或文本输出。", code="IDLE_TIMEOUT"
@@ -121,13 +123,17 @@ def read_stream(chunks, parser, clock):
                 clock.terminal()
                 yield dict(type="terminal", reason=parser.reason)
         parser.end()
-    except (OSError, HTTPException, ValueError, RecursionError) as exc:
+    except (OSError, HTTPException, ValueError, RecursionError, GenerationError) as exc:
         if not parser.complete:
             raise
         # Transport issues must not destroy a drawing with a valid protocol
         # terminal. Tell the UI that its usage trailer may not be trustworthy.
         clock.meter.tail_warning = clock.meter.tail_warning or (
-            "TAIL_TIMEOUT" if isinstance(exc, TimeoutError) else "TAIL_INTERRUPTED"
+            exc.code
+            if isinstance(exc, GenerationError)
+            else "TAIL_TIMEOUT"
+            if isinstance(exc, TimeoutError)
+            else "TAIL_INTERRUPTED"
         )
     yield dict(type="finish", reason=parser.reason)
 

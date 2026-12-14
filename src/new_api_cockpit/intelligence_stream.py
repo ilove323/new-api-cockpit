@@ -1,5 +1,6 @@
 """Strict incremental drawing decoder. Never retain reasoning or arbitrary errors."""
 
+import hashlib
 import json
 import re
 import time
@@ -222,6 +223,8 @@ class DrawingStream:
         self.active = None
         self.blocks = 0
         self.has_text = False
+        self.text_digest = hashlib.sha256() if endpoint == "responses" else None
+        self.text_length = 0
         self.thinking = False
         self.event_name = ""
 
@@ -338,9 +341,17 @@ class DrawingStream:
         if not isinstance(value, str):
             raise ValueError("Invalid text delta")
         if value:
-            self.meter.progress(text=True)
-            self.has_text = True
-            self.thinking = False
+            raw = value.encode("utf-8")
+            if self.text_digest is not None:
+                self.text_digest.update(raw)
+                self.text_length += len(value)
+            # A gateway may open the assistant message with a newline before
+            # silent reasoning. Keep source fidelity without starting the
+            # shorter post-output timer or counting blank pings as progress.
+            if value.strip():
+                self.meter.progress(text=True)
+                self.has_text = True
+                self.thinking = False
             yield {"type": "text", "text": value}
 
     def _thinking(self):
@@ -387,10 +398,19 @@ class DrawingStream:
             self.refused = True
         elif kind == "response.output_text.delta":
             yield from self._text(value.get("delta"))
+        elif kind in ("response.output_item.added", "response.output_item.done"):
+            item = value.get("item")
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                # Some routes only emit encrypted reasoning items, no text.
+                # The lifecycle event is enough; do not keep item contents.
+                yield from self._thinking()
         elif kind in (
             "response.reasoning_summary_text.delta",
             "response.reasoning_text.delta",
             "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_text.done",
         ):
             yield from self._thinking()
         elif kind in ("response.completed", "response.incomplete"):
@@ -406,8 +426,23 @@ class DrawingStream:
             if self.refused:
                 self.reason = "refusal"
             self.meter.usage(response.get("usage"))
-            if not self.has_text and text:
-                yield from self._text(text)
+            if text:
+                # A few compatible gateways only stream a prefix. As in chat,
+                # append the missing suffix once, never a second full drawing.
+                # Compare a digest instead of retaining an unbounded transcript.
+                prefix = text[: self.text_length]
+                if (
+                    hashlib.sha256(prefix.encode()).digest()
+                    == self.text_digest.digest()
+                ):
+                    yield from self._text(text[self.text_length :])
+                elif not self.has_text:
+                    yield from self._text(text)
+                else:
+                    raise GenerationError(
+                        "流式正文和最终回复不一致，已保留收到的源码。",
+                        code="RESPONSE_MISMATCH",
+                    )
             self.done = True
 
     def _anthropic(self, value):

@@ -221,12 +221,18 @@
     progress('generating');
   }
   function appendText(text,model){
+    if(!sourceNode){
+      sourceNode=document.createTextNode('');
+      $('intelligence-source').replaceChildren(sourceNode);
+    }
+    if(!received&&!text.trim()){
+      sourceNode.appendData(text);
+      return;
+    }
     const first=received===0;
     received+=Array.from(text).length;
     pendingText.push(text);
     if(first){
-      sourceNode=document.createTextNode('');
-      $('intelligence-source').replaceChildren(sourceNode);
       $('intelligence-result').hidden=false;
       $('intelligence-result-info').textContent=model+' · 生成中';
       tab(true);flush();
@@ -317,6 +323,7 @@
         if(current!==ticket||signal.aborted)return;
         if(event.type==='status'){
           if(event.settings?.timeout_seconds>0)arm(event.settings.timeout_seconds);
+          flush();
           progress(event.stage);
         }
         if(event.type==='text'&&typeof event.text==='string')appendText(event.text,model);
