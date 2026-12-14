@@ -86,7 +86,12 @@ class ManualTest(unittest.TestCase):
                 )
                 with self.subTest(path=path, method=method):
                     response = client.open(path, method=method)
-                    self.assertEqual(response.status_code, 403)
+                    # The private inter-process channel is hidden even from
+                    # authenticated administrators and has no public resource.
+                    expected = (
+                        404 if rule.endpoint == "internal_chat_preferences" else 403
+                    )
+                    self.assertEqual(response.status_code, expected)
                     self.assertNotIn("Set-Cookie", response.headers)
 
     def test_manual_requires_login_preserves_path_and_hides_admin_navigation(self):

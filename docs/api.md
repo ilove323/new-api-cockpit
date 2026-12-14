@@ -855,6 +855,19 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 网页只在选中第四个排名标签时读取，重复选中复用当前查询结果；重新查询时间范围后失效，不增加逐用户 New API 调用。
 现有统计与 Excel 导出不变，渠道分流暂不加入 Excel。
 
+## 模型设置接口
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `POST` | `/cockpit/api/model-settings` | 查看和保存 AI 助手、生图工作站的模型补充参数 |
+
+仅登录会话可用，使用 `Content-Type: application/json` 和 `X-Cockpit-Settings: 1`。传 `{"feature":"chat","token_id":23}` 或把功能改成 `image`，返回本人的可用目录和 `site_editable`。不提交模型请求。
+保存时在原请求中添加目录里的 `model`（模型 ID）、`revision`、`scope`（`personal` 或管理员的 `site`）和 `settings`。保存是替换该范围内的补充项，空对象清除。目录变更返回 409，权限不足返回 403，限流返回 429；重新读取后再操作。
+
+- 对话：例如 `{"protocol":"responses","effort":"high","max_output_tokens":8192}`。只可从已声明协议中选择，协议缺失时可补充。支持工具、上下文大小、输出长度参数与流式用量。
+- 图片：例如 `{"generation":true,"response":"b64_json","sizes":["1024x1024"]}`。还可补充改图模式、质量和格式。不能填写上游地址、KEY、渠道或放开网络限制。
+- 站点默认按相同路由范围生效；个人设置不改变令牌权限，也不能解除管理员限制。网关明确声明的能力优先。
+
 ## 智力测试接口
 
 | 方法 | 路径 | 用途 |
