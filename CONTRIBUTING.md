@@ -29,7 +29,6 @@ tests/node_modules/.bin/tsc -p frontend/studio/tsconfig.json
 - 在隔离 PostgreSQL 环境执行 `.venv/bin/python tests/required.py`。单独运行的项目用 `tests/required.py 测试模块或类`，例如 `test_image_receipts.ReceiptRedisIntegration`。SDK、Redis、源库授权、实际镜像分开执行；真实站点源表检查是另行选择的只读操作，不属于 CI。
 - `npm ci --prefix tests --ignore-scripts` 安装锁定的测试工具。执行 `tests/node_modules/.bin/playwright install --only-shell chromium` 和 `bash tests/check-node.sh web`，在 Linux 上需要系统库时给安装命令增加 `--with-deps`。也可设置 `COCKPIT_BROWSER_EXECUTABLE` 指向已有 Chromium。独立脚本使用项目的 `.venv/bin/python` 或 `COCKPIT_PYTHON`。除了 Node 用例，还会启动 `tests/browser/*.cjs`；不读取付费生图中继。
 - Excel 下载另跑 `.venv/bin/python tests/browser/workbooks.py`，必须显式设置 `COCKPIT_BROWSER_TEST_DSN`，只接收本机 Unix socket 或 `127.0.0.1` 上专用的 `cockpit_browser_fixture` 库。用空库和临时账号，脚本会创建并删除自己的随机 schema。Chromium 操作实际页面，通过本地 Flask 和 PostgreSQL 下载并回读工作簿，包括分两个页面的同名用户、未提交的时间、分令牌和长名单 POST。验证账本与筛选两种范围，USD 界面仍只导出 RMB。
-- 插件：先 `npm ci --prefix vsix --ignore-scripts`，再 `bash tests/check-node.sh vsix`；原生宿主用 `npm --prefix vsix run test:host`，不设置 `COCKPIT_DIAGNOSTIC_ORIGIN`。本地需安装 VS Code，Linux 无桌面时前置 `xvfb-run -a`。每次用新配置目录，真正运行激活及编辑器保存检查才算通过。
 - [性能复测](docs/performance.md#隔离复测)先核对金额、Token、调用预算、扫描次数和工作簿内容。共享机器的毫秒数只作记录，固定机器才用耗时阈值。
 
 ## 开发环境
@@ -37,7 +36,9 @@ tests/node_modules/.bin/tsc -p frontend/studio/tsconfig.json
 开发启动：`.venv/bin/python -m new_api_cockpit.app`。
 Python 依赖版本范围继续在 `requirements.txt` 维护。工作站构建工具单独使用 `frontend/studio/package-lock.json` 锁定。
 VS Code 插件源码独立放在 `vsix/`；Docker 的 Node 构建阶段打包 VSIX，Python 包和运行镜像只携带安装包及清单，不带 Node 或 node_modules。开发检查与打包：`npm ci --prefix vsix --ignore-scripts`、`npm run --prefix vsix check`、`npm test --prefix vsix`、`npm run --prefix vsix package`。源码开发需要系统下载时执行 `npm run --prefix vsix bundle` 后重启应用。VS Code 宿主检查及独立 New API 接口验证见[插件说明](vsix/README.md#开发与打包)。
-CI 的镜像任务还在实际构建结果内执行 `test_runtime_image.py`：核对已安装应用与 VSIX 版本、二进制摘要、下载鉴权及无 Node/私有构建文件。测试容器禁用网络，账户身份仅在测试进程内模拟；不属于真实站点登录验收。普通源码回归不会把本机安装误当作镜像验证。
+插件测试只在开发者本机执行，不属于 GitHub CI 或发布检查。先 `npm ci --prefix vsix --ignore-scripts`，再 `bash tests/check-node.sh vsix`；原生宿主用 `npm --prefix vsix run test:host`，不设置 `COCKPIT_DIAGNOSTIC_ORIGIN`。本地需安装 VS Code，Linux 无桌面时前置 `xvfb-run -a`。每次用新配置目录，真正运行激活及编辑器保存检查才算通过。
+
+Linux CI 只验收服务端。镜像任务用 `test_runtime_image.ServerImageTest` 检查运行用户、应用安装版本以及镜像中没有 Node、源码目录或私有文件。需要额外核对内置安装包与下载行为时，在本地构建的运行镜像里单独执行 `test_runtime_image.BundledClientTest`。镜像构建仍打包插件，发布从同一个镜像导出 VSIX 和下载清单。
 在只读容器内执行聊天存储回归时，给测试用 `TMPDIR` 挂载独立可写目录，并保留大于 512 MiB 的可用空间；64/128 MiB 的进程临时盘不适合作为聊天数据卷。不要为测试下调程序的磁盘安全余量。
 提交前执行 CI 中的检查，修改数据库行为需运行 PostgreSQL 集成测试。
 测试必须使用独立数据库和虚构数据，绝不使用生产凭据。

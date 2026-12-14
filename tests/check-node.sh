@@ -29,7 +29,16 @@ case "${1:-web}" in
     done
     ;;
   vsix)
+    # Local maintainer check. The Linux release only packages the extension.
     cd vsix
+    node - <<'JS'
+const manifest = require('./package.json'), lock = require('./package-lock.json');
+if (!/^\d+\.\d+\.\d+$/.test(manifest.version) ||
+    manifest.version !== lock.version || manifest.version !== lock.packages[''].version) {
+  throw new Error('Plugin version must be stable and match the lockfile');
+}
+JS
+    npm run check
     npm run compile
     check_tests test/*.test.cjs
     ;;

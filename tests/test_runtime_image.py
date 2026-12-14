@@ -1,4 +1,4 @@
-"""Actual installed image and bundled VSIX, without account/model services.
+"""Server image checks, plus opt-in local verification of the bundled client.
 
 Run with COCKPIT_TEST_RUNTIME_IMAGE=1 only in the built runtime container.
 The normal source suite skips these checks instead of mistaking a local
@@ -19,14 +19,28 @@ from new_api_cockpit import client_downloads
 from new_api_cockpit.app import app
 
 
-@unittest.skipUnless(
+runtime_only = unittest.skipUnless(
     os.environ.get("COCKPIT_TEST_RUNTIME_IMAGE") == "1",
     "Requires the actual built runtime container",
 )
-class RuntimeImageTest(unittest.TestCase):
-    def setUp(self):
+
+
+@runtime_only
+class ServerImageTest(unittest.TestCase):
+    def test_runtime_has_no_build_or_private_files(self):
         self.assertEqual(os.getuid(), 10001)
         self.assertEqual(Path.cwd(), Path("/app"))
+        self.assertRegex(version("new-api-cockpit"), r"^\d+\.\d+\.\d+$")
+        self.assertIsNone(shutil.which("node"))
+        for name in (".git", ".env", "DEPLOYMENT.private.md", "SITES.local.md", "vsix"):
+            self.assertFalse((Path("/app") / name).exists(), name)
+
+
+@runtime_only
+class BundledClientTest(unittest.TestCase):
+    """Local maintenance check, not part of the Linux CI suite."""
+
+    def setUp(self):
         self.enterContext(
             patch("socket.socket.connect", side_effect=AssertionError("network access"))
         )
@@ -38,11 +52,8 @@ class RuntimeImageTest(unittest.TestCase):
         self.release = client_downloads.vscode_release()
         self.assertIsNotNone(self.release)
 
-    def test_installed_bundle_matches_application_and_has_no_build_or_private_files(
-        self,
-    ):
+    def test_installed_bundle_matches_manifest(self):
         release = self.release
-        self.assertRegex(version("new-api-cockpit"), r"^\d+\.\d+\.\d+$")
         payload = release.path.read_bytes()
         self.assertEqual(len(payload), release.size)
         self.assertEqual(hashlib.sha256(payload).hexdigest(), release.sha256)
@@ -56,9 +67,6 @@ class RuntimeImageTest(unittest.TestCase):
             self.assertFalse(
                 any("/node_modules/" in name for name in archive.namelist())
             )
-        self.assertIsNone(shutil.which("node"))
-        for name in (".git", ".env", "DEPLOYMENT.private.md", "SITES.local.md", "vsix"):
-            self.assertFalse((Path("/app") / name).exists(), name)
 
     def test_installed_download_is_private_and_returns_the_exact_image_bundle(self):
         client = app.test_client()
