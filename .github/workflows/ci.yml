@@ -174,7 +174,8 @@ jobs:
   vsix:
     # Use the native desktop host without changing any Linux sandbox policy
     # or installing privileged helpers from an unpacked editor archive.
-    runs-on: macos-15
+    # Keep the macOS 15 desktop coverage when hosted ARM queues time out.
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
