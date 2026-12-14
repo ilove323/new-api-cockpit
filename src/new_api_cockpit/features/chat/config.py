@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 import os
-import re
 
 from .errors import ChatError
 
@@ -134,7 +133,6 @@ class Settings:
         try:
             result = cls(
                 data_dir=os.environ.get("CHAT_DATA_DIR", "/app/data/chat"),
-                instance_id=os.environ.get("CHAT_INSTANCE_ID", ""),
                 enabled=os.environ.get("CHAT_ENABLED", "false").lower() == "true",
                 max_concurrent_runs=int(
                     os.environ.get("CHAT_MAX_CONCURRENT_RUNS", "2")
@@ -146,7 +144,6 @@ class Settings:
             )
             if result.enabled and (
                 not os.path.isabs(result.data_dir)
-                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", result.instance_id)
                 or not 1 <= result.max_concurrent_runs <= 8
                 or result.total_storage_bytes < USER_STORAGE_BYTES
                 or (

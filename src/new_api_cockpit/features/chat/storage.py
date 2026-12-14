@@ -51,6 +51,33 @@ def not_found():
     return ChatError("聊天记录不存在。", 404, "CHAT_NOT_FOUND")
 
 
+def storage_identity(fs):
+    """Adopt the only validated storage root. Never choose by mtime or user ID."""
+    with FileLock(fs, ".identity.lock", wait_seconds=5):
+        roots = [path for path in fs.listdir() if path != ".identity.lock"]
+        if not roots:
+            instance = "cockpit-" + uuid4().hex
+            fs.mkdir(instance)
+            fs.write_json(
+                f"{instance}/storage.json",
+                {"v": 1, "instance_id": instance},
+                exclusive=True,
+            )
+            return instance
+        if len(roots) == 1 and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", roots[0]):
+            marker = f"{roots[0]}/storage.json"
+            if fs.exists(marker) and fs.read_json(marker) == {
+                "v": 1,
+                "instance_id": roots[0],
+            }:
+                return roots[0]
+        raise ChatError(
+            "聊天存储标识缺失或存在多份实例，请核对数据目录。",
+            503,
+            "CHAT_STORAGE_CORRUPT",
+        )
+
+
 @dataclass(frozen=True)
 class ConversationScope:
     principal: object
@@ -104,9 +131,9 @@ class ChatStore:
 
     def __init__(self, settings):
         if (
-            not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", settings.instance_id)
-            or not 1 <= settings.max_concurrent_runs <= 8
-        ):
+            settings.instance_id
+            and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", settings.instance_id)
+        ) or not 1 <= settings.max_concurrent_runs <= 8:
             raise ChatError("聊天配置无效。", 503, "CHAT_CONFIG_INVALID")
         self.settings, self.prefix = settings, settings.instance_id
         self.fs = SafeFS(settings.data_dir)
@@ -116,6 +143,8 @@ class ChatStore:
         self._read_cache = OrderedDict()
         self._read_cache_lock = threading.Lock()
         try:
+            if not self.prefix:
+                self.prefix = storage_identity(self.fs)
             for suffix in (
                 "",
                 "/users",
