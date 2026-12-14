@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Restore only in a new, networkless, disposable PostgreSQL instance.
+set -Eeuo pipefail
+set +x
+umask 077
+[[ $# == 1 && -d "$1" ]] || { echo '用法：verify-backup 备份批次目录' >&2; exit 1; }
+cd -P -- "$1"
+sha256sum -c --quiet SHA256SUMS
+ref=$(cat postgres-image)
+[[ $ref =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+docker image inspect "$ref" >/dev/null
+# Never attach a real PGDATA directory or use an operator's default client DSN.
+tmp=$(mktemp -d)
+admin=restore_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+container=
+cleanup() {
+    if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+trap 'echo "隔离恢复失败，阶段 $step；没有连接在用数据库。" >&2' ERR
+step=init
+container=$(docker run -d --network none --pull never --memory 1g --cpus 1.5 \
+    -e POSTGRES_HOST_AUTH_METHOD=trust -e "POSTGRES_USER=$admin" -e POSTGRES_DB=postgres \
+    "$ref" -c listen_addresses='')
+for _ in {1..90}; do
+    if docker logs "$container" >"$tmp/start" 2>&1 && grep -q 'PostgreSQL init process complete' "$tmp/start" &&
+        docker exec "$container" pg_isready -U "$admin" -d postgres >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+step=roles
+docker exec -i "$container" psql -XqU "$admin" -d postgres -v ON_ERROR_STOP=1 <private/roles.sql >"$tmp/roles" 2>&1
+for db in new_api new_api_cockpit; do
+    if [[ $db == new_api_cockpit && ! -f database/$db.dump ]]; then continue; fi
+    step=$db
+    docker exec -i "$container" pg_restore -U "$admin" --exit-on-error --create -d postgres <"database/$db.dump" >"$tmp/restore" 2>&1
+    if [[ $db == new_api ]]; then
+        sql='select (select count(*) from users), (select count(*) from tokens), (select count(*) from logs), (select count(*) from channels)'
+        label='用户/令牌/日志/渠道'
+    else
+        sql='select count(*) from schema_migrations'
+        label='监控库迁移'
+    fi
+    counts=$(docker exec "$container" psql -XAtU "$admin" -d "$db" -c "$sql")
+    echo "$label：$counts"
+done
+step=files
+for d in ./*.tar.gz private/*.tar.gz; do tar -tzf "$d" >/dev/null; done
+echo "校验通过，备份已在独立临时数据库中完整恢复。未启动网关、定时任务或通知。"

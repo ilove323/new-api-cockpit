@@ -1,12 +1,10 @@
 """Owner-authorized Images use cases; external services are explicitly injected."""
 
 import logging
-import os
-from pathlib import Path
 import re
 
 from ...platform.identity import Principal, RequestAccess
-from . import contracts as image_contracts, source_routes
+from . import contracts as image_contracts, source_routes, catalog
 from .capacity import capacity as capacity
 from .capacity import health as health
 from .capacity import initialize_capacity as initialize_capacity
@@ -17,7 +15,7 @@ from .ports import SourceDb, StudioError, TokenProvider, token_id
 _dependencies = None
 
 
-def configure(tokens: TokenProvider, source_db: SourceDb):
+def configure(tokens: TokenProvider, source_db: SourceDb, rules=None):
     """Install dependencies without I/O. Call once per host setup before serving."""
     global _dependencies
     if not all(
@@ -25,7 +23,7 @@ def configure(tokens: TokenProvider, source_db: SourceDb):
         for name in ("list_tokens", "routed_models", "lease_routed_key")
     ) or not callable(getattr(source_db, "read_connection", None)):
         raise TypeError("Image Studio requires TokenProvider and SourceDb")
-    _dependencies = (tokens, source_db)
+    _dependencies = (tokens, source_db, rules)
 
 
 def _providers():
@@ -62,21 +60,26 @@ def list_tokens(user, credential=None):
     }
 
 
-def _configuration():
-    filename = os.environ.get("IMAGE_STUDIO_CAPABILITIES_FILE")
-    if not filename:
-        return image_contracts.validate_configuration(image_contracts.EMPTY_CONFIG)
+def _configuration(access, groups):
+    reader = _providers()[2]
+    if not reader:
+        raise StudioError("图片模型设置暂不可用。", 503)
+    return reader(access, groups)
+
+
+def _effective(name, routes, base, extras, advertised):
+    if name in base["models"]:
+        return base
     try:
-        with Path(filename).open("rb") as file:
-            raw = file.read(65537)
-        if len(raw) > 65536:
-            raise StudioError("图片协议配置超过 64 KiB。", 503, "IMAGE_CONTRACT_CONFIG")
-        return image_contracts.validate_configuration(image_contracts.loads(raw))
-    except image_contracts.ContractError as exc:
-        raise StudioError(str(exc), 503, "IMAGE_CONTRACT_CONFIG") from None
-    except OSError:
+        return catalog.dynamic_config(
+            name,
+            [r for r in routes if r["model"] == name],
+            name in advertised,
+            extras.get(name, []),
+        )
+    except image_contracts.ContractError:
         raise StudioError(
-            "图片协议配置无法读取，请联系管理员。", 503, "IMAGE_CONTRACT_CONFIG"
+            "图片路由或协议不匹配，请核对模型设置。", 409, "IMAGE_CONTRACT_CHANGED"
         ) from None
 
 
@@ -116,20 +119,32 @@ def _discover(user, credential, body):
         )
     ):
         raise StudioError("New API 图片模型目录响应无效。", 502)
-    config = _configuration()
+    config, extras = _configuration(access, groups)
+    advertised = {e["id"] for e in entries if e.get("image_generation")}
     authorized = {v["id"] for v in entries}
-    configured = sorted(authorized & config["models"].keys())
+    configured = sorted(
+        authorized & (config["models"].keys() | extras.keys() | advertised)
+    )
     routes = _routes(groups, configured)
     names = {
         route["model"]
         for route in routes
         if isinstance(route["model"], str) and route["model"] in configured
     }
-    return [_contract(name, routes, config) for name in sorted(names)], version
+    return (
+        [
+            _contract(
+                name, routes, _effective(name, routes, config, extras, advertised)
+            )
+            for name in sorted(names)
+        ],
+        version,
+        advertised,
+    )
 
 
 def models(user, credential, body):
-    models, _ = _discover(user, credential, body)
+    models, _, _ = _discover(user, credential, body)
     return {"models": [image_contracts.public_contract(model) for model in models]}
 
 
@@ -344,7 +359,9 @@ def run(user, credential, body, *, images=None, mask=None):
     body = parse_request(body)
     access = _access(user, credential)
     user = access.principal.as_user()
-    models, version = _discover(access, None, {"token_id": body["token_id"]})
+    models, version, advertised = _discover(
+        access, None, {"token_id": body["token_id"]}
+    )
     selected = next((m for m in models if m["id"] == body["model"]), None)
     if selected is None:
         raise StudioError("该令牌当前无权使用所选图片模型。", 403)
@@ -396,8 +413,12 @@ def run(user, credential, body, *, images=None, mask=None):
     with _providers()[0].lease_routed_key(
         access, body["token_id"], body["model"], version
     ) as (key, groups):
+        routes = _routes(groups, [body["model"]])
+        config, extras = _configuration(access, groups)
         latest = _contract(
-            body["model"], _routes(groups, [body["model"]]), _configuration()
+            body["model"],
+            routes,
+            _effective(body["model"], routes, config, extras, advertised),
         )
         if latest["revision"] != body["contract_revision"]:
             raise _refresh()

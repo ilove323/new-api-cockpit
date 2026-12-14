@@ -478,5 +478,60 @@ class ChatStorageTest(StorageFixture):
         )
 
 
+class ChatInstanceDiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temp).resolve()
+        self.settings = Settings(data_dir=str(self.root), enabled=True)
+
+    def test_concurrent_first_start_and_restore_existing_conversations(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def open_store(_):
+            store = ChatStore(self.settings)
+            try:
+                return store.prefix
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            ids = list(executor.map(open_store, range(5)))
+        self.assertEqual(len(set(ids)), 1)
+        self.assertEqual(open_store(1), ids[0])
+        self.assertTrue((self.root / ids[0] / "storage.json").is_file())
+
+    def test_preexisting_storage_is_reused_without_configuration(self):
+        principal = Principal(19, "A")
+        original = ChatStore(
+            Settings(data_dir=str(self.root), instance_id="original-site", enabled=True)
+        )
+        try:
+            cid = original.create_conversation(principal)["id"]
+        finally:
+            original.close()
+        with patch.dict(
+            os.environ, {"CHAT_ENABLED": "true", "CHAT_DATA_DIR": str(self.root)}
+        ):
+            restored = ChatStore(Settings.from_env())
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.prefix, "original-site")
+        self.assertEqual(restored.open_conversation(principal, cid).cid, cid)
+        (self.root / "other-site").mkdir()
+        with self.assertRaises(ChatError):
+            ChatStore(self.settings)
+
+    def test_missing_or_foreign_marker_never_creates_fresh_directory(self):
+        d = self.root / "old"
+        d.mkdir(mode=0o700)
+        for shape in [None, {"v": 1, "instance_id": "wrong"}]:
+            if shape:
+                (d / "storage.json").write_bytes(canonical_json(shape))
+            with self.assertRaises(ChatError):
+                ChatStore(self.settings)
+            self.assertEqual(
+                [p.name for p in self.root.iterdir() if p.is_dir()], ["old"]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

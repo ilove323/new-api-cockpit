@@ -15,7 +15,7 @@ from test_intelligence import ACTOR, CHOICE, HTML, KEY
 from test_intelligence_stream import SVG, anthropic_wire, openai_wire, sse
 from test_intelligence_transport import respond, upstream
 
-PROMPT = "Generate an SVG of a pelican riding a bicycle"
+PROMPT = "创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画"
 FABLE = "claude-fable-5-2"
 LUNA = "gpt-6-luna"
 
@@ -73,6 +73,8 @@ class RequestProfiles(unittest.TestCase):
     def test_protocols_dispatch_once_at_highest_known_effort_without_changing_the_question(
         self,
     ):
+        document = '<!doctype html><html><body><svg><circle r="15"><animate attributeName="cx" from="0" to="120" dur="3s" repeatCount="indefinite"/></circle></svg></body></html>'
+        answer = f"示例：\n```html\n{document}\n```"
         for model, channel, endpoints, options, path, wire, fields in (
             (
                 LUNA,
@@ -80,7 +82,7 @@ class RequestProfiles(unittest.TestCase):
                 ["openai"],
                 {},
                 "/v1/chat/completions",
-                openai_wire(),
+                openai_wire(content=answer),
                 {
                     "reasoning_effort": "max",
                     "max_completion_tokens": 32768,
@@ -93,8 +95,13 @@ class RequestProfiles(unittest.TestCase):
                 ["openai"],
                 {"protocol": "responses"},
                 "/v1/responses",
-                sse({"type": "response.output_text.delta", "delta": SVG})
-                + sse({"type": "response.completed", "response": responses()}),
+                sse({"type": "response.output_text.delta", "delta": answer})
+                + sse(
+                    {
+                        "type": "response.completed",
+                        "response": responses(contents=answer),
+                    }
+                ),
                 {
                     "reasoning": {"effort": "xhigh"},
                     "max_output_tokens": 32768,
@@ -107,7 +114,7 @@ class RequestProfiles(unittest.TestCase):
                 ["anthropic", "openai"],
                 {},
                 "/v1/messages",
-                anthropic_wire(),
+                anthropic_wire(content=answer),
                 {"output_config": {"effort": "max"}, "max_tokens": 32768},
             ),
             (
@@ -116,7 +123,7 @@ class RequestProfiles(unittest.TestCase):
                 ["anthropic"],
                 {},
                 "/v1/messages",
-                anthropic_wire(),
+                anthropic_wire(content=answer),
                 {
                     "output_config": {"effort": "max"},
                     "thinking": {"type": "adaptive"},
@@ -129,7 +136,7 @@ class RequestProfiles(unittest.TestCase):
                 ["gemini"],
                 {},
                 "/v1/chat/completions",
-                openai_wire(),
+                openai_wire(content=answer),
                 {"reasoning_effort": "xhigh", "max_tokens": 32768},
             ),
             (
@@ -138,7 +145,7 @@ class RequestProfiles(unittest.TestCase):
                 ["openai"],
                 {},
                 "/v1/chat/completions",
-                openai_wire(),
+                openai_wire(content=answer),
                 {"reasoning_effort": "high", "max_tokens": 32768},
             ),
             (
@@ -147,7 +154,12 @@ class RequestProfiles(unittest.TestCase):
                 ["openai-response"],
                 {},
                 "/v1/responses",
-                sse({"type": "response.completed", "response": responses()}),
+                sse(
+                    {
+                        "type": "response.completed",
+                        "response": responses(contents=answer),
+                    }
+                ),
                 {"store": False},
             ),
         ):
@@ -179,7 +191,10 @@ class RequestProfiles(unittest.TestCase):
                     }
                 ],
             )
-            self.assertEqual(result["source"], SVG)
+            self.assertEqual(result["source"], answer)
+            self.assertEqual(result["html"], document)
+            self.assertEqual(result["artifact_status"], "html")
+            self.assertIsNone(result["svg"])
             self.assertTrue(result["complete"])
             self.assertNotIn("private-reasoning", json.dumps(result))
             self.assertEqual(

@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Linux, Docker Compose 2.30+. Never source a configuration file as shell code.
+set -Eeuo pipefail
+set +x
+umask 077
+cd -P -- "$(dirname -- "$0")"
+root=$PWD
+fail() { echo "停止：$*" >&2; exit 1; }
+[[ "$root" != / && ! -L "$0" ]] || fail "请在实例目录运行。"
+exec 9< .
+flock -n 9 || fail "另一项维护操作尚未结束。"
+work=$(mktemp -d /tmp/new-api-ctl.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT TERM HUP
+
+usage() {
+    cat <<'HELP'
+./ctl install --mode http|https|dual|redirect --host IP或域名 [--cert 证书 --key 私钥]
+              [--base-only] [--subnet 172.28.241.0/24] [--bind IP] [--http-port 80] [--https-port 443]
+./ctl resume-install                    只续作未完成的首装
+./ctl attach 网关网络 数据库网络          生成独立接入模板，不启动服务
+./ctl status | check | up | restart 服务
+./ctl nginx-test | nginx-reload
+./ctl backup | rollback 备份批次 cockpit|nginx|new-api
+./ctl compose 参数...                   手动 Compose，已选定项目、文件和配置
+HELP
+}
+die_if_link() { local p; for p in "$@"; do [[ ! -L $p ]] || fail "拒绝符号链接：$p"; done; }
+new_site() {
+    die_if_link config data backups .env docker-compose.yml cockpit.yml
+    [[ -z $(find . -mindepth 1 -maxdepth 1 ! -name docker-compose.yml ! -name cockpit.yml ! -name ctl -print -quit) ]] ||
+        fail "首装目录只放 ctl 和所需的 Compose 文件，请勿在已有实例目录运行。"
+}
+image() {
+    local file=docker-compose.yml ref
+    [[ $1 != cockpit ]] || file=cockpit.yml
+    ref=$(awk -v s="$1:" '$1==s && NF==1 {found=1;next} found && $1=="image:" {print $2;exit}' "$file")
+    [[ "$ref" =~ ^[a-zA-Z0-9._/-]+:[a-zA-Z0-9_.-]+@sha256:[a-f0-9]{64}$ ||
+       ( $1 == cockpit && "$ref" =~ ^cockpit-local:[a-zA-Z0-9_.-]+$ ) ]] ||
+        fail "$1 必须明确指定版本和摘要。"
+    echo "$ref"
+}
+pull_if_missing() {
+    local ref; ref=$(image "$1")
+    if ! docker image inspect "$ref" >/dev/null 2>&1; then
+        [[ $ref != cockpit-local:* ]] || fail "未找到本地构建镜像。"
+        docker pull "$ref"
+    fi
+}
+check_package() {
+    local ref signature; ref=$(image cockpit)
+    signature=$(docker run --rm --network none --read-only --entrypoint python "$ref" /app/setup/maintenance.py manifest)
+    [[ "$signature" == '@MANIFEST@' ]] || fail "镜像版本、迁移清单或安装资源与 ctl 不一致。"
+}
+
+# Only the selected, explicitly named values are handed to Compose. Passwords
+# themselves stay raw; only the URI components are percent encoded.
+uri_component() {
+    local LC_ALL=C i c out=
+    for ((i=0;i<${#1};i++)); do
+        c=${1:i:1}
+        case "$c" in [a-zA-Z0-9.~_-]) out+=$c;; *) printf -v c '%%%02X' "'$c"; out+=$c;; esac
+    done
+    printf %s "$out"
+}
+read_settings() {
+    local file=$1 line name value seen=" "
+    die_if_link "$file"
+    [[ -s $file ]] || fail "缺少 $file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z $line || $line == \#* ]] && continue
+        name=${line%%=*}; value=${line#*=}
+        [[ $name =~ ^[A-Z][A-Z0-9_]*$ && $line == *=* && $line != *$'\r'* && $seen != *" $name "* ]] ||
+            fail "$file 格式错误或字段重复。"
+        seen+="$name "
+        case "$file:$name" in
+            *secrets.env:POSTGRES_PASSWORD|*secrets.env:SOURCE_DB_PASSWORD|*secrets.env:READER_DB_PASSWORD|*secrets.env:MONITOR_DB_PASSWORD|*secrets.env:REDIS_PASSWORD|*secrets.env:SESSION_SECRET|*secrets.env:CRYPTO_SECRET|*secrets.env:COCKPIT_MASTER_KEY|*secrets.env:MONITOR_DATABASE_URL)
+                [[ -n $value ]] || fail "$file 的 $name 为空"
+                export "$name=$value";;
+            *secrets.env:*) fail "未知密钥字段 $name";;
+            *new-api.env:TZ|*new-api.env:SESSION_COOKIE_SECURE) export "$name=$value";;
+            *cockpit.env:TZ|*cockpit.env:SESSION_COOKIE_SECURE|*cockpit.env:GATEWAY_URL|*cockpit.env:SOURCE_HOST|*cockpit.env:SOURCE_PORT|*cockpit.env:SOURCE_DB|*cockpit.env:READER_USER)
+                (( standalone )) || fail "全量站不要重复定义 $name"
+                export "$name=$value";;
+            *:SQL_DSN|*:REDIS_CONN_STRING|*:PGPASSWORD|*:SESSION_SECRET|*:CRYPTO_SECRET|*:COCKPIT_MASTER_KEY|*:MONITOR_DATABASE_URL|*:COCKPIT_PROCESS_ROLE)
+                fail "$file 不允许重复配置 $name";;
+        esac
+    done <"$file"
+}
+load_site() {
+    local primary=docker-compose.yml
+    die_if_link docker-compose.yml cockpit.yml config data backups data/{chat,new-api,postgres,redis} config/nginx
+    unset POSTGRES_PASSWORD SOURCE_DB_PASSWORD REDIS_PASSWORD READER_DB_PASSWORD MONITOR_DB_PASSWORD \
+        SESSION_SECRET CRYPTO_SECRET COCKPIT_MASTER_KEY MONITOR_DATABASE_URL TZ SESSION_COOKIE_SECURE \
+        GATEWAY_URL SOURCE_HOST SOURCE_PORT SOURCE_DB READER_USER COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES
+    standalone=0
+    files=(); services=()
+    if [[ -f docker-compose.yml ]]; then
+        files+=(-f docker-compose.yml)
+        services+=(postgres redis new-api nginx)
+        read_settings config/new-api.env
+    else
+        standalone=1; primary=cockpit.yml
+    fi
+    if [[ -f cockpit.yml ]]; then
+        files+=(-f cockpit.yml); services+=(cockpit)
+        read_settings config/cockpit.env
+    fi
+    [[ -f $primary && -f config/secrets.env ]] || fail "缺少实例文件。"
+    project=$(awk '$1=="name:" {print $2;exit}' "$primary")
+    [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "项目名错误。"
+    [[ $(stat -c %a config/secrets.env) == 600 ]] || fail "请将 secrets.env 权限设置为 600。"
+    read_settings config/secrets.env
+    if (( !standalone )); then
+        [[ -n ${SOURCE_DB_PASSWORD:-} && -n ${REDIS_PASSWORD:-} ]] || fail "缺少数据库或缓存密码。"
+        SOURCE_DB_AUTH=$(uri_component "$SOURCE_DB_PASSWORD")
+        REDIS_AUTH=$(uri_component "$REDIS_PASSWORD")
+        export SOURCE_DB_AUTH REDIS_AUTH
+        if [[ -f cockpit.yml ]]; then
+            [[ -n ${MONITOR_DB_PASSWORD:-} ]] || fail "缺少监控库密码。"
+            MONITOR_DATABASE_URL="postgresql://cockpit_monitor:$(uri_component "$MONITOR_DB_PASSWORD")@postgres:5432/new_api_cockpit?sslmode=disable"
+            export MONITOR_DATABASE_URL
+        fi
+    fi
+    local p running dirs
+    for p in "${services[@]}"; do image "$p" >/dev/null; done
+    # Reject cross-instance collisions even if an operator supplied -p elsewhere.
+    running=$(docker ps -aq --filter "label=com.docker.compose.project=$project")
+    if [[ -n $running ]]; then
+        local -a instances
+        mapfile -t instances <<<"$running"
+        dirs=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "${instances[@]}" | sort -u)
+        [[ $dirs == "$root" ]] || fail "项目名 $project 已被其他目录使用。"
+    fi
+    compose config -q
+    if (( !standalone )); then
+        for p in data/new-api data/postgres data/redis config/nginx; do
+            [[ -d $p ]] || fail "缺少持久化目录 $p，禁止以空挂载替代。"
+        done
+        [[ -f backups/.installing || -s data/postgres/PG_VERSION ]] || fail "既有实例缺少 PG_VERSION，请核实原数据挂载。"
+    fi
+    [[ ! -f cockpit.yml || -d data/chat ]] || fail "缺少原聊天目录，请检查挂载。"
+}
+compose() { docker compose --ansi never --env-file /dev/null -p "$project" "${files[@]}" "$@"; }
+service() { [[ " ${services[*]} " == *" $1 "* && $1 =~ ^[a-z-]+$ ]] || fail "无效服务名。"; }
+cid() { compose ps -aq "$1"; }
+health() {
+    local id status i; id=$(cid "$1")
+    [[ -n $id ]] || fail "$1 未创建。"
+    for ((i=0;i<100;i++)); do
+        status=$(docker inspect -f '{{if .State.Restarting}}stopped{{else if .State.Running}}{{.State.Health.Status}}{{else}}stopped{{end}}' "$id")
+        [[ $status != healthy ]] || return 0
+        [[ $status != stopped ]] || break
+        sleep 2
+    done
+    fail "$1 状态为 $status，请检查该服务日志。"
+}
+check_images() {
+    local s ref id expected actual rc=0
+    for s in "${services[@]}"; do
+        ref=$(image "$s"); id=$(cid "$s")
+        expected=$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null) || expected=
+        actual=
+        if [[ -n $id ]]; then actual=$(docker inspect -f '{{.Image}}' "$id"); fi
+        if [[ -n $expected && $actual == "$expected" ]]; then
+            echo "$s  ${ref%@*}  ${actual:7:12}  一致"
+        else
+            echo "$s  ${ref%@*}  缺失或与声明不一致" >&2
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+nginx_test() { compose exec -T nginx nginx -t -c /etc/nginx/instance/nginx.conf </dev/null; }
+nginx_reload() { nginx_test && compose exec -T nginx nginx -s reload -c /etc/nginx/instance/nginx.conf </dev/null; }
+check_all() {
+    local s
+    check_images
+    for s in "${services[@]}"; do health "$s"; done
+    if [[ -f docker-compose.yml ]]; then
+        nginx_test
+        if [[ -f config/nginx/ssl/fullchain.pem ]]; then
+            local cert=config/nginx/ssl/fullchain.pem
+            openssl x509 -in "$cert" -noout -checkend 0 >/dev/null || fail "TLS 证书已到期或不可读。"
+            if ! openssl x509 -in "$cert" -noout -checkend 1209600 >/dev/null; then
+                echo "注意：TLS 证书将在 14 天内到期，换证后请执行 ./ctl nginx-reload。" >&2
+                openssl x509 -in "$cert" -noout -enddate >&2
+            fi
+        fi
+    fi
+    if [[ -f cockpit.yml ]]; then
+        check_package
+        compose exec -T --user 10002:10002 cockpit python -m new_api_cockpit.pools check </dev/null
+        compose exec -T --user 10002:10002 cockpit python /app/setup/maintenance.py check </dev/null
+    fi
+}
+
+ipv4() {
+    local ip=$1 a b c d
+    [[ $ip =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    IFS=. read -r a b c d <<<"$ip"
+    (( a<=255 && b<=255 && c<=255 && d<=255 ))
+}
+gateway_args() {
+    mode='' host='' cert='' key=''
+    prefix=172.28.241
+    bind='' hp=80 sp=443 base=0
+    while (( $# )); do
+        case $1 in
+            --mode) mode=$2;; --host) host=$2;; --cert) cert=$2;; --key) key=$2;;
+            --subnet) [[ $2 == *.0/24 ]] || fail "需要私网 /24"; prefix=${2%.0/24};;
+            --bind) ipv4 "$2" || fail "绑定地址错误。"; bind=$2:;;
+            --http-port) hp=$2;; --https-port) sp=$2;;
+            --base-only) base=1; shift; continue;;
+            *) fail "未知入口选项：$1";;
+        esac
+        shift 2
+    done
+    ipv4 "$prefix.0" && [[ $prefix =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] || fail "需要私网 /24"
+    [[ $mode =~ ^(http|https|dual|redirect)$ ]] || fail "请选择 http/https/dual/redirect。"
+    [[ $hp =~ ^[1-9][0-9]{0,4}$ && $sp =~ ^[1-9][0-9]{0,4}$ && $hp -le 65535 && $sp -le 65535 && $hp != "$sp" ]] || fail "端口错误。"
+    [[ $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$ && $host != *..* ]] || fail "请提供不含协议和端口的域名或 IP。"
+    if [[ "$host" =~ ^[0-9.]+$ ]]; then ipv4 "$host" || fail "IP 地址错误。"; fi
+    if [[ -n $cert || -n $key ]]; then
+        [[ -f $cert && -f $key && $mode != http ]] || fail "证书和私钥须成对提供给 HTTPS。"
+    fi
+    secure=false
+    if [[ $mode == redirect || $mode == https ]]; then secure=true; fi
+}
+render_gateway() {
+    local out="$work/nginx" redirect_host="$host" san="DNS:$host" check="-checkhost"
+    [[ ! -e config/nginx && ! -L config/nginx && -f docker-compose.yml ]] || fail "已有入口配置或缺少网关模板。"
+    mkdir -p "$out"
+    if [[ $mode != http ]]; then
+        mkdir "$out/ssl"
+        if ipv4 "$host"; then san="IP:$host"; check="-checkip"; fi
+        if [[ -n $cert ]]; then
+            install -m 600 "$cert" "$out/ssl/fullchain.pem"
+            install -m 600 "$key" "$out/ssl/privkey.key"
+        else
+            openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 365 \
+                -subj "/CN=New API" -addext "subjectAltName=$san" \
+                -keyout "$out/ssl/privkey.key" -out "$out/ssl/fullchain.pem" 2>"$work/openssl.log" ||
+                fail "自签名证书生成失败，需 OpenSSL 1.1.1 及以上。"
+        fi
+        openssl x509 -in "$out/ssl/fullchain.pem" -noout -checkend 0 >/dev/null || fail "证书已过期。"
+        openssl x509 -in "$out/ssl/fullchain.pem" -noout "$check" "$host" |
+            grep 'does match' >/dev/null || fail "证书过期或不包含目标地址。"
+        openssl x509 -in "$out/ssl/fullchain.pem" -noout -pubkey >"$work/cert.pub"
+        openssl pkey -in "$out/ssl/privkey.key" -passin pass: -pubout >"$work/key.pub"
+        cmp -s "$work/cert.pub" "$work/key.pub" || fail "证书与私钥不匹配。"
+    fi
+    [[ $sp == 443 ]] || redirect_host="$host:$sp"
+    # Built from the same route list as the existing-site Nginx example.
+    awk -v mode="$mode" -v host="$host" -v target="$redirect_host" -v base="$base" '
+        /#@http / && mode!="http" && mode!="dual" {next}
+        /#@tls / && mode=="http" {next}
+        /#@redirect / && mode!="redirect" {next}
+        base && /server cockpit:/ {next}
+        /#@start-routes/ {if (base) print "        location ^~ /cockpit { return 404; }"; routes=1; next}
+        /#@end-routes/ {routes=0; next}
+        base && routes {next}
+        {sub(/#@(redirect|tls|http) /,""); gsub(/@host@/,host); gsub(/@redirect_host@/,target); print}
+    ' >"$out/nginx.conf" <<'NGINX_TEMPLATE'
+#@nginx
+NGINX_TEMPLATE
+    awk -v mode="$mode" -v bind="$bind" -v hp="$hp" -v sp="$sp" -v prefix="$prefix" '
+        /"80:80"/ {if (mode=="https") next; sub(/80:80/,bind hp ":80")}
+        /"443:443"/ {if (mode=="http") next; sub(/443:443/,bind sp ":443")}
+        {gsub(/172\.28\.241\./,prefix "."); print}
+    ' docker-compose.yml >"$work/base"
+    install -m 600 "$work/base" docker-compose.yml
+    mkdir -p config
+    mv "$out" config/nginx
+}
+random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+new_cockpit() {
+    install -d -m 700 -o 10001 -g 10001 data/chat
+    printf 'COCKPIT_MASTER_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr -- '+/' '-_')" >>config/secrets.env
+    cat >config/cockpit.env <<'APP'
+CHAT_ENABLED=true
+CHAT_MAX_CONCURRENT_RUNS=2
+CHAT_TOTAL_STORAGE_BYTES=10737418240
+COCKPIT_MCP_ENABLED=true
+IMAGE_STUDIO_RECEIPT_TTL=86400
+APP
+}
+init_site() {
+    new_site
+    gateway_args "$@"
+    [[ -s docker-compose.yml && ( $base == 1 || -s cockpit.yml ) ]] || fail "需要同一版安装包。"
+    local p names="postgres redis new-api nginx"
+    (( base )) || names+=" cockpit"
+    for p in $names; do pull_if_missing "$p"; done
+    (( base )) || check_package
+    if command -v ss >/dev/null; then
+        for p in "$hp" "$sp"; do
+            [[ $mode == https && $p == "$hp" || $mode == http && $p == "$sp" ]] && continue
+            [[ -z $(ss -Hln "sport = :$p" -t) ]] || fail "端口 $p 已占用。"
+        done
+    fi
+    [[ $(df -Pk . | awk 'END{print $4}') -ge 1048576 ]] || fail "至少需要 1 GiB 可用空间。"
+    old_project=$(awk '$1=="name:" {print $2;exit}' docker-compose.yml)
+    [[ -z $(docker ps -aq --filter "label=com.docker.compose.project=$old_project") ]] || fail "同名项目已存在。"
+    chmod 700 .
+    render_gateway
+    mkdir data data/{postgres,new-api} backups
+    install -d -m 700 -o 999 -g 1000 data/redis
+    for p in POSTGRES_PASSWORD SOURCE_DB_PASSWORD REDIS_PASSWORD SESSION_SECRET CRYPTO_SECRET; do
+        printf '%s=%s\n' "$p" "$(random_hex)"
+    done >config/secrets.env
+    cat >config/new-api.env <<API
+TZ=Asia/Shanghai
+SESSION_COOKIE_SECURE=$secure
+TRUSTED_PROXIES=$prefix.3/32,127.0.0.1/32
+GENERATE_DEFAULT_TOKEN=false
+ERROR_LOG_ENABLED=true
+BATCH_UPDATE_ENABLED=true
+SQL_MAX_OPEN_CONNS=50
+SQL_MAX_IDLE_CONNS=10
+API
+    if [[ $secure == true ]]; then
+        local origin=https://$host
+        [[ $sp == 443 ]] || origin+=:$sp
+        printf 'SESSION_COOKIE_TRUSTED_URL=%s\n' "$origin" >>config/new-api.env
+    fi
+    if (( base )); then
+        # Only the unused, public release template is removed from a fresh root.
+        if [[ -e cockpit.yml ]]; then
+            [[ $(sha256sum cockpit.yml | cut -d' ' -f1) == "@TEMPLATE_HASH@" ]] || fail "cockpit.yml 有修改，拒绝清理。"
+            rm cockpit.yml
+        fi
+    else
+        new_cockpit
+        printf 'READER_DB_PASSWORD=%s\nMONITOR_DB_PASSWORD=%s\n' "$(random_hex)" "$(random_hex)" >>config/secrets.env
+    fi
+    touch backups/.installing
+}
+attach() {
+    new_site
+    [[ ! -f docker-compose.yml && -f cockpit.yml && $# == 2 ]] || fail "请在仅含 ctl 和 cockpit.yml 的空目录运行 attach。"
+    local n
+    for n in "$@"; do
+        [[ $n =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail "网络名错误。"
+        docker network inspect "$n" >/dev/null
+    done
+    pull_if_missing cockpit; check_package
+    chmod 700 .
+    mkdir config data backups
+    new_cockpit
+    printf 'READER_DB_PASSWORD=\nMONITOR_DATABASE_URL=\n' >>config/secrets.env
+    printf 'TZ=Asia/Shanghai\nSESSION_COOKIE_SECURE=true\nGATEWAY_URL=http://new-api:3000\nSOURCE_HOST=postgres\nSOURCE_PORT=5432\nSOURCE_DB=new_api\nREADER_USER=cockpit_reader\n' >>config/cockpit.env
+    local ports
+    ports='    ports: ["127.0.0.1:8091:8091", "127.0.0.1:8092:8092", "127.0.0.1:8093:8093"]'
+    {
+        echo 'name: new-api-cockpit'
+        if [[ $1 == "$2" ]]; then
+            sed 's/networks: \[edge, database\]/networks: [edge]/' cockpit.yml
+        else cat cockpit.yml; fi
+        echo "$ports"
+        echo 'networks:'
+        echo "  edge: {external: true, name: \"$1\"}"
+        if [[ $1 != "$2" ]]; then echo "  database: {external: true, name: \"$2\"}"; fi
+    } >"$work/attached"
+    install -m 600 "$work/attached" cockpit.yml
+    echo "接入模板已就绪。请先配置源库只读账号、监控库、同源入口；未启动服务。"
+}
+
+setup_request() {
+    docker run --rm -i --network "container:$(cid new-api)" --read-only --cap-drop ALL \
+        --entrypoint curl "$(image nginx)" -q -fsS --max-time 20 --noproxy '*' "$@" http://127.0.0.1:3000/api/setup
+}
+has_admin() {
+    local response
+    response=$(setup_request </dev/null) || fail "无法查询官方初始化状态。"
+    [[ $response == *'"success":true'* ]] || fail "官方初始化状态不可用。"
+    [[ $response == *'"status":true'* || $response == *'"root_init":true'* ]]
+}
+init_admin() {
+    if has_admin; then echo '检测到已有管理员，不重置。'; return; fi
+    local username password confirm response
+    [[ -t 0 ]] || fail "请通过交互终端运行 ./ctl resume-install 设置初始管理员。"
+    read -r -p 'New API 管理员用户名（1–12 位字母、数字或 _ -）：' username
+    [[ $username =~ ^[A-Za-z0-9_-]{1,12}$ ]] || fail "用户名格式不符。"
+    IFS= read -rs -p '管理员密码（不写入配置）：' password; echo
+    IFS= read -rs -p '再次输入：' confirm; echo
+    [[ $password == "$confirm" && -n $password && ! $password =~ [[:cntrl:]] ]] || fail "两次输入不一致或含控制符。"
+    password=${password//\\/\\\\}; password=${password//\"/\\\"}
+    response=$(printf '{"username":"%s","password":"%s","confirmPassword":"%s","SelfUseModeEnabled":false,"DemoSiteEnabled":false}' "$username" "$password" "$password" |
+        setup_request -H 'Content-Type: application/json' --data-binary @-) || fail "初始化无回执，请续装时先核对状态。"
+    if [[ $response != *'"success":true'* ]] || ! has_admin; then fail "官方初始化未通过，请核对密码策略后续装。"; fi
+}
+setup_file() {
+    docker run --rm --network none --read-only --entrypoint cat "$(image cockpit)" "/app/setup/$1"
+}
+start() {
+    compose up -d --no-deps --no-build --pull never "$1"
+    health "$1"
+}
+install_stack() {
+    [[ -f backups/.installing && -f docker-compose.yml ]] || fail "不是待续装的实例。"
+    load_site
+    if [[ -f cockpit.yml ]]; then check_package; fi
+    if [[ -n $(compose ps -q nginx) ]]; then nginx_test; else compose run --no-deps --rm -T nginx -t </dev/null; fi
+    start postgres
+    start redis
+    local db; db=$(cid postgres)
+    docker exec -i -e SOURCE_DB_PASSWORD "$db" psql -qX -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
+\getenv source_password SOURCE_DB_PASSWORD
+SELECT format('CREATE ROLE newapi_owner LOGIN PASSWORD %L', :'source_password')
+ WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='newapi_owner') \gexec
+SELECT 'CREATE DATABASE new_api OWNER newapi_owner'
+ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='new_api') \gexec
+REVOKE CONNECT ON DATABASE new_api FROM PUBLIC;
+GRANT CONNECT ON DATABASE new_api TO newapi_owner;
+SQL
+    start new-api
+    init_admin
+    if [[ -f cockpit.yml ]]; then
+        setup_file postgres-init.sql | docker exec -i -e READER_DB_PASSWORD -e MONITOR_DB_PASSWORD "$db" psql -qX -U postgres -d postgres
+        { setup_file source_pat_function.sql; setup_file source-grants.sql; } |
+            docker exec -i "$db" psql -qX -v ON_ERROR_STOP=1 -U newapi_owner -d new_api
+        start cockpit
+    fi
+    start nginx
+    check_all
+    rm backups/.installing
+    echo '安装完成。'
+}
+
+#@snapshot
+backup() {
+    (( !standalone )) || fail "外接系统请按接入手册分别备份数据库、配置及聊天目录。"
+    local out
+    check_images
+    out=$(mktemp -d "backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+    snapshot "$out" "$(cid postgres)" "$(cid redis)"
+}
+rollback() {
+    [[ $# == 2 && $1 =~ ^[0-9]{8}T[0-9]{6}Z\.[a-zA-Z0-9]{6}$ && $2 =~ ^(cockpit|new-api|nginx)$ ]] || fail "用法：rollback 批次 cockpit|new-api|nginx"
+    local dir=backups/$1 target=$2 file
+    service "$target"
+    die_if_link "$dir"
+    (cd "$dir"; sha256sum --check --quiet SHA256SUMS)
+    [[ $(compose exec -T postgres psql -XAtU postgres -c 'select system_identifier from pg_control_system()' </dev/null) == "$(cat "$dir/cluster")" ]] || fail "备份不属于当前数据库实例。"
+    tar -xzOf "$dir/private/keys.tar.gz" config/secrets.env | cmp -s - config/secrets.env || fail "密钥已变，禁止直接恢复配置。"
+    # Only ordinary configuration of an identical release may be rolled back.
+    check_images
+    for file in docker-compose.yml cockpit.yml ctl; do
+        [[ -f $file ]] || continue
+        tar -xzOf "$dir/site.tar.gz" "$file" | cmp -s - "$file" || fail "版本有变化，请按跨版本回退手册处理。"
+    done
+    case "$target" in nginx) file=config/nginx/nginx.conf;; *) file="config/$target.env";; esac
+    tar -xzOf "$dir/site.tar.gz" "$file" >"$work/restore"
+    cp "$file" "$work/previous"
+    install -m 600 "$work/restore" "$file"
+    if [[ $target == nginx ]]; then
+        if ! nginx_reload; then install -m 600 "$work/previous" "$file"; fail "入口校验失败，未切换。"; fi
+    else
+        if ! (set -e; load_site; compose up -d --no-deps --no-build --pull never --force-recreate "$target" && health "$target"); then
+            install -m 600 "$work/previous" "$file"
+            fail "服务未就绪，已还原原配置文件，请检查服务并按手册恢复。"
+        fi
+    fi
+    echo "$target 配置已恢复；未回写数据库、密钥或用户文件。"
+}
+
+action=${1:-help}; if (( $# )); then shift; fi
+case "$action" in
+    help|-h|--help) usage; exit;;
+    install|resume-install|attach|status|check|up|restart|nginx-test|nginx-reload|backup|rollback|compose|package-check|prepare-entry) ;;
+    *) fail "不支持此操作。运行 ./ctl help 查看帮助。";;
+esac
+[[ $(id -u) == 0 ]] || fail "请在目标 Linux 主机以 root 运行。"
+case "$action" in
+    install) init_site "$@"; install_stack;;
+    resume-install) install_stack;;
+    attach) attach "$@";;
+    package-check) check_package;;
+    prepare-entry) gateway_args "$@"; render_gateway;;
+    *)
+        load_site
+        case "$action" in
+            status) compose ps -a; check_images;;
+            check) check_all;;
+            up)
+                [[ ! -f backups/.installing ]] || fail "请执行 resume-install。"
+                if (( standalone )) && [[ -z $(cid cockpit) ]]; then
+                    check_package
+                    start cockpit
+                else
+                    check_images
+                    compose start
+                fi
+                check_all;;
+            restart) [[ $# == 1 ]] || fail "请选择一个服务。"; service "$1"; compose restart --no-deps "$1"; health "$1";;
+            nginx-test) nginx_test;;
+            nginx-reload) nginx_reload;;
+            backup) backup;;
+            rollback) rollback "$@";;
+            compose)
+                if [[ ${1:-} == config && ! ${2:-} =~ ^(-q|--quiet|--images|--services)$ ]]; then fail "请用 config -q 检查，完整配置包含密钥。"; fi
+                compose "$@";;
+        esac;;
+esac

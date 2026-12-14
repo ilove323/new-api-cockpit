@@ -1,0 +1,43 @@
+services:
+  cockpit:
+    image: @COCKPIT_IMAGE@
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    security_opt: ["no-new-privileges:true"]
+    env_file:
+      - {path: ./config/cockpit.env, format: raw}
+    environment:
+      TZ: ${TZ:?missing timezone}
+      COCKPIT_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:?missing cookie policy}
+      COCKPIT_MASTER_KEY: ${COCKPIT_MASTER_KEY:?missing Cockpit master key}
+      NEW_API_INTERNAL_URL: ${GATEWAY_URL:-http://new-api:3000}
+      PGHOST: ${SOURCE_HOST:-postgres}
+      PGPORT: ${SOURCE_PORT:-5432}
+      PGDATABASE: ${SOURCE_DB:-new_api}
+      PGUSER: ${READER_USER:-cockpit_reader}
+      PGPASSWORD: ${READER_DB_PASSWORD:?missing reader password}
+      MONITOR_DATABASE_URL: ${MONITOR_DATABASE_URL:?missing monitoring database}
+      CHAT_DATA_DIR: /app/data/chat
+    networks: [edge, database]
+    volumes:
+      - type: bind
+        source: ./data/chat
+        target: /app/data/chat
+        bind: {create_host_path: false, selinux: Z}
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    mem_limit: 2816m
+    pids_limit: 512
+    stop_grace_period: 370s
+    healthcheck:
+      test: ["CMD", "python", "-m", "new_api_cockpit.pools", "check"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 60s
+    logging:
+      driver: local
+      options: {max-size: "20m", max-file: "5", compress: "true"}

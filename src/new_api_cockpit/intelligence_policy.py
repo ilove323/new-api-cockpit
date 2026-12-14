@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-PROMPT = "Generate an SVG of a pelican riding a bicycle"
+PROMPT = "创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画"
 KEY_NAME = "cockpit-智力测试专用"
 PATHS = {
     "openai": "/v1/chat/completions",

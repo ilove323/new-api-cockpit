@@ -64,9 +64,7 @@ class NotificationDatabaseTest(MonitorTestCase):
     def setUp(self):
         super().setUp()
         self.enterContext(
-            patch.dict(
-                os.environ, NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode()
-            )
+            patch.dict(os.environ, COCKPIT_MASTER_KEY=Fernet.generate_key().decode())
         )
         self.ledger = self.enterContext(
             patch.object(

@@ -25,7 +25,7 @@ from flask import (
 from flask.json.provider import DefaultJSONProvider
 import psycopg
 from werkzeug.exceptions import HTTPException
-from new_api_cockpit import user_pat, balance
+from new_api_cockpit import user_pat, balance, model_settings
 from new_api_cockpit import pat_permissions
 from new_api_cockpit import scopes as scope_backend
 from new_api_cockpit.statistics_assets import asset_url, statistics_asset
@@ -98,6 +98,7 @@ USER_ENDPOINTS = {
     "intelligence_models",
     "intelligence_test",
     "intelligence_preview",
+    "model_preferences",
 }
 
 
@@ -177,7 +178,7 @@ def request_identity():
     pat_only = request.endpoint in PAT_ONLY_ENDPOINTS
     allow_pat = (
         request.path.startswith("/cockpit/api/")
-        and request.endpoint != "browser_session"
+        and request.endpoint not in {"browser_session", "model_preferences"}
         and request.endpoint not in chat_http.USER_ENDPOINTS
     )
     authorization = request.headers.get("Authorization")
@@ -285,6 +286,12 @@ def authenticate():
         return jsonify(error="该实例只处理图片请求。"), 404
     if role == "chat" and request.endpoint not in chat_http.API_ENDPOINTS | {"health"}:
         return jsonify(error="该实例只处理聊天请求。"), 404
+    if request.endpoint == "internal_chat_preferences":
+        if not model_settings.internal_allowed(
+            request.remote_addr, request.headers.get("X-Cockpit-Internal")
+        ):
+            return jsonify(error="Not found"), 404
+        return None
     if request.endpoint == account_mcp_http.ENDPOINT:
         # Keep normal-user PATs OUT of request_identity()/administrator APIs.
         # The MCP handler revalidates PATs/scopes through official own-account
@@ -1544,6 +1551,39 @@ def feature_write(header, content_type):
         raise Forbidden("请求来源或特征头无效。")
     if request.mimetype != content_type:
         raise BadRequest("请求内容类型无效。")
+
+
+@app.post("/cockpit/_chat-preferences")
+def internal_chat_preferences():
+    request.max_content_length = 512
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {"owner", "scope"}:
+        return jsonify(error="无效请求"), 400
+    try:
+        return jsonify(model_settings.private_read(body["owner"], body["scope"]))
+    except ValueError:
+        return jsonify(error="模型设置暂不可用。"), 503
+
+
+@app.post("/cockpit/api/model-settings")
+def model_preferences():
+    request.max_content_length = 8192
+    feature_write("X-Cockpit-Settings", "application/json")
+    try:
+        return jsonify(
+            model_settings.preferences(feature_access(), request.get_json(silent=True))
+        )
+    except model_settings.TokenError as exc:
+        return manual_error(exc)
+    except image_studio.StudioError as exc:
+        return jsonify(error=str(exc)), exc.status
+    except (
+        model_settings.PreferenceError,
+        model_settings.contracts.ContractError,
+    ) as exc:
+        return jsonify(error=str(exc)), 400
+    except (ValueError, TypeError):
+        return jsonify(error="配置无效，请检查协议、参数范围和模型授权。"), 400
 
 
 feature_host = HostServices(feature_access, feature_write, lambda: load_site_name())

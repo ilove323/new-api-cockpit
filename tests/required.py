@@ -14,7 +14,6 @@ SEPARATE = (
     "test_source_grants_database.",
     "test_runtime_image.",
     "test_account_mcp_sdk.",
-    "test_image_receipts.ReceiptRedisIntegration.",
     "test_scope_reporting.SourceSchemaContractTest.",
 )
 

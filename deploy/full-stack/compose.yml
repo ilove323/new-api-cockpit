@@ -1,324 +1,133 @@
-# Full installation, prebuilt image only. Run from the instance root.
----
+# New API can run on its own. Add -f cockpit.yml for Cockpit.
 name: new-api
+x-log: &log
+  driver: local
+  options: {max-size: "20m", max-file: "5", compress: "true"}
+x-app: &app
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: *log
+
 services:
   postgres:
-    image: "${POSTGRES_IMAGE:-postgres:16-alpine}"
+    image: postgres:16-alpine@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36
     restart: unless-stopped
-    env_file:
-    - "./config/postgres.env"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing postgres password}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      TZ: ${TZ:?missing timezone}
     volumes:
-    - "./data/postgres:/var/lib/postgresql/data:Z"
-    - "./install/postgres-init.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro,z"
-    networks:
-    - backend
+      - type: bind
+        source: ./data/postgres
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false, selinux: Z}
+    networks: [database]
     mem_limit: 1g
     shm_size: 256m
+    stop_grace_period: 90s
     healthcheck:
-      test:
-      - CMD-SHELL
-      - pg_isready -U postgres -d postgres
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
       interval: 5s
       timeout: 4s
       retries: 20
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
+    logging: *log
+
   redis:
-    image: "${REDIS_IMAGE:-redis:7-alpine}"
-    restart: unless-stopped
-    user: 999:1000
-    env_file:
-    - "./config/redis-health.env"
+    <<: *app
+    image: redis:7-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541
+    user: "999:1000"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?missing redis password}
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-    - redis-server
-    - "/usr/local/etc/redis/redis.conf"
+      - |
+        umask 077
+        digest=$$(printf %s "$$REDISCLI_AUTH" | sha256sum | cut -d' ' -f1)
+        printf 'user default reset on #%s ~* &* +@all\n' "$$digest" > /tmp/acl
+        unset REDISCLI_AUTH
+        exec redis-server --aclfile /tmp/acl --dir /data --protected-mode yes \
+          --appendonly yes --appendfsync everysec --maxmemory 128mb \
+          --maxmemory-policy allkeys-lru --save ""
     volumes:
-    - "./data/redis:/data:Z"
-    - "./config/redis.conf:/usr/local/etc/redis/redis.conf:ro,z"
-    networks:
-    - backend
-    read_only: true
-    tmpfs:
-    - "/tmp:size=16m,mode=1777"
+      - type: bind
+        source: ./data/redis
+        target: /data
+        bind: {create_host_path: false, selinux: Z}
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    networks: [cache]
     mem_limit: 256m
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
+    stop_grace_period: 60s
     healthcheck:
-      test:
-      - CMD
-      - redis-cli
-      - ping
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
-  image-studio-receipts:
-    image: "${REDIS_IMAGE:-redis:7-alpine}"
-    restart: unless-stopped
-    user: 999:1000
-    env_file:
-    - "./config/image-studio-receipts-health.env"
-    command:
-    - redis-server
-    - "/usr/local/etc/redis/redis.conf"
-    volumes:
-    - "./data/image-studio-receipts:/data:Z"
-    - "./config/image-studio-receipts.conf:/usr/local/etc/redis/redis.conf:ro,z"
-    networks:
-    - receipts
-    read_only: true
-    tmpfs:
-    - "/tmp:size=16m,mode=1777"
-    mem_limit: 128m
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
-    healthcheck:
-      test:
-      - CMD
-      - redis-cli
-      - ping
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
+
   new-api:
-    # New installs use the verified scoped-PAT baseline; retain existing overrides.
-    image: "${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.47}"
-    restart: unless-stopped
+    <<: *app
+    image: calciumion/new-api:v1.0.0-rc.52@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
     env_file:
-    - "./config/new-api.env"
-    command:
-    - "--log-dir"
-    - "/app/logs"
+      - {path: ./config/new-api.env, format: raw}
+    environment:
+      SQL_DSN: postgresql://newapi_owner:${SOURCE_DB_AUTH:?missing source password}@postgres:5432/new_api?sslmode=disable
+      REDIS_CONN_STRING: redis://:${REDIS_AUTH:?missing redis password}@redis:6379/0
+      SESSION_SECRET: ${SESSION_SECRET:?missing session secret}
+      CRYPTO_SECRET: ${CRYPTO_SECRET:?missing crypto secret}
+    command: ["--log-dir="]
     volumes:
-    - "./data/new-api:/data:Z"
-    - "./logs/new-api:/app/logs:Z"
-    ports:
-    - 127.0.0.1:3000:3000
-    networks:
-    - backend
+      - type: bind
+        source: ./data/new-api
+        target: /data
+        bind: {create_host_path: false, selinux: Z}
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    networks: [edge, database, cache]
     mem_limit: 1g
-    read_only: true
-    tmpfs:
-    - "/tmp:size=128m,mode=1777"
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
+    stop_grace_period: 120s
     depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
     healthcheck:
-      test:
-      - CMD-SHELL
-      - wget -q -O - http://127.0.0.1:3000/api/status | grep -q '"success":true'
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -q '\"success\":true'"]
       interval: 5s
       timeout: 5s
       retries: 30
       start_period: 20s
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
-  statistics:
-    image: "${COCKPIT_IMAGE:?Set COCKPIT_IMAGE from the matching release}"
-    restart: unless-stopped
-    env_file:
-    - "./config/web.env"
-    command:
-    - gunicorn
-    - "--bind"
-    - 0.0.0.0:8000
-    - "--worker-class"
-    - gthread
-    - "--workers"
-    - '2'
-    - "--threads"
-    - '2'
-    - "--timeout"
-    - '90'
-    - "--access-logfile"
-    - "-"
-    - new_api_cockpit.app:app
-    ports:
-    - 127.0.0.1:8091:8000
-    networks:
-    - backend
-    - receipts
+
+  nginx:
+    <<: *app
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    entrypoint: ["nginx", "-c", "/etc/nginx/instance/nginx.conf"]
+    command: ["-g", "daemon off;"]
+    stop_signal: SIGQUIT
+    stop_grace_period: 330s
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
     volumes:
-    - "./config/chat-capabilities.json:/app/config/chat-capabilities.json:ro,z"
-    - "./config/image-studio-capabilities.json:/app/config/image-studio-capabilities.json:ro,z"
-    read_only: true
-    tmpfs:
-    - "/tmp:size=64m,mode=1777"
-    mem_limit: 768m
-    pids_limit: 256
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
-    stop_grace_period: 100s
-    depends_on:
-      new-api:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      image-studio-receipts:
-        condition: service_healthy
-    healthcheck:
-      test:
-      - CMD
-      - python
-      - "-c"
-      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=4)
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 15s
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
-  image-studio:
-    image: "${COCKPIT_IMAGE:?Set COCKPIT_IMAGE from the matching release}"
-    restart: unless-stopped
-    env_file:
-    - "./config/image.env"
-    command:
-    - gunicorn
-    - "--bind"
-    - 0.0.0.0:8000
-    - "--worker-class"
-    - gthread
-    - "--workers"
-    - '2'
-    - "--threads"
-    - '1'
-    - "--timeout"
-    - '360'
-    - "--access-logfile"
-    - "-"
-    - new_api_cockpit.app:app
-    ports:
-    - 127.0.0.1:8092:8000
+      - type: bind
+        source: ./config/nginx
+        target: /etc/nginx/instance
+        read_only: true
+        bind: {create_host_path: false, selinux: z}
+    tmpfs: ["/tmp:size=512m,mode=1777"]
     networks:
-    - backend
-    - receipts
-    volumes:
-    - "./config/chat-capabilities.json:/app/config/chat-capabilities.json:ro,z"
-    - "./config/image-studio-capabilities.json:/app/config/image-studio-capabilities.json:ro,z"
-    read_only: true
-    tmpfs:
-    - "/tmp:size=128m,mode=1777"
-    mem_limit: 1g
-    pids_limit: 256
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
-    stop_grace_period: 370s
-    depends_on:
-      new-api:
-        condition: service_healthy
-      statistics:
-        condition: service_healthy
-      image-studio-receipts:
-        condition: service_healthy
-    healthcheck:
-      test:
-      - CMD
-      - python
-      - "-c"
-      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=4)
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 15s
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
-  chat:
-    image: "${COCKPIT_IMAGE:?Set COCKPIT_IMAGE from the matching release}"
-    restart: unless-stopped
-    env_file:
-    - "./config/chat.env"
-    command:
-    - gunicorn
-    - "--bind"
-    - 0.0.0.0:8000
-    - "--worker-class"
-    - gthread
-    - "--workers"
-    - '2'
-    - "--threads"
-    - '8'
-    - "--timeout"
-    - '210'
-    - "--access-logfile"
-    - "-"
-    - new_api_cockpit.app:app
+      edge:
+        ipv4_address: 172.28.241.3
     ports:
-    - 127.0.0.1:8093:8000
-    networks:
-    - backend
-    volumes:
-    - "./config/chat-capabilities.json:/app/config/chat-capabilities.json:ro,z"
-    - "./data/chat:/app/data/chat:Z"
-    read_only: true
-    tmpfs:
-    - "/tmp:size=64m,mode=1777"
-    mem_limit: 1g
-    pids_limit: 256
-    cap_drop:
-    - ALL
-    security_opt:
-    - no-new-privileges:true
-    stop_grace_period: 220s
-    depends_on:
-      new-api:
-        condition: service_healthy
+      - "80:80"
+      - "443:443"
+    mem_limit: 640m
     healthcheck:
-      test:
-      - CMD
-      - python
-      - "-c"
-      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=4)
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 15s
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 4
+
 networks:
-  backend:
-    driver: bridge
+  edge:
     ipam:
       config:
-      - subnet: "${APP_SUBNET:-172.28.241.0/24}"
-  receipts:
-    driver: bridge
-    internal: true
+        - subnet: 172.28.241.0/24
+          ip_range: 172.28.241.128/25
+  database: {internal: true}
+  cache: {internal: true}

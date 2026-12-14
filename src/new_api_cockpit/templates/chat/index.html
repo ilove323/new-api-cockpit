@@ -1,6 +1,9 @@
 {% extends "chat/_base.html" %}
-{% block scripts %}<script defer src="/cockpit/static/chat/app.js"></script>{% endblock %}
+{% block scripts %}<link rel="stylesheet" href="/cockpit/static/model-settings.css">
+  <script defer src="/cockpit/static/model-settings.js"></script>
+  <script defer src="/cockpit/static/chat/app.js"></script>{% endblock %}
 {% block main %}
+{% include "partials/model_settings.html" %}
 <main class="chat-page" id="chat-root" data-owner-user-id="{{ current_user.id if current_user else '' }}">
   <div class="page-heading"><h1>AI 助手</h1><a href="/cockpit/chat/settings/">个人设置 · MEMORY / Skills</a></div>
   <p class="hint">仅显示当前用户自己的聊天。历史与原 KEY 是否存在无关；正文不会保存在浏览器，未发送草稿刷新后丢失。勿粘贴凭据。</p>
@@ -9,6 +12,7 @@
     <label>本人 KEY<select id="chat-token" disabled><option value="">正在读取…</option></select></label>
     <button id="chat-model-load" type="button" disabled>载入模型目录</button>
     <label>模型<select id="chat-model" disabled><option value="">先选择 KEY，再载入模型目录</option></select></label>
+    <button type="button" id="model-preferences-open" aria-haspopup="dialog" disabled>模型设置</button>
   </div></fieldset>
   <div class="chat-layout">
     <aside class="page-panel chat-history" aria-label="本人全部聊天">

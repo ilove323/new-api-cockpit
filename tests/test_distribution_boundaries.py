@@ -24,6 +24,8 @@ class DistributionBoundariesTest(unittest.TestCase):
         self.private = (
             ".env",
             ".env.production",
+            "config/secrets.env",
+            "frontend/studio/confidential.env",
             "SITES.local.md",
             "sites.local.md",
             "DEPLOYMENT.private.md",
@@ -35,7 +37,7 @@ class DistributionBoundariesTest(unittest.TestCase):
             "frontend/studio/secrets/auth.json",
             "frontend/studio/credentials/auth.json",
         )
-        self.public = (".env.example", "frontend/studio/src/public.ts")
+        self.public = ("frontend/studio/src/public.ts",)
         for name in self.private + self.public:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)

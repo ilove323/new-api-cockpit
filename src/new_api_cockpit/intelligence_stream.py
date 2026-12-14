@@ -100,9 +100,9 @@ WARNINGS = {
     "content_filter": "输出被上游内容规则拦截",
     "refusal": "模型拒绝了本次生成",
     "pause_turn": "上游暂停了本次生成",
-    "tool_calls": "模型返回了工具调用，而不是 SVG",
-    "function_call": "模型返回了工具调用，而不是 SVG",
-    "tool_use": "模型返回了工具调用，而不是 SVG",
+    "tool_calls": "模型返回了工具调用，而不是动画文档",
+    "function_call": "模型返回了工具调用，而不是动画文档",
+    "tool_use": "模型返回了工具调用，而不是动画文档",
     "incomplete": "模型未完整输出",
     "unknown": "上游未确认正常结束",
 }

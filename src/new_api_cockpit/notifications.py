@@ -1,16 +1,15 @@
 """Encrypted channel settings and isolated delivery; never change billing or alerts."""
 
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from functools import cache
 from threading import Lock
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 from psycopg.types.json import Jsonb
 
-from new_api_cockpit import balance, ledger_money, scopes
+from new_api_cockpit import balance, ledger_money, scopes, site_keys
 from new_api_cockpit.notification_channels import CHANNELS
 from new_api_cockpit.notification_channels.base import (
     DeliveryError,
@@ -73,7 +72,7 @@ def current_alert_record(scope_id=1):
 
 def cipher():
     try:
-        return Fernet(os.environ.get("NOTIFICATION_ENCRYPTION_KEY", "").encode())
+        return site_keys.cipher("notifications")
     except (ValueError, TypeError):
         raise ValueError("通知加密密钥尚未配置或无效，请联系部署管理员。") from None
 

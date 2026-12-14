@@ -111,6 +111,8 @@
     $('token').disabled = !state.active || state.catalogBusy || !state.tokens.length;
     $('model').disabled = !state.active || state.catalogBusy || !state.models.length;
     $('refresh').disabled = !state.active || state.catalogBusy;
+    const preferences=document.getElementById('model-preferences-open');
+    if(preferences)preferences.disabled=!state.active||state.catalogBusy||!token()?.usable||Boolean(state.pending);
     $('prompt').disabled = !state.active;
     $('prompt').required = mode === 'generate' || !state.info?.hasAnnotations;
     $('prompt-help').textContent = mode === 'generate' ? '描述要生成的画面'
@@ -229,7 +231,7 @@
       state.models = Array.isArray(data.models) ? data.models.map(modelProfile).filter(Boolean) : [];
       $('model').replaceChildren(option('', state.models.length ? '请选择可用模型' : '此 KEY 暂无可用图像模型'),
         ...state.models.map(x => option(x.id, x.id)));
-      message('catalog-status', state.models.length ? '' : '此 KEY 暂无已配置图片协议的可用模型，请检查模型授权或选择其他 KEY。');
+      message('catalog-status', state.models.length ? '' : '暂无可用图像模型，可在「模型设置」补充图片参数或选择其他 KEY。');
     } catch (error) {
       if (error instanceof Cancelled || !state.active) return;
       $('model').replaceChildren(option('', '读取失败，请刷新')); message('catalog-status', error.message, true);
@@ -536,6 +538,13 @@
     $('page').style.setProperty('--studio-composer-height',`${height}px`);
   }) : null;
   composerObserver?.observe($('form'));
+  window.CockpitModelSettings?.('image', $('token'), $('model'), async name => {
+    const selected=state.tokenId;
+    await loadModels();
+    if(state.active && selected===state.tokenId && state.models.some(m=>m.id===name)) {
+      $('model').value=name;state.modelId=name;populateProfiles();
+    }
+  });
   bind($('token'), 'change', () => {state.tokenId=$('token').value;return loadModels();});
   bind($('model'), 'change', () => { if (!state.active) return; state.modelId = $('model').value; populateProfiles(); });
   bind($('refresh'), 'click', loadTokens);

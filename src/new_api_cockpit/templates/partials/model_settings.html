@@ -1,0 +1,17 @@
+<dialog id="model-preferences" aria-labelledby="pref-title">
+  <form id="model-preference-form">
+    <header><h2 id="pref-title">模型设置</h2>
+      <button type="button" id="pref-close" aria-label="关闭">×</button></header>
+    <p id="pref-status" role="status" aria-live="polite"></p>
+    <fieldset id="pref-fields" disabled>
+      <label>模型<select id="pref-model" required></select></label>
+      <label id="pref-scope-label" hidden>应用范围<select id="pref-scope"><option value="personal">仅本人</option><option value="site">站点默认</option></select></label>
+      <p id="pref-detected"></p>
+      <div id="pref-options"></div>
+    </fieldset>
+    <footer>
+      <button type="button" id="pref-reset" disabled>清除补充项</button>
+      <button class="button-primary" type="submit" id="pref-save" disabled>保存</button>
+    </footer>
+  </form>
+</dialog>

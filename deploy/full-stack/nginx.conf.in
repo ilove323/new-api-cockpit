@@ -1,0 +1,61 @@
+user nginx;
+worker_processes auto;
+worker_shutdown_timeout 300s;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+
+events { worker_connections 4096; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    log_format gateway '$remote_addr $request_method $uri $status $body_bytes_sent $request_time';
+    access_log /dev/stdout gateway;
+    client_body_temp_path /tmp/body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    resolver 127.0.0.11 ipv6=off valid=5s;
+    resolver_timeout 4s;
+    map $http_upgrade $connection_upgrade { default upgrade; '' ''; }
+    upstream gateway { zone gateway 64k; server new-api:3000 resolve; keepalive 32; }
+    upstream web { zone web 64k; server cockpit:8091 resolve; keepalive 16; }
+    upstream image { zone image 64k; server cockpit:8092 resolve; }
+    upstream chat { zone chat 64k; server cockpit:8093 resolve; keepalive 16; }
+
+    client_max_body_size 128m;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Forwarded "";
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_connect_timeout 360s;
+    proxy_send_timeout 300s;
+    proxy_read_timeout 1800s;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    gzip off;
+    server {
+        listen 127.0.0.1:8080;
+        access_log off;
+        location = /ready { return 200 "ok\n"; }
+        location / { return 404; }
+    }
+    #@redirect server { listen 80 default_server; server_name @host@; return 308 https://@redirect_host@$request_uri; }
+    server {
+        #@http listen 80 default_server;
+        #@tls listen 443 ssl default_server;
+        #@tls ssl_certificate /etc/nginx/instance/ssl/fullchain.pem;
+        #@tls ssl_certificate_key /etc/nginx/instance/ssl/privkey.key;
+        #@tls ssl_protocols TLSv1.2 TLSv1.3;
+        #@tls ssl_session_cache shared:TLS:10m;
+        server_name @host@;
+        location / { proxy_pass http://gateway; }
+        #@routes
+    }
+}

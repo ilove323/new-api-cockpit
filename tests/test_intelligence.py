@@ -660,7 +660,7 @@ class IntelligenceTest(unittest.TestCase):
                     [
                         {
                             "role": "user",
-                            "content": "Generate an SVG of a pelican riding a bicycle",
+                            "content": "创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画",
                         }
                     ],
                 )
@@ -831,6 +831,32 @@ class IntelligenceTest(unittest.TestCase):
                 self.assertRaises(intel.IntelligenceError),
             ):
                 intel.extract_html(text)
+
+    def test_animation_document_preserves_styles_and_scripts_instead_of_inner_svg(self):
+        document = (
+            '<!doctype html><html lang="zh"><head><style>'
+            "@keyframes ride {to {transform: translateX(40px)}}"
+            '</style></head><body><svg><circle r="8"/></svg>'
+            '<script>requestAnimationFrame(() => document.querySelector("circle").setAttribute("cx", "24"))</script>'
+            "</body></html>"
+        )
+        for source in (
+            document,
+            "示例：\n" + document + "\n完成。",
+            "```html\n" + document + "\n```",
+        ):
+            with self.subTest(source=source[:15]):
+                self.assertEqual(intel.extract_drawing(source), (document, None))
+        dynamic = """<html><body><script>document.body.append(document.createElementNS("http://www.w3.org/2000/svg","svg"))</script></body></html>"""
+        self.assertEqual(intel.extract_drawing(dynamic), (dynamic, None))
+        for broken in (
+            document[:-7],
+            document + document,
+            document + "<svg/>",
+            "<html><body><p>svg</p></body></html>",
+        ):
+            with self.assertRaises(intel.IntelligenceError):
+                intel.extract_drawing(broken)
 
     def test_prose_around_one_closed_document_fence_does_not_hide_complete_svg(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><title>Pelican</title><circle r="10"/></svg>'

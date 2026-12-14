@@ -1,0 +1,19 @@
+#model-preferences {
+  box-sizing: border-box; width: min(480px, calc(100vw - 28px)); max-height: 88dvh;
+  border-radius: var(--ui-radius); border: 1px solid var(--ui-border);
+  padding: 20px; color: var(--ui-foreground); background: var(--ui-background);
+  box-shadow: 0 24px 65px #0002; overflow: auto;
+}
+#model-preferences::backdrop { background: rgb(0 0 0 / .32); }
+#model-preferences :is(header,footer) { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#model-preferences h2 { margin: 0; font-size: 18px; }
+#model-preferences footer { margin-top: 18px; }
+#model-preferences fieldset { display: grid; gap: 12px; border: 0; min-width: 0; margin: 0; padding: 0; }
+#model-preferences label { display: grid; gap: 5px; min-width: 0; font-size: 13px; color: var(--ui-muted-text); }
+#model-preferences :is(input,select) { min-width: 0; width: 100%; }
+#model-preferences [hidden] { display: none; }
+#model-preferences p { font-size: 13px; overflow-wrap: anywhere; }
+#pref-status { margin: 10px 0; }
+#pref-detected { margin: 0; color: var(--ui-muted-text); }
+#pref-options { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(170px,100%),1fr)); gap: 12px; }
+#pref-close { font-size: 20px; width: 32px; padding: 0; }

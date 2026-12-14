@@ -23,7 +23,7 @@ def sse(value, newline="\n"):
     return ("data: " + data + newline * 2).encode()
 
 
-def openai_wire(reason="stop"):
+def openai_wire(reason="stop", *, content=SVG):
     return b"".join(
         [
             b"\xef\xbb\xbf: keepalive\r\n\r\n",
@@ -38,7 +38,7 @@ def openai_wire(reason="stop"):
                 },
                 "\r\n",
             ),
-            sse({"choices": [{"index": 0, "delta": {"content": SVG}}]}, "\r\n"),
+            sse({"choices": [{"index": 0, "delta": {"content": content}}]}, "\r\n"),
             sse(
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
                 "\r\n",
@@ -48,7 +48,7 @@ def openai_wire(reason="stop"):
     )
 
 
-def anthropic_wire(reason="end_turn"):
+def anthropic_wire(reason="end_turn", *, content=SVG):
     return b"".join(
         sse(event, "\r")
         for event in [
@@ -71,12 +71,12 @@ def anthropic_wire(reason="end_turn"):
             {
                 "type": "content_block_start",
                 "index": 1,
-                "content_block": {"type": "text", "text": SVG[:12]},
+                "content_block": {"type": "text", "text": content[:12]},
             },
             {
                 "type": "content_block_delta",
                 "index": 1,
-                "delta": {"type": "text_delta", "text": SVG[12:]},
+                "delta": {"type": "text_delta", "text": content[12:]},
             },
             {"type": "content_block_stop", "index": 1},
             {"type": "message_delta", "delta": {"stop_reason": reason}},

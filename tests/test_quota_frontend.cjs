@@ -8,16 +8,6 @@ const root=path.join(__dirname,'../src/new_api_cockpit');
 const html=fs.readFileSync(path.join(root,'templates/users.html'),'utf8');
 const currencyScript=fs.readFileSync(path.join(root,'static/report-currency.js'),'utf8');
 const js=fs.readFileSync(path.join(root,'static/quota.js'),'utf8');
-test('nginx forwards the original host, including the port, without redirecting legacy paths',()=>{
-  const nginx=fs.readFileSync(path.join(__dirname,'../nginx.conf.example'),'utf8');
-  assert.match(nginx,/location\s+\^~\s+\/cockpit\/\s*\{/);
-  assert.match(nginx,/proxy_set_header\s+Host\s+\$http_host\s*;/);
-  const entry=nginx.match(/location = \/cockpit \{([\s\S]*?)\n\}/)?.[1];
-  assert.ok(entry?.includes('proxy_pass http://127.0.0.1:8091;'));
-  assert.ok(entry.includes('proxy_set_header Host $http_host;'));
-  assert.ok(!entry.includes('return 302'));
-  for(const old of ['statistics','quota','users'])assert.ok(!nginx.includes(`location = /${old} `));
-});
 class Element{
   constructor(){this.children=[];this.events={};this.value='';this.checked=false;this.textContent='';this.open=false;this.classList={toggle(){},contains(){return false;}};}
   setAttribute(key,value){this[key]=value;}

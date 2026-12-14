@@ -3,8 +3,6 @@
 from session_fixture import fixture_identity, session_auth
 
 from datetime import datetime, timezone
-from pathlib import Path
-import re
 from threading import Event
 import unittest
 from unittest.mock import MagicMock, patch
@@ -15,26 +13,6 @@ from new_api_cockpit.report import TZ
 
 
 class ScheduleTest(unittest.TestCase):
-    def test_both_compose_templates_have_one_complete_application_service(self):
-        root = Path(__file__).resolve().parents[1]
-        for name in ("docker-compose.yml", "compose.release.yml"):
-            with self.subTest(template=name):
-                text = (root / name).read_text()
-                self.assertEqual(text.count("  statistics:"), 1)
-                self.assertNotIn("  quota-worker:", text)
-                self.assertNotIn("  balance-worker:", text)
-                # The optional chat pool must not make the scheduler/web pool
-                # opt-in. Original balance/quota workers remain consolidated.
-                statistics = re.split(
-                    r"\n  [a-z][a-z-]*:\n",
-                    text.split("  statistics:\n", 1)[1],
-                    maxsplit=1,
-                )[0]
-                self.assertNotIn("profiles:", statistics)
-                self.assertEqual(text.count("profiles:"), 1)
-                self.assertIn("  chat:\n    profiles: [chat]", text)
-                self.assertIn("stop_grace_period: 90s", text)
-
     def test_calendar_boundaries_are_strictly_future_and_beijing(self):
         examples = [
             ("daily", "2026-10-01T00:00:00", "2026-10-02T00:00:00"),

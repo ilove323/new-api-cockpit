@@ -1,39 +1,23 @@
 # 架构
 
-AI 助手默认关闭，聊天与生图使用独立请求池和业务模块。配置与隔离约定见[聊天开发说明](chat-internals.md)和[配置说明](chat.md)。
-
 ## 运行拓扑
 
 ```text
-浏览器
-        |
-   同源 HTTPS 入口（Nginx 等反向代理）
-        |
-statistics：网页与调度容器
-  ├─ Gunicorn：网页与 API
-  ├─ 内置余额定时器：北京时间每天 10:00
-  └─ 内置配额定时器：每天 / 每周一 / 每月1日 00:00
-        |
-        ├─ New API PostgreSQL：只读查询；受限函数补建/核对托管 PAT
-        ├─ 独立监控 PostgreSQL：预算、归档、报警、规则与操作记录
-        ├─ New API 管理 API：用户、KEY 和配额修改
-        ├─ New API 模型 API：同步测试生成；结果只返回浏览器
-        └─ 飞书 / 钉钉 / 企业微信 / SMTP 邮件：独立启停、报警分发
-
-同源入口的两条图片付费端点
-        |
-image-studio：独立同步请求池
-  ├─ 监控 PostgreSQL：跨进程并发锁，不新增工作站表
-  ├─ image-studio-receipts：隔离 Redis，短期派发回执
-  └─ New API 图片 API：本人 KEY；结果只返回浏览器
-
-可选 /cockpit/api/chat/ 前缀
-        |
-chat：独立有限运行池（默认关闭）
-  ├─ 本机绑定 ./data/chat：每用户/每聊天事件、文件、快照
-  ├─ 每用户个人 MEMORY/SOUL/IDENTITY 与文本 Skill
-  └─ New API 三协议：本人已有 KEY；无新的数据库/Redis
+浏览器 → Nginx（仅入口网络）
+             ├─ / 及网关 API → New API → new_api 库、网关专用 Redis
+             └─ /cockpit → 一个 Cockpit 容器
+                        ├─ 8091 Web：页面、统计、管理、模型目录、智力测试、通知与调度
+                        ├─ 8092 Image：同步生成与编辑
+                        └─ 8093 Chat：聊天 API、会话、附件与个人上下文
 ```
+
+全量实例由两份 Compose 组成。Nginx 只在入口网络；数据库使用单独内部网络，Redis 只和 New API 共享缓存网络。New API 与 Cockpit 独立启动，不会因为后者未就绪阻断网关。外接模式只部署 Cockpit，复用现有网络、数据库和入口。
+
+| 进程 | 身份 | 访问范围 |
+| --- | --- | --- |
+| Web | 10002 | 源库查询、监控库读写、主密钥、官方管理和模型接口 |
+| Image | 10003 | 必要的源库路由检查、监控库并发与回执、官方图片接口 |
+| Chat | 10001 | 本人的 New API 请求，`data/chat`；不传数据库连接和主密钥 |
 
 两个数据库可以位于同一 PostgreSQL 实例，但必须分库配置。
 余额和配额调度由应用内线程运行，使用 PostgreSQL 领导锁协调多个进程。统计/调度时间边界使用北京时间；聊天事件时间为UTC。
@@ -45,13 +29,17 @@ chat：独立有限运行池（默认关闭）
 
 ## 启动与调度
 
+`pools.py` 在容器内管理三个 Gunicorn 主进程。只有启动器可以切换 UID、向子进程发信号。工作进程按白名单接收变量，聊天池不能读数据库、主密钥或其他角色的环境。三个池共享容器级 CPU、内存和网络，不能视为三个独立沙箱。某池主进程退出只重启该池；单次探活超时不会取消正在生成的图片。Web 定时器通过数据库领导锁协调。
+
+模型目录来自 New API，按本人令牌授权、分组和可用路由校验。聊天池通过容器内回环接口向 Web 读取本轮目录需要的偏好，使用只在该容器生命周期内生成的内部口令。入口禁止代理此路径。图片回执用监控库短事务占位，模型请求在事务外执行。
+
 - `runtime.py` 在启动网页前以事务和数据库锁应用监控迁移，失败则退出；正常 HTTP 请求不执行 DDL。
-- Gunicorn 子进程初始化后，`timers.py` 启动余额与配额线程；模块导入、HTTP 请求和 fork 前不启动调度连接。
+- 只有 Web 的 Gunicorn 子进程初始化后，`timers.py` 启动余额与配额线程；模块导入、HTTP 请求和 fork 前不启动调度连接。
 - 两种定时器各自竞争 PostgreSQL 会话领导锁，同一监控库每种任务只有一个领导者。连接丢失后待命进程可接管。
 - 余额启动只安排未来的 10:00，不立即报警；定时配额领取任务和取得行锁开始执行时各检查一次启动延迟，超过 5 分钟的周期不补发。已开始的任务不受此时限影响。
 - 退出时停止领取任务和发起下一组请求，等待当前组保存结果；不自动续跑或重试结果不明确的请求。
 - `/healthz` 核对线程与两种领导锁；配置监控库但未就绪返回 `503`。探活不计算费用、不发送报警、不修改额度。
-- 未配置监控库时只提供查询，不启动定时器；用户、KEY、配额写操作必须有监控库审计。
+- 全量安装和外接模板都配置监控库。仅手动运行的只读 Web 模式可以不配置监控库，此时不启动定时器，也不提供需审计的写入。
 - `COCKPIT_PROCESS_ROLE=image` 不执行迁移或调度，仅处理图片生成和编辑；探活检查并发锁和持久回执，不发送模型请求。
 - `COCKPIT_PROCESS_ROLE=chat` 不执行迁移或调度，仅处理显式聊天API及自身探活；网页仍由web提供。SIGTERM取消有界在途运行，不自动恢复收费请求；未知role启动失败。
 
@@ -63,12 +51,12 @@ chat：独立有限运行池（默认关闭）
 | `openapi.py`、`static/api-docs*.js` | 显式接口契约、请求示例、单次调试与操作确认；不替代后端授权 |
 | `runtime.py`、`gunicorn_conf.py`、`timers.py`、`quota_timer.py` | 启动迁移、进程生命周期、两种内置调度与健康检查 |
 | `quality.py`、`quality.sql`、`static/quality.js` | 只读渠道尝试去重、当前标签对比、结果分类、性能健康、耗时分位数和历史价格查询 |
-| `intelligence*.py`、`platform/model_http.py`、`platform/resolver.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 SVG 测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
+| `intelligence*.py`、`platform/model_http.py`、`platform/resolver.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 HTML 动画测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
 | `manual.py`、`static/manual*.js` | 本人令牌和模型查询、十五类工具的详细接入教程、脱敏预览及显式含 KEY 复制，不生成内容或保存凭据 |
 | `features/account_mcp/` | 无状态 MCP HTTP；校验本人 PAT 与权限，提供本人余额、用量和 KEY 管理。用量按已认证用户 ID 聚合，不读取其他账号的日志 |
 | `integrations/new_api/`、`platform/` | 注入式本人令牌、模型限制/目录、源库只读连接和已验证身份契约；旧personal_tokens是兼容别名 |
 | `features/image_studio/{service,contracts,source_routes,capacity,http}.py` | 生图独立业务目录与Blueprint、版本化路由契约、输入角色编译、权限复核及付费派发；旧模块兼容别名 |
-| `features/image_studio/{transport,results,receipts}.py` | 单次有界请求、安全图片结果解析和Redis去重回执，原协议/锁号保持不变 |
+| `features/image_studio/{transport,results,receipts}.py` | 单次有界请求、安全图片结果解析和 PostgreSQL 去重回执，原协议/锁号保持不变 |
 | `features/chat/` | 用户隔离的JSONL/commit存储、三协议有限循环、受控文件/联网工具、公开 reasoning/候选、工作检查点、个人文档/Skill及自动 Memory 审计；不引用其他业务模块 |
 | `features/chat/conversation_directory.py` | 每个进程按账号缓存已核验的聊天摘要；列表翻页只重读发生变化的聊天，缓存不替代归属和删除检查 |
 | `composition.py` | 宿主组合入口，给平级功能目录注入本人KEY/源库/登录等窄服务，不把业务逻辑搬回宿主 |
@@ -111,6 +99,9 @@ New API 查询字段见[兼容范围](compatibility.md)。普通查询使用只�
 | 表或表组 | 用途 |
 |---|---|
 | `schema_migrations` | 已应用的迁移文件名 |
+| `cockpit_site_identity` | 与监控库绑定的源实例 UUID、主密钥校验值及迁移版本 |
+| `image_generation_receipts` | 生图请求摘要、派发状态、绝对到期时间及防迟到回写代次 |
+| `cockpit_model_preferences` | 迁入的模型规则及本人、站点的协议参数补充 |
 | `balance_scopes`、`balance_channel_inventory`、`channel_catalog_sync_state` | 账本、渠道当前名称/归属与完整发现标记 |
 | `balance_settings`、`balance_settings_audit` | 预算、阈值、起始月份、开关、版本与审计 |
 | `balance_channel_archive_months`、`balance_month_channels`、`balance_months` | 归档月份、逐渠道原始费用与完整性校验总额 |
@@ -124,7 +115,7 @@ New API 查询字段见[兼容范围](compatibility.md)。普通查询使用只�
 | `report_snapshots`、`report_snapshot_rows` | 展示公式快照，非账单或余额缓存 |
 | `cockpit_admin_pats`（历史表名） | 按源实例和用户 ID 保存 PAT 密文、来源、权限档、签发代次及 pending/active/blocked 状态 |
 
-迁移目录见[数据库初始化与迁移](existing-installation.md#数据库初始化与迁移)。迁移文件是升级链，不能删除或重编号。
+迁移目录见[数据库初始化与迁移](existing-installation.md#3-数据库初始化与迁移)。迁移文件是升级链，不能删除或重编号。
 应用只使用上表列出的活动结构；已有库的其他表和数据不因应用升级被自动清空。
 
 ## 认证与审计
@@ -171,7 +162,7 @@ KEY 创建/配置沿用现有操作审计。新版模式下管理员的本人 KE
 
 ## 私有聊天与个人上下文
 
-聊天核心不引用统计、配额、教程、智力测试或生图业务；通过宿主注入已验证身份、本人KEY和会话复核。生图采用同等平级边界，仍保留源库路由检查、监控库并发锁和隔离Redis回执。
+聊天核心不引用统计、配额、教程、智力测试或生图业务；通过宿主注入已验证身份、本人KEY和会话复核。生图采用同等平级边界，仍保留源库路由检查、监控库并发锁和监控库内的短时回执。
 聊天只支持单宿主机本地POSIX目录，owner从服务端用户ID导出，管理员没有跨用户入口；会话事件/文件按cid独立，个人设置显式在同一用户聊天间复用。
 事件先fsync并发布commit高水位再显示；会话索引由本人目录对账，坏记录仍可见。跨进程flock、空间预留、幂等ID和黏性取消阻止并发重复派发；崩溃只能恢复记录为中断，不能重发模型。
 个人文档与 Skill 采用版本 manifest，运行保存不可变快照；文件工具只作用于当前聊天，文件模式可启用受控公网工具。没有 shell 或代码执行；自动 Memory 仅由服务端受控提取与版本检查写入。

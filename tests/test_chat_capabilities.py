@@ -30,7 +30,12 @@ class CapabilitiesTest(unittest.TestCase):
                 "models": {"test": {"chat": True, "tools": True}},
             }
             path.write_text(json.dumps(value))
-            caps = Capabilities(str(path))
+            caps = Capabilities(
+                lambda: {
+                    "schema_version": 2,
+                    "models": Capabilities.legacy(path.read_bytes()),
+                }
+            )
             rows = [{"id": "test", "protocols": []}]
             first = caps.catalog(rows)[0]
             self.assertTrue(
@@ -55,7 +60,12 @@ class CapabilitiesTest(unittest.TestCase):
             ):
                 path.write_text(value)
                 with self.assertRaises(ChatError):
-                    Capabilities(str(path)).load()
+                    Capabilities(
+                        lambda: {
+                            "schema_version": 2,
+                            "models": Capabilities.legacy(path.read_bytes()),
+                        }
+                    ).load()
 
 
 if __name__ == "__main__":

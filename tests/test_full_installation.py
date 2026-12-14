@@ -1,211 +1,216 @@
-"""Offline checks for the documented full-installation examples; no Docker/DB I/O."""
+"""Configuration and metadata migration without touching any real instance.
 
-import ast
-import base64
+For the actual Linux installer, admin setup, live gateway and rollback use
+tests/deployment_stack.py with a disposable, loopback-only Docker project.
+"""
+
+from copy import deepcopy
 import importlib.util
-from io import BytesIO
 import json
 from pathlib import Path
-import stat
+import secrets
 import tempfile
+from urllib.parse import quote
+from uuid import uuid4
 import unittest
-from unittest.mock import MagicMock, patch
-from uuid import UUID
+
+from cryptography.fernet import Fernet
+
+from new_api_cockpit import receipt_transfer
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLES = ROOT / "deploy/full-stack"
+spec = importlib.util.spec_from_file_location(
+    "legacy", ROOT / "deploy/full-stack/legacy.py"
+)
+legacy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(legacy)
 
 
-def load_script(name):
-    spec = importlib.util.spec_from_file_location(
-        "full_install_" + name.replace("-", "_"), EXAMPLES / (name + ".py")
+def fixture():
+    password = secrets.token_hex(12) + ":@%+?&=$ #"
+    encoded = quote(password, safe="")
+    shared = dict(
+        PGHOST="postgres",
+        PGPORT="5432",
+        PGUSER="cockpit_reader",
+        PGPASSWORD=password,
+        PGDATABASE="new_api",
+        NEW_API_INTERNAL_URL="http://new-api:3000",
+        CHAT_DATA_DIR="/app/data/chat",
+        CHAT_CAPABILITIES_FILE="/app/config/chat-capabilities.json",
+        CHAT_INSTANCE_ID="fixture-id",
+        IMAGE_STUDIO_CAPABILITIES_FILE="/app/config/image-studio-capabilities.json",
+        MONITOR_DATABASE_URL=f"postgresql://cockpit_monitor:{encoded}@postgres:5432/new_api_cockpit?sslmode=disable",
+        IMAGE_STUDIO_REDIS_URL=f"redis://:{encoded}@image-studio-receipts:6379/0",
+        TZ="Asia/Shanghai",
+        COCKPIT_COOKIE_SECURE="true",
+        CHAT_ENABLED="true",
+        IMAGE_STUDIO_RECEIPT_TTL="3600",
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return {
+        "new-api": dict(
+            SQL_DSN=f"postgresql://newapi_owner:{encoded}@postgres:5432/new_api?sslmode=disable",
+            REDIS_CONN_STRING=f"redis://:{encoded}@redis:6379/0",
+            SESSION_SECRET=secrets.token_hex(32),
+            CRYPTO_SECRET=secrets.token_hex(32),
+            TZ="Asia/Shanghai",
+            TRUSTED_PROXIES="172.28.241.0/24,127.0.0.1/32",
+            SESSION_COOKIE_SECURE="true",
+            SESSION_COOKIE_TRUSTED_URL="https://gateway.invalid",
+            CRITICAL_RATE_LIMIT="31",
+        ),
+        "postgres": dict(
+            POSTGRES_USER="postgres",
+            POSTGRES_DB="postgres",
+            POSTGRES_PASSWORD=password,
+            SOURCE_DB_PASSWORD=password,
+            READER_DB_PASSWORD=password,
+            MONITOR_DB_PASSWORD=password,
+        ),
+        "redis": dict(REDISCLI_AUTH=password),
+        "image-studio-receipts": dict(REDISCLI_AUTH=password),
+        "statistics": dict(
+            shared,
+            COCKPIT_PROCESS_ROLE="web",
+            COCKPIT_PAT_SOURCE_INSTANCE_ID=str(uuid4()),
+            COCKPIT_PAT_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+            NOTIFICATION_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+        ),
+        "image-studio": dict(shared, COCKPIT_PROCESS_ROLE="image"),
+        "chat": dict(shared, COCKPIT_PROCESS_ROLE="chat"),
+    }
 
 
-def read_env(path):
-    return dict(line.split("=", 1) for line in path.read_text().splitlines())
-
-
-class FullInstallationConfigTest(unittest.TestCase):
+class UpgradeTest(unittest.TestCase):
     def setUp(self):
-        self.module = load_script("init-config")
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve() / "instance"
-        self.chown = self.enterContext(patch.object(self.module.os, "chown"))
-
-    def initialize(self, scheme="http", subnet="172.28.241.0/24"):
-        return self.module.initialize(self.root, scheme, "fixture-site", subnet)
-
-    def test_fresh_configuration_is_private_complete_and_role_separated(self):
-        result = self.initialize()
-        config = self.root / "config"
-        postgres = read_env(config / "postgres.env")
-        new_api = read_env(config / "new-api.env")
-        web, image, chat = (
-            read_env(config / (name + ".env")) for name in ("web", "image", "chat")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        legacy.ROOT = Path(tmp.name)
+        legacy.CHAT = legacy.ROOT / "chat"
+        legacy.CHAT.mkdir()
+        (legacy.ROOT / "docker-compose.yml").write_text(
+            (ROOT / "deploy/full-stack/compose.yml")
+            .read_text()
+            .replace("172.28.241.", "192.168.26.")
         )
-        self.assertEqual(result["instance_id"], "fixture-site")
-        self.assertEqual(new_api["SESSION_COOKIE_SECURE"], "false")
-        self.assertEqual(web["COCKPIT_COOKIE_SECURE"], "false")
-        self.assertEqual(web["PGPASSWORD"], postgres["READER_DB_PASSWORD"])
-        self.assertIn(postgres["SOURCE_DB_PASSWORD"], new_api["SQL_DSN"])
-        self.assertIn("new_api_cockpit", image["MONITOR_DATABASE_URL"])
-        self.assertNotEqual(
-            postgres["SOURCE_DB_PASSWORD"], postgres["READER_DB_PASSWORD"]
-        )
-        self.assertIn("NOTIFICATION_ENCRYPTION_KEY", web)
-        self.assertNotIn("NOTIFICATION_ENCRYPTION_KEY", image)
+        self.old = fixture()
+
+    def run_config(self, env=None, mode="redirect"):
+        return legacy.configuration(env or self.old, "172.28.241.0/24", mode)
+
+    def test_preserve_live_limits_cookie_material_and_special_characters_without_cross_injection(
+        self,
+    ):
+        before = deepcopy(self.old)
+        gateway, app, keys, old, namespace = self.run_config()
+        self.assertEqual(before, self.old)
+        self.assertEqual(gateway["TRUSTED_PROXIES"], "192.168.26.3/32,127.0.0.1/32")
+        self.assertEqual(gateway["CRITICAL_RATE_LIMIT"], "31")
         self.assertEqual(
-            str(UUID(web["COCKPIT_PAT_SOURCE_INSTANCE_ID"])),
-            web["COCKPIT_PAT_SOURCE_INSTANCE_ID"],
+            gateway["SESSION_COOKIE_TRUSTED_URL"], "https://gateway.invalid"
         )
         self.assertEqual(
-            len(base64.urlsafe_b64decode(web["COCKPIT_PAT_ENCRYPTION_KEY"])), 32
+            app, {"CHAT_ENABLED": "true", "IMAGE_STUDIO_RECEIPT_TTL": "3600"}
         )
-        self.assertNotEqual(
-            web["COCKPIT_PAT_ENCRYPTION_KEY"], web["NOTIFICATION_ENCRYPTION_KEY"]
-        )
-        for config_values in (image, chat):
-            self.assertNotIn("COCKPIT_PAT_SOURCE_INSTANCE_ID", config_values)
-            self.assertNotIn("COCKPIT_PAT_ENCRYPTION_KEY", config_values)
-        for key in chat:
-            self.assertFalse(key.startswith("PG"))
+        self.assertEqual(namespace, "cockpit:image-receipts:v1")
+        for key in ("SESSION_SECRET", "CRYPTO_SECRET"):
+            self.assertEqual(keys[key], self.old["new-api"][key])
+        self.assertTrue(set(old) == set(legacy.OLD_KEYS))
+        for secret in [*keys.values(), *old.values()]:
             self.assertNotIn(
-                key, {"MONITOR_DATABASE_URL", "SESSION_SECRET", "CRYPTO_SECRET"}
+                secret.encode(), legacy.env_bytes(gateway) + legacy.env_bytes(app)
             )
-        for path in config.glob("*.env"):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        for name in ("", "config", "data", "logs", "data/chat", "backups", "releases"):
-            self.assertEqual(stat.S_IMODE((self.root / name).stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((self.root / ".env").stat().st_mode), 0o600)
-        for name in ("redis", "image-studio-receipts"):
-            self.assertEqual(
-                stat.S_IMODE((config / (name + ".conf")).stat().st_mode), 0o400
+        self.assertIn(
+            self.old["statistics"]["PGPASSWORD"].encode(), legacy.env_bytes(keys)
+        )
+
+    def test_conflicting_roles_custom_dsn_and_lost_keys_stop_instead_of_resetting(self):
+        for service, name, value in (
+            ("new-api", "CRYPTO_SECRET", ""),
+            ("new-api", "SQL_DSN", "postgresql://another-db"),
+            ("image-studio", "PGUSER", "another-user"),
+            ("chat", "CHAT_INSTANCE_ID", "another-store"),
+            ("redis", "REDISCLI_AUTH", "different"),
+            ("statistics", "COCKPIT_PAT_ENCRYPTION_KEY", "invalid"),
+            ("statistics", "UNKNOWN_SETTING", "do-not-discard"),
+        ):
+            with self.subTest(name=name), self.assertRaises((legacy.Stop, ValueError)):
+                env = deepcopy(self.old)
+                env[service][name] = value
+                self.run_config(env)
+        with self.assertRaises(legacy.Stop):
+            self.run_config(mode="dual")
+        with self.assertRaises(legacy.Stop):
+            legacy.env_bytes({"TZ": "OK\nOTHER=1"})
+
+    def test_do_not_adopt_a_different_chat_directory(self):
+        (legacy.CHAT / "another-instance").mkdir()
+        with self.assertRaises(legacy.Stop):
+            self.run_config()
+
+    def test_pin_uses_running_digest_and_refuses_ambiguous_or_moving_images(self):
+        digest = "sha256:" + "a" * 64
+        ref = "postgres:16-alpine"
+        meta = {"RepoDigests": ["postgres@" + digest]}
+        pinned = legacy.pin(ref, meta)
+        self.assertEqual(pinned, ref + "@" + digest)
+        for bad in ("postgres", "postgres:latest", ref + "@sha256:" + "b" * 64):
+            with self.assertRaises(legacy.Stop):
+                legacy.pin(bad, meta)
+        meta["RepoDigests"].append("postgres@sha256:" + "b" * 64)
+        with self.assertRaises(legacy.Stop):
+            legacy.pin(ref, meta)
+        self.assertEqual(legacy.pin(pinned, meta), pinned)
+        text = (legacy.ROOT / "docker-compose.yml").read_text()
+        rendered = legacy.pin_compose(text, "fixture", {"postgres": pinned})
+        self.assertIn("image: " + pinned, rendered)
+        self.assertIn("name: fixture\n", rendered)
+
+    def test_hand_off_only_owned_receipts_and_reject_tampered_payloads(self):
+        namespace = "test:receipts"
+        row = dict(
+            owner_id=123,
+            started_at=1700000000,
+            state="unknown",
+            ended_at=1700000002,
+            digest="d" * 64,
+        )
+
+        def unpack(owner, payload):
+            return next(
+                legacy.unpack_receipts(
+                    json.dumps(
+                        [
+                            [
+                                f"{namespace}:{owner}:" + ("a" * 64),
+                                json.dumps(payload),
+                                1700000030000,
+                            ]
+                        ]
+                    ),
+                    namespace,
+                )
             )
-        self.chown.assert_any_call(str(self.root / "data/chat"), 10001, 10001)
-        self.chown.assert_any_call(str(config / "redis.conf"), 999, 1000)
-        self.assertEqual(
-            json.loads((config / "chat-capabilities.json").read_text())["models"], {}
-        )
-        self.assertEqual(
-            json.loads((config / "image-studio-capabilities.json").read_text())[
-                "channels"
-            ],
-            {},
-        )
 
-    def test_https_sets_both_cookies_secure_without_changing_origin(self):
-        self.initialize("https")
-        config = self.root / "config"
-        self.assertEqual(
-            read_env(config / "new-api.env")["SESSION_COOKIE_SECURE"], "true"
-        )
-        self.assertEqual(read_env(config / "web.env")["COCKPIT_COOKIE_SECURE"], "true")
-        self.assertNotIn("SESSION_COOKIE_TRUSTED_URL", read_env(config / "new-api.env"))
-
-    def test_default_gateway_matches_automatic_scoped_pat_configuration(self):
-        self.initialize()
-        web = read_env(self.root / "config/web.env")
-        self.assertTrue(web["COCKPIT_PAT_SOURCE_INSTANCE_ID"])
-        self.assertTrue(web["COCKPIT_PAT_ENCRYPTION_KEY"])
-        # The selected default must support the nap_ / user_access_tokens
-        # contract enabled above, not rc.40's users.access_token-only API.
-        self.assertIn(
-            'image: "${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.47}"',
-            (EXAMPLES / "compose.yml").read_text(),
-        )
-        self.assertIn(
-            "CREATE OR REPLACE FUNCTION public.statistics_ensure_user_pat_v2(",
-            (ROOT / "sql/source_pat_function.sql").read_text(),
-        )
-        self.assertNotIn("NEW_API_IMAGE", read_env(self.root / ".env"))
-
-    def test_rerun_does_not_replace_secrets_or_existing_data(self):
-        self.initialize()
-        with (self.root / ".env").open("a") as stream:
-            stream.write("NEW_API_IMAGE=example/new-api:existing-pin\n")
-        before = {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        r = unpack(123, row)
+        receipt_transfer._validate(r)
+        self.assertEqual(r["expires_ms"], 1700000030000)
+        with self.assertRaises(legacy.Stop):
+            unpack(124, row)
         with self.assertRaises(ValueError):
-            self.initialize()
-        self.assertEqual(
-            before,
-            {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()},
+            receipt_transfer._validate(unpack(123, dict(row, prompt="not metadata")))
+
+    def test_checkpoint_binds_master_to_cluster_or_external_connection(self):
+        key = Fernet.generate_key().decode()
+        env = self.old["statistics"]
+        binding = legacy.batch_binding(key, "external", env)
+        self.assertNotEqual(
+            binding, legacy.batch_binding(key, "external", {**env, "PGHOST": "another"})
         )
-
-    def test_existing_data_and_symlinked_managed_directories_are_rejected(self):
-        (self.root / "data").mkdir(parents=True)
-        record = self.root / "data/preserve.txt"
-        record.write_text("fixture user data")
-        with self.assertRaises(ValueError):
-            self.initialize()
-        self.assertEqual(record.read_text(), "fixture user data")
-        other = Path(self.temp.name).resolve() / "other"
-        other.mkdir()
-        (self.root / "config").symlink_to(other, target_is_directory=True)
-        with self.assertRaises(ValueError):
-            self.initialize()
-        self.assertEqual(list(other.iterdir()), [])
-
-    def test_only_rfc1918_private_24_subnets_are_accepted(self):
-        for subnet in (
-            "127.0.0.0/24",
-            "169.254.169.0/24",
-            "8.8.8.0/24",
-            "172.28.0.0/16",
-            "::/24",
-        ):
-            with self.subTest(subnet=subnet), self.assertRaises(ValueError):
-                self.initialize(subnet=subnet)
-        self.assertFalse(self.root.exists())
-
-    def test_scripts_parse_as_platform_python_without_project_dependencies(self):
-        for name in ("init-config", "bootstrap-admin"):
-            ast.parse((EXAMPLES / (name + ".py")).read_text(), feature_version=(3, 6))
-
-
-class FullInstallationAdminTest(unittest.TestCase):
-    def setUp(self):
-        self.module = load_script("bootstrap-admin")
-
-    def opener(self, *responses):
-        opener = MagicMock()
-        opener.open.side_effect = [
-            BytesIO(json.dumps(value).encode()) for value in responses
-        ]
-        return opener
-
-    def test_only_uninitialized_official_setup_can_create_an_account(self):
-        opener = self.opener(
-            {"success": True, "data": {"status": False, "root_init": False}},
-            {"success": True},
+        self.assertNotEqual(
+            legacy.batch_binding(key, "1", {}), legacy.batch_binding(key, "2", {})
         )
-        result = self.module.initialize(opener, "fixture-admin", "synthetic-password")
-        self.assertTrue(result["official_administrator_initialized"])
-        self.assertNotIn("password", json.dumps(result))
-        req = opener.open.call_args_list[1].args[0]
-        self.assertEqual(req.full_url, "http://127.0.0.1:3000/api/setup")
-        self.assertEqual(json.loads(req.data)["DemoSiteEnabled"], False)
-
-    def test_initialized_root_is_never_replaced(self):
-        for data in ({"status": True}, {"status": False, "root_init": True}):
-            opener = self.opener({"success": True, "data": data})
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                self.module.initialize(opener, "fixture-admin", "synthetic-password")
-            self.assertEqual(opener.open.call_count, 1)
-
-    def test_noninteractive_setup_never_reads_credentials(self):
-        with (
-            patch.object(self.module.sys.stdin, "isatty", return_value=False),
-            patch.object(self.module.getpass, "getpass") as password,
-        ):
-            with self.assertRaises(ValueError):
-                self.module.main()
-            password.assert_not_called()
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertNotEqual(
+            legacy.batch_binding(key, "1", {}),
+            legacy.batch_binding(Fernet.generate_key().decode(), "1", {}),
+        )

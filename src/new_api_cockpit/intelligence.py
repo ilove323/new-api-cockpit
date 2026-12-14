@@ -1,4 +1,4 @@
-"""Request-scoped, stateless SVG challenge using the current user's test KEY.
+"""Request-scoped HTML animation challenge using the current user's test KEY.
 
 Only KEY creation/configuration uses the existing management audit. Results and
 HTML are never persisted or handed to a detached background job.
@@ -627,8 +627,11 @@ class DocumentCheck(HTMLParser):
         super().__init__()
         self.html = self.closed = self.svg = self.invalid = False
         self.depth = 0
+        self.in_script = False
 
     def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
         if tag == "html":
             self.invalid |= self.html or self.closed
             self.html = True
@@ -638,6 +641,8 @@ class DocumentCheck(HTMLParser):
             self.depth += 1
 
     def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
         if tag == "html":
             self.invalid |= not self.html or self.closed or bool(self.depth)
             self.closed = True
@@ -645,9 +650,20 @@ class DocumentCheck(HTMLParser):
             self.depth -= 1
             self.invalid |= self.depth < 0
 
+    def handle_data(self, data):
+        # Some models create the SVG root at runtime. This is only a preview
+        # eligibility check, never a reason to relax the isolated frame's CSP.
+        if self.in_script and self.html and not self.closed:
+            self.svg |= bool(
+                re.search(
+                    r"""createElementNS\s*\(\s*(?:['"]http://www\.w3\.org/2000/svg['"]|[\w$.]+)\s*,\s*['"]svg['"]""",
+                    data,
+                )
+            )
+
 
 def _document(text):
-    text = text.strip()
+    text = text.strip().lstrip("\ufeff").lstrip()
     if "```" in text:
         # Split before matching so thousands of unterminated delimiters
         # can't turn the fallback search into quadratic work.
@@ -664,6 +680,14 @@ def _document(text):
             ):
                 return match[1].strip()
         raise IntelligenceError("绘图代码块未闭合或包含多个候选，请查看源码。")
+    # Preserve the whole HTML document (including CSS and animation scripts),
+    # even if the answer has a short plain-text introduction or afterword.
+    # Never extract the inner SVG from a truncated/multi-document answer.
+    start = re.search(r"<!doctype\s+html(?=[\s>])|<html(?=[\s>])", text, re.I)
+    if start and "<" not in text[: start.start()]:
+        end = text.rfind(">")
+        if end > start.start() and "<" not in text[end + 1 :]:
+            return text[start.start() : end + 1]
     # For prose without fences accept only one whole XML root surrounded
     # by plain text. Two roots or a markup suffix fail XML validation.
     start = re.search(r"<svg(?=[\s/>])", text)
@@ -676,7 +700,7 @@ def _document(text):
 
 def extract_drawing(text):
     if not isinstance(text, str) or not text.strip():
-        raise IntelligenceError("模型没有返回可用的 SVG。")
+        raise IntelligenceError("模型没有返回可预览的 HTML 动画或 SVG。")
     if len(text.encode()) > MAX_HTML_BYTES:
         raise IntelligenceError("生成内容超过预览大小限制。")
     html = _document(text)
@@ -712,7 +736,9 @@ def extract_drawing(text):
                 return document, html if root.tag != "svg" else None
         except ElementTree.ParseError:
             pass
-    raise IntelligenceError("未能从模型输出中提取完整 SVG；可切换源码查看原始输出。")
+    raise IntelligenceError(
+        "未找到完整的 HTML 动画文档或 SVG，可切换源码查看模型原文。"
+    )
 
 
 def _response_suffix(prefix, snapshot):

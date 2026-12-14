@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-from pathlib import Path
 
 from . import config
 from .errors import ChatError
@@ -29,18 +28,29 @@ def canonical(value):
 
 
 class Capabilities:
-    def __init__(self, filename=""):
-        self.filename = filename
+    def __init__(self, policy_source=None):
+        self.policy_source = policy_source
 
     def load(self):
-        if not self.filename:
+        if self.policy_source is None:
             return {}
+        return self.validate(self.policy_source())
+
+    @staticmethod
+    def legacy(raw):
+        """Only the one-time importer reads schema-1/2 documents."""
         try:
-            with Path(self.filename).open("rb") as file:
-                raw = file.read(65537)
             if len(raw) > 65536:
                 raise ValueError()
-            body = json.loads(raw, object_pairs_hook=_pairs)
+            return Capabilities.validate(json.loads(raw, object_pairs_hook=_pairs))
+        except (ValueError, UnicodeError, RecursionError):
+            raise ChatError(
+                "旧聊天模型能力文件无效。", 503, "CHAT_CONFIG_INVALID"
+            ) from None
+
+    @staticmethod
+    def validate(body):
+        try:
             if (
                 not isinstance(body, dict)
                 or set(body) != {"schema_version", "models"}
@@ -141,7 +151,7 @@ class Capabilities:
         result = []
         for row in rows:
             name, advertised = row["id"], row.get("protocols", [])
-            policy = policies.get(name, {})
+            policy = row.get("chat_policy", policies.get(name, {}))
             # Trust only explicit catalog metadata, never a model-name heuristic.
             inferred = next(
                 (
@@ -155,8 +165,18 @@ class Capabilities:
                 ),
                 None,
             )
-            protocol = policy.get("protocol", inferred or "chat_completions")
+            requested = policy.get("protocol")
+            advertised_protocols = {
+                "chat_completions" if p == "chat" else p for p in advertised
+            }
+            protocol = (
+                requested
+                if requested and (not inferred or requested in advertised_protocols)
+                else inferred or "chat_completions"
+            )
             chat = policy.get("chat", bool(inferred) or "protocol" in policy)
+            if row.get("non_chat"):
+                chat = False
             effective = {
                 "protocol": protocol,
                 "chat": chat,
@@ -172,7 +192,11 @@ class Capabilities:
                 "compaction": policy.get("compaction", "summary"),
                 **{
                     key: policy[key]
-                    for key in ("reasoning_effort", "reasoning", "thinking")
+                    for key in {
+                        "chat_completions": ("reasoning_effort",),
+                        "responses": ("reasoning",),
+                        "anthropic": ("thinking",),
+                    }[protocol]
                     if key in policy
                 },
             }
@@ -184,6 +208,7 @@ class Capabilities:
                             "id": name,
                             "protocols": sorted(advertised),
                             "policy": effective,
+                            "scope": row.get("policy_scope"),
                         }
                     )
                 ).hexdigest()
@@ -194,9 +219,7 @@ class Capabilities:
                     "protocol": protocol,
                     "chat_enabled": chat,
                     "tools_enabled": effective["tools"],
-                    "reason": ""
-                    if chat
-                    else "协议未确认或已禁用；需要站点明确配置模型协议。",
+                    "reason": "" if chat else "无可用对话协议，可在模型设置中核对。",
                     "capability_revision": revision,
                     "candidate_limit": config.MAX_CANDIDATES,
                     "native_candidates": protocol == "chat_completions",

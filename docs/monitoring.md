@@ -38,63 +38,11 @@
 
 ### 独立数据库
 
-额度、月度归档、报警和通知渠道配置不能写入 New API 原库。首次部署时，用 PostgreSQL
-管理员一次性创建独立数据库和专用账号。先进入 PostgreSQL 容器中的 `postgres` 管理库：
+预算、账单归档、通知、调额和操作记录使用独立监控库 `new_api_cockpit`。查询网关日志时使用源库只读事务。全量安装自动创建数据库、角色并运行增量迁移；外接系统按[已有系统接入](existing-installation.md#3-数据库初始化与迁移)准备，不给运行账号授予建库权限。
 
 ```bash
-docker exec -it <PostgreSQL容器名> sh -lc 'psql -U "$POSTGRES_USER" -d postgres'
+./ctl check
+./ctl compose exec -T postgres psql -X -U postgres -d new_api_cockpit -c '\dt'
 ```
 
-进入 `psql` 后执行以下 SQL。将 `<random-password>` 替换为强随机密码；不要使用示例占位符：
-
-```sql
-CREATE ROLE cockpit_monitor LOGIN PASSWORD '<random-password>' NOSUPERUSER NOCREATEDB NOCREATEROLE;
-CREATE DATABASE new_api_cockpit OWNER cockpit_monitor;
-REVOKE CONNECT ON DATABASE new_api_cockpit FROM PUBLIC;
-GRANT CONNECT ON DATABASE new_api_cockpit TO cockpit_monitor;
-```
-
-`CREATE DATABASE` 必须在 `postgres` 等其他数据库中执行，不能先连接尚未创建的
-`new_api_cockpit`。上述 SQL 用于首次创建；如果角色或数据库已经存在，不要重复执行
-`CREATE ROLE` 或 `CREATE DATABASE`，应核对现有 owner 和密码。
-
-在 `.env` 添加监控库连接串。连接串中的密码含 `@`、`:`、`/`、`#` 等特殊字符时必须 URL 编码：
-
-```ini
-MONITOR_DATABASE_URL=postgresql://cockpit_monitor:<random-password>@postgres:5432/new_api_cockpit
-```
-
-生成一次通知凭据加密密钥，并把命令输出写入同一个 `.env`。不要把密钥提交到 Git：
-
-```bash
-docker run --rm python:3.12-slim \
-  python -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'
-```
-
-```ini
-NOTIFICATION_ENCRYPTION_KEY=<上一步生成的值>
-```
-
-`PG*` 仍指向 New API 原库，查询使用只读事务。`MONITOR_DATABASE_URL` 必须指向新建的独立库；服务账号不需要建库权限。新库由容器启动入口自动建表，需可创建表及读写自己拥有的表。管理员登录复用 New API 官方会话，不读取密码、不建立另一套登录账号。
-
-首次部署按[部署手册](deployment.md)启动全部组件。已有安装补配监控库时，先备份、确认当前 Compose 的发布镜像版本和服务名，并确保数据库等依赖已运行。以下命令只重建网页池和内置定时器：
-
-```bash
-chmod 600 .env
-docker compose pull statistics
-docker compose up -d --no-deps --no-build --pull never statistics
-docker compose ps
-docker compose logs --tail=50 statistics
-```
-
-首次启动后，应用会自动创建监控表。可使用 PostgreSQL 管理员验证，正常应能看到
-`balance_*`、`notification_settings`、`notification_deliveries`、`notification_feishu_settings`、
-`notification_dingtalk_webhook_settings`、`notification_wecom_webhook_settings`、`notification_email_settings`、`quota_schedule_*` 表，以及
-`user_management_*`、`channel_catalog_sync_state`、`report_snapshots`、`report_snapshot_rows`：
-
-```bash
-docker exec <PostgreSQL容器名> sh -lc \
-  'psql -U "$POSTGRES_USER" -d new_api_cockpit -c "\\dt"'
-```
-
-Nginx 统一转发 `/cockpit/`，监控不需要新端口。未配置连接串时原统计功能照常使用，监控不可用。请将独立库与 New API 库分别纳入数据库备份。
+Web 池在启动时完成迁移并核对实例密钥，余额与配额调度各自选出唯一执行者。`./ctl check` 不发消息、不调额。升级或更换机器前分别备份源库、监控库、聊天目录和加密密钥，详见[备份与恢复](upgrading.md#备份与恢复)。

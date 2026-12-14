@@ -110,10 +110,15 @@ def make_service(root, *, mode="text"):
         data_dir=str(root),
         instance_id="fixture",
         enabled=True,
-        capabilities_file=str(caps),
     )
     tokens, stream = FakeTokens(), FakeStream(mode)
-    service = ChatService(settings, tokens, FakeVerifier(), stream_chat=stream)
+    service = ChatService(
+        settings,
+        tokens,
+        FakeVerifier(),
+        stream_chat=stream,
+        policy_source=lambda: json.loads(caps.read_text()),
+    )
     return service, tokens, stream
 
 

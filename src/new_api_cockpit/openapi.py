@@ -2497,7 +2497,7 @@ def document():
             operation(
                 "POST",
                 "/cockpit/api/intelligence/test",
-                "鹈鹕骑车测试（真实计费）",
+                "鹈鹕骑车 2D 动画测试（真实计费）",
                 "智力测试",
                 obj(
                     {
@@ -2553,7 +2553,7 @@ def document():
                 header=("X-Intelligence-Request", "1"),
                 effect="write",
                 description=(
-                    "固定原题 Generate an SVG of a pelican riding a bicycle，不加系统提示，不要求动画。"
+                    f"固定题目：{drawing_policy.PROMPT}。不加系统提示。完整 HTML 在独立沙箱中预览，独立 SVG 按图片兼容展示。"
                     "除 model 外只接受目录支持的 protocol、effort、max_tokens。只用当前账号的专用测试 KEY（没有时创建），"
                     "重核模型和分组。管理员固定所选渠道，普通用户走组内正常路由。默认优先最高已知思考档，可能增加费用。"
                     "普通生成 600 秒，深度或大预算 900 秒。单用户同时一轮，全站两轮，超额不排队。"
@@ -2596,6 +2596,35 @@ def document():
         "总截止 300 秒，未知结果可能已计费，应核对 New API 日志后再人工决定。"
     )
     studio_ops = [
+        operation(
+            "POST",
+            "/cockpit/api/model-settings",
+            "本人模型设置",
+            "模型使用",
+            obj(
+                {
+                    "models": array({"type": "object"}),
+                    "site_editable": BOOL,
+                    "saved": BOOL,
+                }
+            ),
+            body=obj(
+                {
+                    "token_id": integer(1),
+                    "feature": choice("image", "chat"),
+                    "model": text(),
+                    "scope": choice("personal", "site"),
+                    "revision": text(),
+                    "settings": {"type": "object"},
+                },
+                ("feature", "token_id"),
+                additionalProperties=False,
+            ),
+            header=("X-Cockpit-Settings", "1"),
+            effect="write",
+            testable=False,
+            description="仅登录会话。只传 feature 和 token_id 读取模型目录与可补充的配置；另传 model、revision、scope、settings 保存。空对象清除补充项。仅管理员可修改 site 范围。不更改 New API 权限。",
+        ),
         operation(
             "GET",
             "/cockpit/api/image-studio/tokens",

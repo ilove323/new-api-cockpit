@@ -2,9 +2,9 @@
 
 打开 **智力测试**，选择模型，点击 **开始测试**。所有已启用的账号都可以使用。每次只提交一道题，使用当前账号的专用测试 KEY，按实际用量计费。
 
-> Generate an SVG of a pelican riding a bicycle
+> 创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画
 
-这是 [Simon Willison 的原题](https://simonwillison.net/2024/Oct/25/pelicans-on-a-bicycle/)。模型只收到这一条用户消息，不加系统提示、工具、历史或动画要求。画面是否好看、是否会动，由你看图判断。页面不自动打分。
+这是鹈鹕骑车题的动画版。三种协议都只发送上面这条用户消息，不加系统提示、工具或历史。模型应返回一份包含 SVG 的 HTML。观察车轮和脚踏是否转动、骑行动作是否协调，再看源码。重播不会再次调用模型。页面不替模型补画或补动画，也不自动打分。
 
 ## 选择测试设置
 
@@ -42,7 +42,7 @@ Anthropic 渠道优先用 Messages，其余优先 Chat；只有 Responses 可用
 
 ### 为自定义模型指定能力（可选）
 
-不需要改 New API。若渠道别名不在内置配置中，或服务商限制更低，可在网页服务的环境文件（全量安装为 `config/web.env`）中加入一行，按真实能力填写，重新创建 `statistics` 服务后生效。例如，别名 `team-model` 只允许 Chat 和 Responses 两种接口：
+不需要改 New API。若渠道别名不在内置配置中，或服务商限制更低，可在`config/cockpit.env`中加入一行，按真实能力填写，重新创建 `cockpit` 服务后生效。例如，别名 `team-model` 只允许 Chat 和 Responses 两种接口：
 
 ```dotenv
 COCKPIT_INTELLIGENCE_PROFILES='{"team-model":{"openai":{"limit":16384,"parameter":"max_tokens","efforts":["low","high"]},"responses":{"limit":32768,"efforts":["high","max"]}}}'
@@ -84,9 +84,11 @@ KEY 创建、配置沿用现有操作审计，完整 KEY、PAT 和生成内容�
 
 用量优先取匹配的消费日志，没有时用模型返回值。Claude 输出用量为累计值，不逐帧相加。只用 `X-Oneapi-Request-Id` 与本人的专用 KEY ID、名称、模型和消费类型匹配唯一日志，最多读两次。匹配不到不会拿最近一条消费或按单价估算；不另读密钥。网关记录的档位和收尾状态可用于核对，但不代表浏览器已渲染成功。
 
-智力测试和预览使用网页池的通用 `/cockpit/` 路由，沿用站点代理设置，不需要单独的 Nginx 配置。网页有 SSE 心跳；一次性 JSON 等模型结束才返回。应用时限和网关、提供商的时限彼此独立。见[统一入口配置](deployment.md#8-配置-nginx-统一入口)。
+智力测试和预览使用网页池的通用 `/cockpit/` 路由，沿用站点代理设置，不需要单独的 Nginx 配置。网页有 SSE 心跳；一次性 JSON 等模型结束才返回。应用时限和网关、提供商的时限彼此独立。见[统一入口配置](deployment.md#7-nginx-入口与换证)。
 
-## SVG 与 HTML 预览
+## HTML 动画与 SVG 预览
+
+完整 HTML 中的 SVG 原生动画、CSS 关键帧和内联脚本都在独立沙箱中播放。生成完成只表示模型结束了输出。如果仅返回独立 SVG，页面会标明未返回 HTML，仍可看图和源码。文档未闭合、超过上限或有多个候选时不要自行执行未知代码。
 
 SVG 图片在当前页面内存中加载，不再向预览接口提交一次正文。图片模式不会执行 SVG 脚本，也不加载外部资源；支持内联图形和浏览器支持的 SVG 动画。与 HTML 沙箱的区别见 [SVG 图片限制](https://developer.mozilla.org/en-US/docs/Web/SVG/Guides/SVG_as_an_image)。重新播放只重新载入当前图片，不请求模型或预览接口。预览失败时保留源码，不自动重新生成。
 

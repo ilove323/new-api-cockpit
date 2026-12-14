@@ -47,7 +47,7 @@ PAT 由 New API `/api/user/self` 验证，要求账号 `role >= 10`、`status = 
 权限不足时明确拒绝，不换用宽权限托管凭据。未知接口默认拒绝，逐接口映射以 `pat_permissions.py` 为准。
 **不是模型调用 KEY（`tokens.key`）**，不添加或剥离 `sk-` 前缀；原值里的 `+`、`/`、`=` 都保留。
 PAT 每次从数据库核对，不缓存认证结果；撤销、换 PAT、停用或降权在后续请求生效。
-PAT 不放在 URL、请求体或 Cookie，也不需要写入 Cockpit 的 `.env`。
+PAT 不放在 URL、请求体或 Cookie，也不需要写入 Cockpit 的配置文件。
 
 不需要 `New-Api-User`；传入该头或请求体中的操作者名字不能切换身份。
 权限及审计操作者来自 PAT 对应的真实管理员。公开 API 不代表匿名可访问，也不提升普通管理员权限。
@@ -152,7 +152,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/quality/summary` | 渠道质量、性能健康与筛选选项 |
 | `GET` | `/cockpit/api/quality/trends` | 渠道质量、小时趋势和历史价格 |
 | `GET` | `/cockpit/api/intelligence/models` | 可测试模型及自动分组 |
-| `POST` | `/cockpit/api/intelligence/test` | 鹈鹕骑车 SVG 测试，支持流式状态和源码，真实计费 |
+| `POST` | `/cockpit/api/intelligence/test` | 鹈鹕骑车 HTML 动画测试，支持流式状态和源码，真实计费 |
 | `POST` | `/cockpit/api/intelligence/preview` | 当前 HTML 的沙箱预览，不调用模型 |
 | `GET` | `/cockpit/api/image-studio/tokens` | 本人 KEY 脱敏摘要 |
 | `POST` | `/cockpit/api/image-studio/models` | 所选 KEY 的模型、操作能力与参数，不生成内容 |
@@ -855,12 +855,25 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 网页只在选中第四个排名标签时读取，重复选中复用当前查询结果；重新查询时间范围后失效，不增加逐用户 New API 调用。
 现有统计与 Excel 导出不变，渠道分流暂不加入 Excel。
 
+## 模型设置接口
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `POST` | `/cockpit/api/model-settings` | 查看和保存 AI 助手、生图工作站的模型补充参数 |
+
+仅登录会话可用，使用 `Content-Type: application/json` 和 `X-Cockpit-Settings: 1`。传 `{"feature":"chat","token_id":23}` 或把功能改成 `image`，返回本人的可用目录和 `site_editable`。不提交模型请求。
+保存时在原请求中添加目录里的 `model`（模型 ID）、`revision`、`scope`（`personal` 或管理员的 `site`）和 `settings`。保存是替换该范围内的补充项，空对象清除。目录变更返回 409，权限不足返回 403，限流返回 429；重新读取后再操作。
+
+- 对话：例如 `{"protocol":"responses","effort":"high","max_output_tokens":8192}`。只可从已声明协议中选择，协议缺失时可补充。支持工具、上下文大小、输出长度参数与流式用量。
+- 图片：例如 `{"generation":true,"response":"b64_json","sizes":["1024x1024"]}`。还可补充改图模式、质量和格式。不能填写上游地址、KEY、渠道或放开网络限制。
+- 站点默认按相同路由范围生效；个人设置不改变令牌权限，也不能解除管理员限制。网关明确声明的能力优先。
+
 ## 智力测试接口
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `GET` | `/cockpit/api/intelligence/models` | 查询当前用户可测试模型、自动分组、文本端点、固定题目及专用 KEY 名称；不补建 PAT/KEY |
-| `POST` | `/cockpit/api/intelligence/test` | 生成鹈鹕骑车 SVG；按 Accept 返回 SSE 或一次性 JSON，正常计费 |
+| `POST` | `/cockpit/api/intelligence/test` | 生成包含 SVG 动画的 HTML；按 Accept 返回 SSE 或一次性 JSON，正常计费 |
 | `POST` | `/cockpit/api/intelligence/preview` | 当前请求内沙箱预览 HTML，不调用模型、不保存 |
 
 均接受启用用户的有效登录会话或管理员 PAT。不能指定另一用户。普通用户通过本人会话操作专用 KEY，不创建 PAT；管理员使用本人 PAT。提交测试必须带 `X-Intelligence-Request: 1`。
@@ -875,7 +888,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 | `effort` | `auto`、`default` 或该协议的 `efforts` 项 | `auto` 取支持的最高档；`default` 或能力未知时不传档位 |
 | `max_tokens` | 整数 8192、16384、32768、65536，且不大于该协议的 `limit` | 普通 16384、深度 32768，受配置限制；`limit` 为 null 时不传上限，也不可指定 |
 
-题目为 `Generate an SVG of a pelican riding a bicycle`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
+题目为 `创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
 
 默认一次性 JSON。传 `Accept: text/event-stream` 时，在同一次 POST 响应中接收：
 
@@ -1025,12 +1038,12 @@ KEY 在查询模型时只留于后台；复制接口只用于显式的含 KEY �
 - 契约修订变化返回 `409`，此时未调用模型；重新读取目录并让用户确认新提交。
 - 回执有效期内，同账号相同请求 ID 不再派发，返回 `IMAGE_REQUEST_DUPLICATE`；同 ID 的输入摘要不同返回 `IMAGE_REQUEST_CONFLICT`。默认 TTL 24 小时，到期后不保证幂等。
 - 回执只保存摘要与状态，没有图片、提示词、KEY；无后台任务、结果查询或断线恢复接口。
-- 同用户最多一笔、全站默认两笔，忙时 `429`；监控库或 Redis 回执不可用时 `503`，不降级成本地锁。
+- 同用户最多一笔、全站默认两笔，忙时 `429`；监控库并发锁或回执不可用时 `503`，不降级成本地锁。
 - 连接 10 秒、上传 30 秒、总截止 300 秒。应用不自动重试、不换模型，认证刷新不重放付费 POST。
 - 超时、断网或 `uncertain: true` 表示结果可能已生效；结束等待不取消上游，需人工核对 New API 日志。New API 的下游重试另由其配置决定。
 - 严格局部合成发生在工作站浏览器；直接调用 edits 得到的是模型结果，不承诺选区外像素未变。
 
-操作见[生图工作站](image-studio.md)，能力文件、Redis 与数据库读权限见[部署](existing-installation.md#生图工作站请求池)。
+操作见[生图工作站](image-studio.md)，模型设置、回执和数据库读权限见[部署](existing-installation.md#生图工作站请求池)。
 
 
 ## AI 助手（需显式启用）

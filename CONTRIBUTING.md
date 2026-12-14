@@ -26,7 +26,7 @@ tests/node_modules/.bin/tsc -p frontend/studio/tsconfig.json
 
 普通 `unittest` 或 `node --test` 允许无本机依赖的开发者只跑一部分。CI 在 `develop`、`main` 和 PR 上分开运行下列任务，**空套件、未满足依赖、必跑用例被跳过都不是通过**。使用 Python 3.12～3.14、PostgreSQL 15/16 和 Node 22。
 
-- 在隔离 PostgreSQL 环境执行 `.venv/bin/python tests/required.py`。单独运行的项目用 `tests/required.py 测试模块或类`，例如 `test_image_receipts.ReceiptRedisIntegration`。SDK、Redis、源库授权、实际镜像分开执行；真实站点源表检查是另行选择的只读操作，不属于 CI。
+- 在隔离 PostgreSQL 环境执行 `.venv/bin/python tests/required.py`。单独运行的项目用 `tests/required.py 测试模块或类`，例如 `test_image_receipts`。SDK、源库授权、实际镜像分开执行；真实站点源表检查是另行选择的只读操作，不属于 CI。
 - `npm ci --prefix tests --ignore-scripts` 安装锁定的测试工具。执行 `tests/node_modules/.bin/playwright install --only-shell chromium` 和 `bash tests/check-node.sh web`，在 Linux 上需要系统库时给安装命令增加 `--with-deps`。也可设置 `COCKPIT_BROWSER_EXECUTABLE` 指向已有 Chromium。独立脚本使用项目的 `.venv/bin/python` 或 `COCKPIT_PYTHON`。除了 Node 用例，还会启动 `tests/browser/*.cjs`；不读取付费生图中继。
 - Excel 下载另跑 `.venv/bin/python tests/browser/workbooks.py`，必须显式设置 `COCKPIT_BROWSER_TEST_DSN`，只接收本机 Unix socket 或 `127.0.0.1` 上专用的 `cockpit_browser_fixture` 库。用空库和临时账号，脚本会创建并删除自己的随机 schema。Chromium 操作实际页面，通过本地 Flask 和 PostgreSQL 下载并回读工作簿，包括分两个页面的同名用户、未提交的时间、分令牌和长名单 POST。验证账本与筛选两种范围，USD 界面仍只导出 RMB。
 - [性能复测](docs/performance.md#隔离复测)先核对金额、Token、调用预算、扫描次数和工作簿内容。共享机器的毫秒数只作记录，固定机器才用耗时阈值。
@@ -83,13 +83,18 @@ CI 对 PostgreSQL 15、16 分别运行该套件，使用无网络容器与独立
 
 工作站协议、画布像素和错误响应测试均使用虚构素材，不调用模型。三个前端边界模块通过 JSDoc 做类型检查；复用的画板、视图及合成源码另做 TypeScript 检查。构建工具只用于开发，运行镜像使用预编译的本地 JavaScript。
 修改 `frontend/studio` 后运行 `npm --prefix frontend/studio run build`，同时更新生成的静态资源；上游源码与许可证见[源码维护](docs/image-studio-sources.md)。
-跨进程回执测试需要本机 Redis 7 可执行文件；测试自行启动临时的回环实例及 AOF 目录，不连接现有 Redis：
+图片回执使用隔离 PostgreSQL。`tests/required.py test_image_receipts` 覆盖事务占位、过期重用、迟到回写和回执导入。只有演练旧站迁移时才需要旧的图片 Redis。网页验收使用虚构 KEY、模型和截获的响应，不将真实生图放入 CI。
+
+### 真实安装与回退演练
+
+先按[源码构建](docs/deployment-source.md)在独立 Linux Docker 测试机准备 `KIT` 和本地镜像。下列脚本需 root，会起临时项目、在回环端口创建临时管理员、登录、核验动画预览和文件存储，演练备份及配置回滚。不要传入现网站点或现有服务目录；不连接真实模型。
 
 ```bash
-IMAGE_STUDIO_TEST_REDIS_BINARY="$(command -v redis-server)" .venv/bin/python -m unittest discover -s tests -p test_image_receipts.py
+python3 tests/deployment_stack.py "$KIT" --mode redirect --large
+python3 tests/deployment_stack.py "$KIT" --mode http --base-only
 ```
 
-没有这个环境变量时，只跳过真实 Redis 用例；其他回执测试仍执行。网页验收使用本地虚构 KEY、模型和截获的响应，不将真实生图放入 CI。
+可选 `--mode dual` 或 `--mode https`。默认使用 `172.28.249.0/24`，冲突时用 `--subnet` 指定未占用的私网 /24。全量与外接旧站迁移还需按[升级说明](docs/upgrading.md)在隔离副本验证正向、重跑、反向及回执防重。
 
 本地浏览器回归涵盖原位文字、标注缩放/擦除、竖横图输出、局部合成和大图预览。安装 Playwright 后运行（使用本机 Chromium 时设置 `STUDIO_BROWSER_EXECUTABLE`）：
 
@@ -102,7 +107,7 @@ node tests/browser/studio-size-regression.cjs
 ## AI 助手离线回归
 
 聊天与生图的边界检查、HTTP 契约和文件/跨进程测试都包含在前述 `unittest discover` 中；前端回归包含在 `node --test tests/*.cjs` 中。
-未配置独立 PostgreSQL 或 Redis 时，对应环境测试明确跳过，不应临时接入生产库来消除跳过。
+未配置独立 PostgreSQL 时，对应环境测试明确跳过，不应临时接入生产库来消除跳过。
 
 聊天重点覆盖本人会话和账号隔离、完整历史分页与崩溃恢复、三协议连续状态、有界文件/公网工具、自动 Memory 的来源与版本保护、上下文压缩，以及 50 MiB 上传与超限拒绝。
 旧模块兼容别名、HTML 解析器回调和 Gunicorn 生命周期钩子均有实际调用，不应仅因缺少直接函数引用而删除。

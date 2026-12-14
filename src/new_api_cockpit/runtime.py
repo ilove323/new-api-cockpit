@@ -8,10 +8,14 @@ import logging
 import os
 import sys
 
-from new_api_cockpit import balance
+from new_api_cockpit import balance, key_migration, site_keys
 
 
 def main():
+    if sys.argv[1:] == ["serve"]:
+        from .pools import serve
+
+        return serve()
     role = os.environ.get("COCKPIT_PROCESS_ROLE", "web")
     if role not in {"web", "image", "chat"}:
         logging.error("Unknown process role")
@@ -19,6 +23,18 @@ def main():
     if role == "web" and balance.configured():
         try:
             balance.initialize()
+            if site_keys.MASTER in os.environ:
+                with balance.connect() as conn:
+                    key_migration.initialize(conn)
+            elif any(
+                k in os.environ
+                for k in (
+                    "COCKPIT_PAT_ENCRYPTION_KEY",
+                    "COCKPIT_PAT_SOURCE_INSTANCE_ID",
+                    "NOTIFICATION_ENCRYPTION_KEY",
+                )
+            ):
+                raise ValueError("旧站密钥尚未迁移。")
         except Exception as exc:
             logging.error("Monitoring schema startup failed (%s)", type(exc).__name__)
             raise SystemExit(1) from None
