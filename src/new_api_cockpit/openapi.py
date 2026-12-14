@@ -2497,7 +2497,7 @@ def document():
             operation(
                 "POST",
                 "/cockpit/api/intelligence/test",
-                "鹈鹕骑车测试（真实计费）",
+                "鹈鹕骑车 2D 动画测试（真实计费）",
                 "智力测试",
                 obj(
                     {
@@ -2553,7 +2553,7 @@ def document():
                 header=("X-Intelligence-Request", "1"),
                 effect="write",
                 description=(
-                    "固定原题 Generate an SVG of a pelican riding a bicycle，不加系统提示，不要求动画。"
+                    f"固定题目：{drawing_policy.PROMPT}。不加系统提示。完整 HTML 在独立沙箱中预览，独立 SVG 按图片兼容展示。"
                     "除 model 外只接受目录支持的 protocol、effort、max_tokens。只用当前账号的专用测试 KEY（没有时创建），"
                     "重核模型和分组。管理员固定所选渠道，普通用户走组内正常路由。默认优先最高已知思考档，可能增加费用。"
                     "普通生成 600 秒，深度或大预算 900 秒。单用户同时一轮，全站两轮，超额不排队。"

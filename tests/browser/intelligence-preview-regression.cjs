@@ -14,7 +14,9 @@ const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/p
   +'from new_api_cockpit.app import app\nfrom new_api_cockpit import intelligence\n'
   +'results={}\nimages={}\nfor tab in ("tab-a","tab-b"):\n for number in (1,2,3):\n'
   +'  tag=f"{tab}-{number}"\n'
-  +'  html=f\'<html><body><h1>{tag}</h1><svg></svg><script>document.body.dataset.ready="yes"</script></body></html>\'\n'
+  +'  html=f\'<html><head><style>@keyframes ride {{ to {{ transform:translateX(140px) }} }}#rider {{animation:ride 3s linear infinite}}</style></head><body><h1>{tag}</h1>\'\n'
+  +'  html+=\'<svg width="360" height="200"><circle id="rider" cx="25" cy="25" r="10"/><circle id="wheel" cy="70" r="22"><animate attributeName="cx" from="35" to="260" dur="4s" repeatCount="indefinite"/></circle><rect id="pedal" width="16" height="12" y="115"/></svg>\'\n'
+  +'  html+=\'<script>document.body.dataset.ready="yes";function step(t){document.querySelector("#pedal").setAttribute("x", t/16%200);requestAnimationFrame(step)}step(0);</script></body></html>\'\n'
   +'  results[tag]={"html":html,"preview":intelligence.preview_document(html)}\n'
   +'  svg=f\'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400"><title>{tag}</title><script>parent.document.body.dataset.svgExecuted="yes"</script><image href="/must-not-load.png"/><rect width="600" height="400" fill="red"/></svg>\'\n'
   +'  images[tag]={"html":intelligence.extract_html(svg),"svg":svg,"source":"```svg\\n"+svg+"\\n```"}\n'
@@ -88,6 +90,20 @@ async function expectPreview(target,name,tag){
   assert.equal(await frame.getAttribute('referrerpolicy'),'no-referrer');
   await page.frameLocator('#intelligence-preview iframe').locator('body[data-ready="yes"]').waitFor();
   assert.equal(await page.frameLocator('#intelligence-preview iframe').locator('h1').innerText(),tag);
+  assert.equal(await page.locator('.intelligence-prompt').innerText(),'创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画');
+  // Measure rendered geometry, not the presence of animation markup. Verify
+  // independent CSS, SVG SMIL and JS playback in a new opaque frame on replay.
+  const movement=await page.frameLocator('#intelligence-preview iframe').locator('svg').evaluate(async svg=>{
+    const sample=()=>['rider','wheel','pedal'].map(id=>svg.querySelector('#'+id).getBoundingClientRect().x);
+    const first=sample();
+    const moved=first.map(()=>false);
+    for(let i=0;i<20&&!moved.every(Boolean);i++){
+      await new Promise(requestAnimationFrame);
+      sample().forEach((x,k)=>{if(Math.abs(x-first[k])>0.5)moved[k]=true;});
+    }
+    return moved;
+  });
+  assert.deepEqual(movement,[true,true,true]);
   assert.equal(await page.locator('#intelligence-status').innerText(),'生成完成。');
 }
 

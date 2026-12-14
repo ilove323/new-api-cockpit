@@ -152,7 +152,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/users" \
 | `GET` | `/cockpit/api/quality/summary` | 渠道质量、性能健康与筛选选项 |
 | `GET` | `/cockpit/api/quality/trends` | 渠道质量、小时趋势和历史价格 |
 | `GET` | `/cockpit/api/intelligence/models` | 可测试模型及自动分组 |
-| `POST` | `/cockpit/api/intelligence/test` | 鹈鹕骑车 SVG 测试，支持流式状态和源码，真实计费 |
+| `POST` | `/cockpit/api/intelligence/test` | 鹈鹕骑车 HTML 动画测试，支持流式状态和源码，真实计费 |
 | `POST` | `/cockpit/api/intelligence/preview` | 当前 HTML 的沙箱预览，不调用模型 |
 | `GET` | `/cockpit/api/image-studio/tokens` | 本人 KEY 脱敏摘要 |
 | `POST` | `/cockpit/api/image-studio/models` | 所选 KEY 的模型、操作能力与参数，不生成内容 |
@@ -860,7 +860,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `GET` | `/cockpit/api/intelligence/models` | 查询当前用户可测试模型、自动分组、文本端点、固定题目及专用 KEY 名称；不补建 PAT/KEY |
-| `POST` | `/cockpit/api/intelligence/test` | 生成鹈鹕骑车 SVG；按 Accept 返回 SSE 或一次性 JSON，正常计费 |
+| `POST` | `/cockpit/api/intelligence/test` | 生成包含 SVG 动画的 HTML；按 Accept 返回 SSE 或一次性 JSON，正常计费 |
 | `POST` | `/cockpit/api/intelligence/preview` | 当前请求内沙箱预览 HTML，不调用模型、不保存 |
 
 均接受启用用户的有效登录会话或管理员 PAT。不能指定另一用户。普通用户通过本人会话操作专用 KEY，不创建 PAT；管理员使用本人 PAT。提交测试必须带 `X-Intelligence-Request: 1`。
@@ -875,7 +875,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 | `effort` | `auto`、`default` 或该协议的 `efforts` 项 | `auto` 取支持的最高档；`default` 或能力未知时不传档位 |
 | `max_tokens` | 整数 8192、16384、32768、65536，且不大于该协议的 `limit` | 普通 16384、深度 32768，受配置限制；`limit` 为 null 时不传上限，也不可指定 |
 
-题目为 `Generate an SVG of a pelican riding a bicycle`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
+题目为 `创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
 
 默认一次性 JSON。传 `Accept: text/event-stream` 时，在同一次 POST 响应中接收：
 

@@ -32,7 +32,7 @@
   function stopClock(){if(clock!==null)clearTimeout(clock);clock=null;}
   function progress(next){
     if(next)stage=next;
-    const labels={checking:'正在校验模型',key:'正在准备测试 KEY',waiting:'等待模型响应',thinking:'模型正在思考',generating:'正在生成 SVG'};
+    const labels={checking:'正在校验模型',key:'正在准备测试 KEY',waiting:'等待模型响应',thinking:'模型正在思考',generating:'正在生成 HTML 动画'};
     status((labels[stage]||labels.waiting)+(received?' · '+received+' 字符':'')+' · 已用 '+Math.floor((Date.now()-started)/1000)+' 秒');
   }
   function startClock(){
@@ -260,7 +260,7 @@
       try{await image.decode();}catch{if(current===ticket)throw new Error('SVG 预览加载失败，源码已保留。');return;}
       if(current===ticket&&frame===image)tab(false);return;
     }
-    frame=document.createElement('iframe');frame.name='cockpit-pelican-'+(++previewSequence);frame.title='鹈鹕骑车测试生成的 SVG';
+    frame=document.createElement('iframe');frame.name='cockpit-pelican-'+(++previewSequence);frame.title='鹈鹕骑车 · HTML 动画预览';
     frame.setAttribute('sandbox','allow-scripts');frame.referrerPolicy='no-referrer';
     previewWidth=1280;previewHeight=900;previewGrowths=0;
     $('intelligence-preview').replaceChildren(frame);
@@ -331,7 +331,7 @@
           flush();stopClock();stop.disabled=true;
           $('intelligence-result').hidden=false;
           $('intelligence-result-info').textContent=model+' · 正在核对用量';
-          status(event.warning||'已收到完整图画，正在核对用量。',Boolean(event.warning));
+          status(event.warning||'已收到作品，正在核对用量。',Boolean(event.warning));
           showDrawing(event);
         }
       });
@@ -339,7 +339,7 @@
       if(signal.aborted)throw new Error('已停止生成。');
       stopClock();discardText();stop.disabled=true;
       $('intelligence-source').textContent=data.source||'';$('intelligence-result').hidden=false;
-      $('intelligence-result-info').textContent=data.model+' · '+data.group+' · '+seconds(data.elapsed_ms);
+      $('intelligence-result-info').textContent=[data.model,data.group,({html:'HTML 预览',svg:'独立 SVG，未返回 HTML'})[data.artifact_status],seconds(data.elapsed_ms)].filter(Boolean).join(' · ');
       showDrawing(data);metrics(data);
       if(rendering)await rendering;
       if(current===ticket)status(renderError||data.warning||'生成完成。',Boolean(renderError||data.warning));

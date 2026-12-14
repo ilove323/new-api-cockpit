@@ -63,7 +63,7 @@ chat：独立有限运行池（默认关闭）
 | `openapi.py`、`static/api-docs*.js` | 显式接口契约、请求示例、单次调试与操作确认；不替代后端授权 |
 | `runtime.py`、`gunicorn_conf.py`、`timers.py`、`quota_timer.py` | 启动迁移、进程生命周期、两种内置调度与健康检查 |
 | `quality.py`、`quality.sql`、`static/quality.js` | 只读渠道尝试去重、当前标签对比、结果分类、性能健康、耗时分位数和历史价格查询 |
-| `intelligence*.py`、`platform/model_http.py`、`platform/resolver.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 SVG 测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
+| `intelligence*.py`、`platform/model_http.py`、`platform/resolver.py`、`static/intelligence.js`、`static/intelligence-preview.js` | 流式鹈鹕骑车 HTML 动画测试、本人专用 KEY 复用与自适应沙箱预览，不保存结果 |
 | `manual.py`、`static/manual*.js` | 本人令牌和模型查询、十五类工具的详细接入教程、脱敏预览及显式含 KEY 复制，不生成内容或保存凭据 |
 | `features/account_mcp/` | 无状态 MCP HTTP；校验本人 PAT 与权限，提供本人余额、用量和 KEY 管理。用量按已认证用户 ID 聚合，不读取其他账号的日志 |
 | `integrations/new_api/`、`platform/` | 注入式本人令牌、模型限制/目录、源库只读连接和已验证身份契约；旧personal_tokens是兼容别名 |

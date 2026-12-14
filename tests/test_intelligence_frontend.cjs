@@ -111,7 +111,7 @@ async function verifyPreview(cryptoMode){
   wire.send({type:'text',text:'<svg><text>鹈鹕'});
   for(let i=0;i<100;i++)await Promise.resolve();
   assert.equal(elements.get('intelligence-source').textContent,'<svg><text>鹈鹕');
-  assert.match(elements.get('intelligence-status').textContent,/正在生成 SVG.*字符.*秒/);
+  assert.match(elements.get('intelligence-status').textContent,/正在生成 HTML 动画.*字符.*秒/);
   assert.equal(elements.get('intelligence-preview').hidden,true);
   assert.equal(elements.get('intelligence-effect').disabled,true);
   const svg='<svg><text>鹈鹕</text></svg>';
