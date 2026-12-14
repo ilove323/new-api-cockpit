@@ -72,8 +72,6 @@ class ImageFeatureBoundariesTest(unittest.TestCase):
                         else getattr(node.func, "attr", "")
                     )
                     self.assertNotIn(name, {"__import__", "import_module"}, label)
-                    # Redis client.eval is the existing atomic Lua receipt
-                    # transaction, not Python's eval/import escape hatch.
                     if isinstance(node.func, ast.Name):
                         self.assertNotIn(name, {"exec", "eval"}, label)
             for target in targets:
@@ -124,9 +122,8 @@ class ImageFeatureBoundariesTest(unittest.TestCase):
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from unittest.mock import MagicMock, patch
-import psycopg, redis, socket
+import psycopg, socket
 with patch.object(psycopg, "connect", side_effect=AssertionError("database I/O")), \
-     patch.object(redis.Redis, "from_url", side_effect=AssertionError("redis I/O")), \
      patch.object(socket.socket, "connect", side_effect=AssertionError("network I/O")):
     from new_api_cockpit.features.image_studio import service, http
     tokens, source, host = MagicMock(), MagicMock(), MagicMock()

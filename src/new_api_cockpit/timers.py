@@ -13,6 +13,7 @@ from threading import Event, Lock, Thread
 import psycopg
 
 from new_api_cockpit import balance, quota_timer
+from new_api_cockpit.features.image_studio import receipts as image_receipts
 from new_api_cockpit.locks import BALANCE_SCHEDULER_LOCK, QUOTA_SCHEDULER_LOCK
 
 LOG = logging.getLogger(__name__)
@@ -92,9 +93,22 @@ def run_balance(stopped):
                     (f"cockpit-balance-timer:{os.getpid()}",),
                 )
                 LOG.info("Balance timer leadership acquired.")
+                next_expiry = 0
                 while not stopped.is_set():
-                    # Liveness only: no billing/user/log query during waiting.
-                    leader.execute("SELECT 1")
+                    # Bounded maintenance on the existing leader session, not a
+                    # new timer or an extra query on every paid request.
+                    if time.monotonic() >= next_expiry:
+                        next_expiry = time.monotonic() + 300
+                        try:
+                            if image_receipts.expire(leader) == 500:
+                                next_expiry = 0
+                        except psycopg.Error as exc:
+                            LOG.warning(
+                                "Image receipt cleanup unavailable: %s",
+                                type(exc).__name__,
+                            )
+                    else:
+                        leader.execute("SELECT 1")
                     now = datetime.now(balance.TZ)
                     if now >= scheduled:
                         due = scheduled
