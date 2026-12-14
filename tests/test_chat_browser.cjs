@@ -422,6 +422,9 @@ test('browser: upload beside send creates removable composer chips, history refe
   const downloaded = page.waitForEvent('download'); await page.getByRole('button', {name: '下载输出 report.md v2', exact: true}).click(); assert.equal((await downloaded).suggestedFilename(), 'report.md');
   assert.equal(f.requests.filter(r => r.path.endsWith(`/files/${id(12)}/download`)).length, 1);
   const before = f.requests.length; await page.reload(); await page.waitForFunction(() => document.getElementById('chat-messages').textContent.includes('new-answer-final'));
+  // History text can arrive before the file list. Wait for the saved output to
+  // become usable before checking both the restored references and downloads.
+  await page.getByRole('button', {name: '下载输出 report.md v2', exact: true}).waitFor();
   assert.equal(f.requests.slice(before).every(r => r.method === 'GET'), true); assert.equal(await page.locator('#chat-attachments').isHidden(), true);
   assert.equal(await page.locator('.chat-user').last().locator('.chat-attachment').count(), 2); assert.equal(await page.locator('.chat-files .chat-file').count(), 2);
   if (process.env.COCKPIT_CHAT_ARTIFACT_DIR) { fs.mkdirSync(process.env.COCKPIT_CHAT_ARTIFACT_DIR, {recursive: true}); await page.screenshot({path: path.join(process.env.COCKPIT_CHAT_ARTIFACT_DIR, 'composer-desktop.png'), fullPage: true}); }
