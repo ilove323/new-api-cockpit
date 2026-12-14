@@ -91,6 +91,8 @@
       $('chat-token').disabled = disabled || active || !s.tokens.length;
       const catalogCurrent = s.modelsTokenId === Number($('chat-token').value);
       $('chat-model-load').disabled = disabled || active || s.modelsLoading || !$('chat-token').value;
+      const preferences=$('model-preferences-open');
+      if (preferences) preferences.disabled=$('chat-model-load').disabled;
       $('chat-model').disabled = disabled || active || s.modelsLoading || !catalogCurrent || !s.models.length;
       $('chat-text').disabled = !writable || active || s.uncertain;
       const model = catalogCurrent && !s.modelsLoading ? s.models.find(m => m.id === $('chat-model').value) : null, token = s.tokens.find(t => t.id === Number($('chat-token').value));
@@ -164,7 +166,7 @@
       const selected = s.models.find(m => (!desired || m.id === desired) && m.chat_enabled);
       if (!selected) { const option = C.el(doc, 'option', s.modelsLoading ? '正在载入模型…' : s.models.length ? '请选择可用模型' : '选择 KEY 后载入模型目录'); option.value = ''; $('chat-model').append(option); }
       $('chat-model').value = selected?.id || '';
-      const noModel = '暂无可用模型，请载入其他本人 KEY 的模型目录。', missingModel = '原选模型已不可用，请重新选择。';
+      const noModel = '暂无可用对话模型，可在「模型设置」补充调用协议或选择其他 KEY。', missingModel = '原选模型已不可用，请重新选择。';
       if (selected && s.modelsTokenId === selection.token_id) { selection.model = selected.id; rememberSelection(); }
       if (s.models.length && !selected) status(s.models.some(m => m.chat_enabled) ? missingModel : noModel, true);
       else if ([noModel, missingModel].includes($('chat-status').textContent)) status('');
@@ -602,6 +604,10 @@
       } catch (error) { report(error, ticket, '删除未确认，未自动重试；请只读刷新列表。'); }
     }
     $('chat-list-refresh').addEventListener('click', () => loadList()); $('chat-more').addEventListener('click', () => loadList(false));
+    win.CockpitModelSettings?.('chat', $('chat-token'), $('chat-model'), async name => {
+      selection = {...selection, token_id:Number($('chat-token').value), model:name};
+      await loadModels();
+    });
     $('chat-new').addEventListener('click', newConversation); $('chat-model-load').addEventListener('click', loadModels);
     $('chat-token').addEventListener('change', () => {
       if (scope.blocked || busy()) return;

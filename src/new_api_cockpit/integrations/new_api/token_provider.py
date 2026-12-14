@@ -209,6 +209,13 @@ class TokenProvider:
         row = self._row(access, token_id, group)
         return self._models(access, row, self._limits(row), group=group)
 
+    def chat_directory(self, access, token_id):
+        row = self._row(access, token_id, None)
+        rows = self._models(access, row, self._limits(row))
+        # No second reveal or per-model lookup. A change of group or auto-group
+        # selection isolates the saved preferences without persisting token IDs.
+        return rows, [row.get("group"), row.get("auto_groups")]
+
     def _route_version(self, access, row, groups):
         # This value is internal to one request. It can only veto a lease.
         parts = (
@@ -282,5 +289,11 @@ class TokenProvider:
                 if isinstance(endpoints, list)
                 else []
             )
-            entries[name] = {"id": name, "protocols": protocols}
+            entry = {"id": name, "protocols": protocols}
+            if isinstance(endpoints, list):
+                if "image-generation" in endpoints:
+                    entry["image_generation"] = True
+                if endpoints and not protocols:
+                    entry["non_chat"] = True
+            entries[name] = entry
         return [entries[k] for k in sorted(entries)]

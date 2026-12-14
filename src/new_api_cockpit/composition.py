@@ -2,6 +2,7 @@
 
 import threading
 
+from . import model_settings
 from .features.image_studio import http as image_http
 from .features.image_studio import service as image_service
 from .integrations.new_api.source_db import SourceDb
@@ -48,7 +49,7 @@ def get_chat_service(verify):
     with _chat_lock:
         if settings not in _chat_services:
             _chat_services[settings] = ChatService(
-                settings, TokenProvider(), VerifiedSession(verify)
+                settings, model_settings.ChatDirectory(), VerifiedSession(verify)
             )
         return _chat_services[settings]
 
@@ -67,5 +68,5 @@ def shutdown_chat_services():
 
 
 def register_image(app, host):
-    image_service.configure(TokenProvider(), SourceDb())
+    image_service.configure(TokenProvider(), SourceDb(), model_settings.read_image)
     app.register_blueprint(image_http.create_blueprint(host))

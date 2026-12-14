@@ -126,7 +126,6 @@ class Settings:
     enabled: bool = False
     max_concurrent_runs: int = GLOBAL_RUNS
     total_storage_bytes: int = TOTAL_STORAGE_BYTES
-    capabilities_file: str = ""
 
     @classmethod
     def from_env(cls):
@@ -140,16 +139,11 @@ class Settings:
                 total_storage_bytes=int(
                     os.environ.get("CHAT_TOTAL_STORAGE_BYTES", str(TOTAL_STORAGE_BYTES))
                 ),
-                capabilities_file=os.environ.get("CHAT_CAPABILITIES_FILE", ""),
             )
             if result.enabled and (
                 not os.path.isabs(result.data_dir)
                 or not 1 <= result.max_concurrent_runs <= 8
                 or result.total_storage_bytes < USER_STORAGE_BYTES
-                or (
-                    result.capabilities_file
-                    and not os.path.isabs(result.capabilities_file)
-                )
             ):
                 raise ValueError()
             return result

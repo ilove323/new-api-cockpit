@@ -80,7 +80,7 @@ class PatPermissionsTest(unittest.TestCase):
             if (
                 not rule.rule.startswith("/cockpit/api/")
                 or "/chat/" in rule.rule
-                or rule.endpoint == "browser_session"
+                or rule.endpoint in {"browser_session", "model_preferences"}
             ):
                 continue
             for method in rule.methods - {"OPTIONS"}:

@@ -2597,6 +2597,35 @@ def document():
     )
     studio_ops = [
         operation(
+            "POST",
+            "/cockpit/api/model-settings",
+            "本人模型设置",
+            "模型使用",
+            obj(
+                {
+                    "models": array({"type": "object"}),
+                    "site_editable": BOOL,
+                    "saved": BOOL,
+                }
+            ),
+            body=obj(
+                {
+                    "token_id": integer(1),
+                    "feature": choice("image", "chat"),
+                    "model": text(),
+                    "scope": choice("personal", "site"),
+                    "revision": text(),
+                    "settings": {"type": "object"},
+                },
+                ("feature", "token_id"),
+                additionalProperties=False,
+            ),
+            header=("X-Cockpit-Settings", "1"),
+            effect="write",
+            testable=False,
+            description="仅登录会话。只传 feature 和 token_id 读取模型目录与可补充的配置；另传 model、revision、scope、settings 保存。空对象清除补充项。仅管理员可修改 site 范围。不更改 New API 权限。",
+        ),
+        operation(
             "GET",
             "/cockpit/api/image-studio/tokens",
             "列出本人 KEY",

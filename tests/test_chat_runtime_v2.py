@@ -46,7 +46,12 @@ class CapabilitiesV2Test(unittest.TestCase):
             }
             value = {"schema_version": 2, "models": {"opaque": policy}}
             path.write_text(json.dumps(value))
-            caps = Capabilities(str(path))
+            caps = Capabilities(
+                lambda: {
+                    "schema_version": 2,
+                    "models": Capabilities.legacy(path.read_bytes()),
+                }
+            )
             row = caps.catalog([{"id": "opaque", "protocols": []}])[0]
             self.assertTrue(row["chat_enabled"])
             self.assertEqual(row["policy"]["max_input_bytes"], 1048576)

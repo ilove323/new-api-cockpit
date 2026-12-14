@@ -18,7 +18,7 @@
 .studio-eyebrow { color: var(--ui-muted-text); font-size: 10px; letter-spacing: .14em; }
 .studio-heading .page-actions { flex-wrap: wrap; }
 .studio-heading .page-actions > a { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
-.studio-connection { display: grid; grid-template-columns: minmax(150px, 300px) minmax(150px, 360px) 32px; gap: 12px; align-items: end; }
+.studio-connection { display: grid; grid-template-columns: minmax(150px, 300px) minmax(150px, 360px) auto 32px; gap: 12px; align-items: end; }
 .studio-connection select { width: 100%; }
 #studio-catalog-status { margin: 4px 0 0; }
 #studio-open-settings, #studio-close-settings { display: none; }
@@ -182,7 +182,8 @@
   .studio-heading .page-actions { gap: 4px; }
   .studio-heading .page-actions button { font-size: 11px; padding-inline: 7px; }
   #studio-open-settings { font-size: 0; width: 30px; padding: 0; gap: 0; }
-  .studio-connection { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; gap: 4px; }
+  .studio-connection { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 28px; gap: 4px; }
+  .studio-connection #model-preferences-open { font-size: 12px; padding-inline: 6px; }
   .studio-connection label { font-size: 10px; gap: 3px; }
   .studio-connection select { font-size: 12px; padding-left: 8px; }
   .studio-connection .icon-button { width: 28px; }

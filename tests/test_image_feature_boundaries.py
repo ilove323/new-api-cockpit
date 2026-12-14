@@ -220,7 +220,7 @@ print(json.dumps(modules))
             with (
                 self.subTest(error=type(error).__name__),
                 patch.object(service, "_dependencies", (tokens, MagicMock())),
-                patch.object(service, "_configuration", return_value=config),
+                patch.object(service, "_configuration", return_value=(config, {})),
                 patch.object(service, "_routes", return_value=routes),
                 patch.object(receipts, "claim", side_effect=claim),
                 patch.object(transport, "request_image", side_effect=send) as paid,

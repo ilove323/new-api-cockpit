@@ -408,7 +408,7 @@ class AuthTest(unittest.TestCase):
                     auth.verify_pat(value)
             read.assert_not_called()
 
-    def test_non_chat_business_apis_accept_pat_and_keep_its_real_actor(self):
+    def test_pat_business_apis_keep_the_verified_actor(self):
         """Legacy business APIs retain PATs; private chat is session-only."""
         identity = {k: USER[k] for k in ("id", "username", "role")}
         with (
@@ -419,7 +419,7 @@ class AuthTest(unittest.TestCase):
                 if (
                     not rule.rule.startswith("/cockpit/api/")
                     or rule.rule.startswith("/cockpit/api/chat/")
-                    or rule.endpoint == "browser_session"
+                    or rule.endpoint in {"browser_session", "model_preferences"}
                 ):
                     continue
                 path = rule.rule
@@ -453,6 +453,20 @@ class AuthTest(unittest.TestCase):
                         self.assertNotIn("Set-Cookie", response.headers)
             self.assertGreater(pat.call_count, 35)
             session.assert_not_called()
+
+    def test_model_settings_require_a_browser_session_and_never_fall_back_to_pat(self):
+        with (
+            patch("new_api_cockpit.app.verify_pat") as pat,
+            patch("new_api_cockpit.app.model_settings.preferences") as write,
+        ):
+            r = self.client.post(
+                "/cockpit/api/model-settings",
+                headers={"Authorization": "Bearer fixture", "X-Cockpit-Settings": "1"},
+                json={"token_id": 9, "feature": "chat"},
+            )
+            self.assertEqual(r.status_code, 401)
+            pat.assert_not_called()
+            write.assert_not_called()
 
     def test_pat_writes_require_confirmation_and_audit_uses_pat_owner(self):
         identity = {k: USER[k] for k in ("id", "username", "role")}

@@ -15,6 +15,8 @@
   <script defer src="/cockpit/static/studio-request.js"></script>
   <script defer src="/cockpit/static/studio-results.js"></script>
   <script defer src="/cockpit/static/studio-lightbox.js"></script>
+  <link rel="stylesheet" href="/cockpit/static/model-settings.css">
+  <script defer src="/cockpit/static/model-settings.js"></script>
   <script defer src="/cockpit/static/studio.js"></script>
 </head>
 <body class="app-layout">
@@ -25,12 +27,14 @@
   {%- endmacro %}
   {% call app_header(site_name) %}{% endcall %}
   {% include "partials/sidebar.html" %}
+  {% include "partials/model_settings.html" %}
   <main id="studio-page" class="studio-page">
     <section class="studio-heading" aria-labelledby="studio-title">
       <div class="page-heading"><div><div class="studio-eyebrow">IMAGE STUDIO</div><h1 id="studio-title">生图工作站</h1></div><div class="page-actions"><button id="studio-upload" type="button">{{ icon('plus') }}导入主图</button><button id="studio-new" type="button">新建</button><button id="studio-download" type="button" disabled>{{ icon('download') }}下载主图</button><a id="studio-token-manager" href="/keys">{{ icon('key-round') }}管理我的 KEY</a><button id="studio-open-settings" type="button" aria-controls="studio-inspector" aria-expanded="false">{{ icon('settings') }}生成设置</button></div></div>
       <div class="studio-connection">
         <label for="studio-token">本人 KEY<select id="studio-token" disabled><option value="">正在读取 KEY…</option></select></label>
         <label for="studio-model">可用模型<select id="studio-model" disabled><option value="">请先选择 KEY</option></select></label>
+        <button type="button" id="model-preferences-open" aria-haspopup="dialog" disabled>模型设置</button>
         <button id="studio-refresh" class="icon-button" type="button" aria-label="刷新 KEY 与模型" title="刷新 KEY 与模型">{{ icon('refresh-cw') }}</button>
       </div>
       <p id="studio-catalog-status" role="status" aria-live="polite"></p>

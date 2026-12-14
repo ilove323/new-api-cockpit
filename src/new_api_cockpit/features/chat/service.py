@@ -24,11 +24,12 @@ class ChatService:
         store=None,
         user_context=None,
         stream_chat=None,
+        policy_source=None,
     ):
         self.settings, self.token_provider, self.verifier = settings, tokens, verifier
         self.store = store or ChatStore(settings)
         self.user_context = user_context or UserContext(self.store)
-        self.capabilities = Capabilities(settings.capabilities_file)
+        self.capabilities = Capabilities(policy_source)
         self.runner = Runner(
             self.store,
             tokens,

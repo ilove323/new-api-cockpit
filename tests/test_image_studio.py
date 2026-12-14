@@ -6,7 +6,6 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -109,7 +108,9 @@ class ImageStudioTest(unittest.TestCase):
         )
         self.config = configuration()
         self.configuration = self.enterContext(
-            patch.object(studio, "_configuration", side_effect=lambda: self.config)
+            patch.object(
+                studio, "_configuration", side_effect=lambda *_: (self.config, {})
+            )
         )
         self.routes = self.enterContext(
             patch.object(studio, "_routes", return_value=[route()])
@@ -638,7 +639,7 @@ class ImageStudioTest(unittest.TestCase):
         self.routes.return_value = [route()]
         changed = deepcopy(self.config)
         changed["profiles"]["fixture-v1"]["revision"] = "new-revision"
-        self.configuration.side_effect = [self.config, changed]
+        self.configuration.side_effect = [(self.config, {}), (changed, {})]
         with self.assertRaises(studio.StudioError) as caught:
             studio.run(OWNER, "fixture", body)
         self.assertEqual(caught.exception.code, "IMAGE_CONTRACT_CHANGED")
@@ -1006,31 +1007,24 @@ class ImageStudioConfigurationTest(unittest.TestCase):
             patch.object(studio, "_dependencies", (MagicMock(), self.source_db))
         )
 
-    def test_file_loader_is_strict_bounded_and_never_falls_back(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "protocols.json"
-            with patch.dict(os.environ, {"IMAGE_STUDIO_CAPABILITIES_FILE": str(path)}):
-                with self.assertRaises(studio.StudioError) as caught:
-                    studio._configuration()
-                self.assertEqual(caught.exception.status, 503)
-                path.write_text(json.dumps(configuration()))
-                self.assertEqual(studio._configuration(), configuration())
-                for raw in (
-                    '{"schema":2,"schema":2}',
-                    '{"schema":1}',
-                    "bad-secret",
-                    " " * 65537,
-                ):
-                    path.write_text(raw)
-                    with (
-                        self.subTest(raw=raw[:50]),
-                        self.assertRaises(studio.StudioError) as caught,
-                    ):
-                        studio._configuration()
-                    self.assertEqual(caught.exception.status, 503)
-                    self.assertNotIn("bad-secret", str(caught.exception))
-        with patch.dict(os.environ, {"IMAGE_STUDIO_CAPABILITIES_FILE": ""}):
-            self.assertEqual(studio._configuration(), image_contracts.EMPTY_CONFIG)
+    def test_legacy_contract_import_is_bounded_and_validated(self):
+        from new_api_cockpit.features.image_studio import catalog
+
+        self.assertEqual(
+            catalog.legacy(json.dumps(configuration()).encode()), configuration()
+        )
+        for raw in (
+            b'{"schema":2,"schema":2}',
+            b'{"schema":1}',
+            b"bad-secret",
+            b" " * 65537,
+        ):
+            with (
+                self.subTest(raw=raw[:20]),
+                self.assertRaises(image_contracts.ContractError) as caught,
+            ):
+                catalog.legacy(raw)
+            self.assertNotIn("bad-secret", str(caught.exception))
 
     def test_route_query_selects_known_columns_only_and_projects_no_credentials(self):
         conn = MagicMock()
