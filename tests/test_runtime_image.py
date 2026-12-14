@@ -32,7 +32,17 @@ class ServerImageTest(unittest.TestCase):
         self.assertEqual(Path.cwd(), Path("/app"))
         self.assertRegex(version("new-api-cockpit"), r"^\d+\.\d+\.\d+$")
         self.assertIsNone(shutil.which("node"))
-        for name in (".git", ".env", "DEPLOYMENT.private.md", "SITES.local.md", "vsix"):
+        for name in (
+            ".git",
+            ".env",
+            "DEPLOYMENT.private.md",
+            "SITES.local.md",
+            "vsix",
+            "src",
+            "build",
+            "requirements.txt",
+            "pyproject.toml",
+        ):
             self.assertFalse((Path("/app") / name).exists(), name)
 
 
