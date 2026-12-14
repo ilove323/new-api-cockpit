@@ -58,8 +58,26 @@ class ChatDeploymentTest(unittest.TestCase):
         chat = text.split("location ^~ /cockpit/api/chat/ {", 1)[1].split("}", 1)[0]
         self.assertIn("client_max_body_size 51264k;", chat)
         self.assertIn("proxy_set_header Host $http_host;", chat)
-        self.assertIn("proxy_buffering off;", chat)
-        self.assertIn("proxy_cache off;", chat)
+        server = (ROOT / "deploy/full-stack/nginx-http.conf").read_text()
+        common, route = server.split("location / {", 1)
+        self.assertIn("include /etc/nginx/new-api-cockpit-locations.inc;", common)
+        self.assertIn("proxy_pass http://127.0.0.1:8093;", chat)
+        # New API and Cockpit are sibling locations: a value set under /
+        # is not inherited by another path. The site owns these settings.
+        for directive in (
+            "proxy_buffering off;",
+            "proxy_cache off;",
+            "proxy_next_upstream off;",
+            "proxy_connect_timeout 360s;",
+            "proxy_send_timeout 300s;",
+            "proxy_read_timeout 1800s;",
+        ):
+            self.assertIn(directive, common)
+            self.assertNotIn(directive.split()[0] + " ", route + text)
+        self.assertNotIn("/cockpit/api/intelligence/", text)
+        web = text.split("location ^~ /cockpit/ {", 1)[1].split("}", 1)[0]
+        self.assertIn("proxy_pass http://127.0.0.1:8091;", web)
+        self.assertNotIn("client_max_body_size", web)
 
 
 if __name__ == "__main__":
