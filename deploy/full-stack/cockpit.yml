@@ -23,7 +23,11 @@ services:
       MONITOR_DATABASE_URL: ${MONITOR_DATABASE_URL:?missing monitoring database}
       CHAT_DATA_DIR: /app/data/chat
     networks: [edge, database]
-    volumes: ["./data/chat:/app/data/chat:Z"]
+    volumes:
+      - type: bind
+        source: ./data/chat
+        target: /app/data/chat
+        bind: {create_host_path: false, selinux: Z}
     tmpfs: ["/tmp:size=256m,mode=1777"]
     mem_limit: 2816m
     pids_limit: 512

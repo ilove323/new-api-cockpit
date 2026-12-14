@@ -18,7 +18,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing postgres password}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       TZ: ${TZ:?missing timezone}
-    volumes: ["./data/postgres:/var/lib/postgresql/data:Z"]
+    volumes:
+      - type: bind
+        source: ./data/postgres
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false, selinux: Z}
     networks: [database]
     mem_limit: 1g
     shm_size: 256m
@@ -46,7 +50,11 @@ services:
         exec redis-server --aclfile /tmp/acl --dir /data --protected-mode yes \
           --appendonly yes --appendfsync everysec --maxmemory 128mb \
           --maxmemory-policy allkeys-lru --save ""
-    volumes: ["./data/redis:/data:Z"]
+    volumes:
+      - type: bind
+        source: ./data/redis
+        target: /data
+        bind: {create_host_path: false, selinux: Z}
     tmpfs: ["/tmp:size=16m,mode=1777"]
     networks: [cache]
     mem_limit: 256m
@@ -68,7 +76,11 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?missing session secret}
       CRYPTO_SECRET: ${CRYPTO_SECRET:?missing crypto secret}
     command: ["--log-dir="]
-    volumes: ["./data/new-api:/data:Z"]
+    volumes:
+      - type: bind
+        source: ./data/new-api
+        target: /data
+        bind: {create_host_path: false, selinux: Z}
     tmpfs: ["/tmp:size=128m,mode=1777"]
     networks: [edge, database, cache]
     mem_limit: 1g
@@ -91,7 +103,12 @@ services:
     stop_signal: SIGQUIT
     stop_grace_period: 330s
     cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
-    volumes: ["./config/nginx:/etc/nginx/instance:ro,z"]
+    volumes:
+      - type: bind
+        source: ./config/nginx
+        target: /etc/nginx/instance
+        read_only: true
+        bind: {create_host_path: false, selinux: z}
     tmpfs: ["/tmp:size=512m,mode=1777"]
     networks:
       edge:

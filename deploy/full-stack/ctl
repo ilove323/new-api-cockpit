@@ -133,6 +133,13 @@ load_site() {
         [[ $dirs == "$root" ]] || fail "项目名 $project 已被其他目录使用。"
     fi
     compose config -q
+    if (( !standalone )); then
+        for p in data/new-api data/postgres data/redis config/nginx; do
+            [[ -d $p ]] || fail "缺少持久化目录 $p，禁止以空挂载替代。"
+        done
+        [[ -f backups/.installing || -s data/postgres/PG_VERSION ]] || fail "既有实例缺少 PG_VERSION，请核实原数据挂载。"
+    fi
+    [[ ! -f cockpit.yml || -d data/chat ]] || fail "缺少原聊天目录，请检查挂载。"
 }
 compose() { docker compose --ansi never --env-file /dev/null -p "$project" "${files[@]}" "$@"; }
 service() { [[ " ${services[*]} " == *" $1 "* && $1 =~ ^[a-z-]+$ ]] || fail "无效服务名。"; }
@@ -170,7 +177,17 @@ check_all() {
     local s
     check_images
     for s in "${services[@]}"; do health "$s"; done
-    if [[ -f docker-compose.yml ]]; then nginx_test; fi
+    if [[ -f docker-compose.yml ]]; then
+        nginx_test
+        if [[ -f config/nginx/ssl/fullchain.pem ]]; then
+            local cert=config/nginx/ssl/fullchain.pem
+            openssl x509 -in "$cert" -noout -checkend 0 >/dev/null || fail "TLS 证书已到期或不可读。"
+            if ! openssl x509 -in "$cert" -noout -checkend 1209600 >/dev/null; then
+                echo "注意：TLS 证书将在 14 天内到期，换证后请执行 ./ctl nginx-reload。" >&2
+                openssl x509 -in "$cert" -noout -enddate >&2
+            fi
+        fi
+    fi
     if [[ -f cockpit.yml ]]; then
         check_package
         compose exec -T --user 10002:10002 cockpit python -m new_api_cockpit.pools check </dev/null
