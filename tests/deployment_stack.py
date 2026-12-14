@@ -242,6 +242,18 @@ def exercise(args):
         run(folder, "backup")
         batch = next((folder / "backups").iterdir())
         assert (batch / "SHA256SUMS").is_file()
+        subprocess.run(
+            [str(args.kit / "verify-backup"), str(batch)],
+            check=True,
+            timeout=240,
+            stdin=subprocess.DEVNULL,
+        )
+        # A modified dump must be rejected before any attempt to restore.
+        archive = batch / "database/new_api.dump"
+        pristine = archive.read_bytes()
+        archive.write_bytes(pristine + b"corrupted")
+        run(folder, "rollback", batch.name, "nginx", expect=1)
+        archive.write_bytes(pristine)
         cfg = folder / "config/nginx/nginx.conf"
         correct = cfg.read_bytes()
         cfg.write_bytes(b"invalid directive;")

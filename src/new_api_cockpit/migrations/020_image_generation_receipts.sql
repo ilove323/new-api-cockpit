@@ -13,4 +13,3 @@ CREATE TABLE image_generation_receipts (
     CHECK ((state = 'dispatched') = (finished_at IS NULL))
 );
 CREATE INDEX image_generation_receipts_expiry ON image_generation_receipts(expires_at);
-

@@ -78,7 +78,7 @@ class ReleaseBundleTest(unittest.TestCase):
                 )
                 data = tar.extractfile(member).read()
                 self.assertNotIn(b"PRIVATE_FIXTURE_DO_NOT_PACKAGE", data)
-                if name in ("ctl", "migrate"):
+                if name in ("ctl", "migrate", "verify-backup"):
                     subprocess.run(["bash", "-n"], input=data, check=True)
             cockpit = tar.extractfile("install/cockpit.yml").read().decode()
             self.assertIn("ghcr.io/ilove323/new-api-cockpit:9.8.7@" + DIGEST, cockpit)
