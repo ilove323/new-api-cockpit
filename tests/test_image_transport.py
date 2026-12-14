@@ -1250,22 +1250,38 @@ class ImageDeadlineTest(unittest.TestCase):
         self.assertTrue(caught.exception.uncertain)
         self.assertNotIn(KEY, str(caught.exception))
 
-    def test_watchdog_closes_bound_socket_and_timer_is_cancelled(self):
-        watchdog = transport._SocketWatchdog(time.monotonic() + 0.08)
+    def test_watchdog_shuts_down_socket_at_phase_deadline(self):
+        watchdog = transport._SocketWatchdog(time.monotonic() + 5)
+        self.addCleanup(watchdog.close)
         left, right = socket.socketpair()
-        try:
-            watchdog.arm()
+        with left, right:
             watchdog.attach(left)
             right.sendall(b"x")
             self.assertEqual(left.recv(1), b"x")
-            with self.assertRaises((TimeoutError, OSError)):
-                left.recv(1)
-            self.assertTrue(watchdog.expired or time.monotonic() >= watchdog.deadline)
-        finally:
-            watchdog.close()
-            right.close()
+            # A read on the watched socket can either time out or return EOF
+            # during shutdown. Observe the peer instead: a local read timeout
+            # alone would leave it connected and fail this assertion.
+            right.settimeout(2)
+            watchdog.arm(0.08)
+            self.assertEqual(right.recv(1), b"")
+            self.assertGreaterEqual(time.monotonic(), watchdog.phase_deadline)
+            watchdog.timer.join(timeout=2)
+            self.assertFalse(watchdog.timer.is_alive())
+            self.assertTrue(watchdog.expired)
+            self.assertEqual(left.fileno(), -1)
+            with self.assertRaises(TimeoutError):
+                watchdog.remaining()
+
+    def test_close_cancels_pending_watchdog_without_expiring(self):
+        watchdog = transport._SocketWatchdog(time.monotonic() + 30)
+        self.addCleanup(watchdog.close)
+        watchdog.arm()
+        timer = watchdog.timer
+        watchdog.close()
+        timer.join(timeout=2)
+        self.assertFalse(timer.is_alive())
         self.assertTrue(watchdog.closed)
-        self.assertTrue(watchdog.timer.finished.is_set())
+        self.assertFalse(watchdog.expired)
 
     def test_expired_upload_phase_cannot_be_extended(self):
         watchdog = transport._SocketWatchdog(time.monotonic() + 1)
