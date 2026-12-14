@@ -2,3 +2,5 @@
 2a58e6c83ba9051443b3d7850691eefd81197ca1:src/new_api_cockpit/openapi.py:generic-api-key:560
 # Synthetic PAT testing plus/slash/equal handling; no live credential.
 2a58e6c83ba9051443b3d7850691eefd81197ca1:tests/test_api_docs_client.cjs:generic-api-key:31
+# Historical shell defaults: empty certificate key path followed by the private subnet prefix.
+b9e896ceb11cb2799ffa8d23b73f635af1f99b25:deploy/full-stack/ctl:generic-api-key:188

@@ -202,7 +202,9 @@ ipv4() {
     (( a<=255 && b<=255 && c<=255 && d<=255 ))
 }
 gateway_args() {
-    mode='' host='' cert='' key='' prefix=172.28.241 bind='' hp=80 sp=443 base=0
+    mode='' host='' cert='' key=''
+    prefix=172.28.241
+    bind='' hp=80 sp=443 base=0
     while (( $# )); do
         case $1 in
             --mode) mode=$2;; --host) host=$2;; --cert) cert=$2;; --key) key=$2;;
