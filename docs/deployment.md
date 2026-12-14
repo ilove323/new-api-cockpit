@@ -154,6 +154,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$SITE/cockpit/api/auth/session"
 ```
 
 - `config` 和 `backups` 仅 root 可进入；`secrets.env` 权限 600。所有 env 文件均为每行 `名称=原值`，不加外层引号、不加行尾注释、不写多行值。密码中的特殊字符按原值保留，`ctl` 只对连接串内的密码编码。不要 `source` 这些文件或输出整份配置。
+- 旧版两个项目[合并到同一目录](upgrading.md#同机两个旧项目合并)时，`secrets.env` 还会记录原角色和库名（`POSTGRES_USER`、`SOURCE_USER`、`SOURCE_DB`、`READER_USER`、`MONITOR_USER`、`MONITOR_DB`）。这些名称供连接、检查和备份使用，不会新建或重命名数据库。旧网关与 PostgreSQL 原本使用同一角色时只保存一份密码。新装不用填写这些字段。
 - 全量站的 `secrets.env` 保存 PostgreSQL 管理密码、三个角色密码、New API Redis 密码、网关的 `SESSION_SECRET` 和 `CRYPTO_SECRET`、Cockpit 的 `COCKPIT_MASTER_KEY`。后者分别派生通知和托管凭据的密钥，不是用户密码。丢失后不能靠重新生成恢复已有密文。库和密钥要分开加密备份。
 - 聊天目录归 `10001:10001`，权限 700；实例标识由其下唯一的 `storage.json` 维护。UID 10002、10003 分别负责 Web 和图片。不要递归修改整个 data 目录的属主。PostgreSQL 和 Redis 继续使用镜像约定的文件权限。
 - New API 不再重复写文件日志。各服务用 Docker `local` 日志驱动，每份 20 MiB、最多 5 份、轮转压缩。数据库的消费、任务和审计记录不属于这些日志。

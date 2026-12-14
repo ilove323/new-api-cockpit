@@ -77,6 +77,9 @@ read_settings() {
             *secrets.env:POSTGRES_PASSWORD|*secrets.env:SOURCE_DB_PASSWORD|*secrets.env:READER_DB_PASSWORD|*secrets.env:MONITOR_DB_PASSWORD|*secrets.env:REDIS_PASSWORD|*secrets.env:SESSION_SECRET|*secrets.env:CRYPTO_SECRET|*secrets.env:COCKPIT_MASTER_KEY|*secrets.env:MONITOR_DATABASE_URL)
                 [[ -n $value ]] || fail "$file 的 $name 为空"
                 export "$name=$value";;
+            *secrets.env:POSTGRES_USER|*secrets.env:SOURCE_USER|*secrets.env:SOURCE_DB|*secrets.env:READER_USER|*secrets.env:MONITOR_DB|*secrets.env:MONITOR_USER)
+                (( !standalone )) && [[ $value =~ ^[A-Za-z_][a-zA-Z0-9_-]{0,62}$ ]] || fail "请核对角色名或数据库名 $name。"
+                export "$name=$value";;
             *secrets.env:*) fail "未知密钥字段 $name";;
             *new-api.env:TZ|*new-api.env:SESSION_COOKIE_SECURE) export "$name=$value";;
             *cockpit.env:TZ|*cockpit.env:SESSION_COOKIE_SECURE|*cockpit.env:GATEWAY_URL|*cockpit.env:SOURCE_HOST|*cockpit.env:SOURCE_PORT|*cockpit.env:SOURCE_DB|*cockpit.env:READER_USER)
@@ -90,7 +93,7 @@ read_settings() {
 load_site() {
     local primary=docker-compose.yml
     die_if_link docker-compose.yml cockpit.yml config data backups data/{chat,new-api,postgres,redis} config/nginx
-    unset POSTGRES_PASSWORD SOURCE_DB_PASSWORD REDIS_PASSWORD READER_DB_PASSWORD MONITOR_DB_PASSWORD \
+    unset POSTGRES_USER SOURCE_USER MONITOR_DB MONITOR_USER POSTGRES_PASSWORD SOURCE_DB_PASSWORD REDIS_PASSWORD READER_DB_PASSWORD MONITOR_DB_PASSWORD \
         SESSION_SECRET CRYPTO_SECRET COCKPIT_MASTER_KEY MONITOR_DATABASE_URL TZ SESSION_COOKIE_SECURE \
         GATEWAY_URL SOURCE_HOST SOURCE_PORT SOURCE_DB READER_USER COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES
     standalone=0
@@ -112,13 +115,20 @@ load_site() {
     [[ $(stat -c %a config/secrets.env) == 600 ]] || fail "请将 secrets.env 权限设置为 600。"
     read_settings config/secrets.env
     if (( !standalone )); then
+        # Reuse the existing source password only when the two roles were
+        # explicitly the same on a paired legacy deployment.
+        if [[ -n ${SOURCE_USER:-} && $SOURCE_USER == "${POSTGRES_USER:-postgres}" ]]; then
+            [[ -z ${SOURCE_DB_PASSWORD:-} || $SOURCE_DB_PASSWORD == "$POSTGRES_PASSWORD" ]] || fail "相同数据库角色有两份不一致的密码。"
+            SOURCE_DB_PASSWORD=$POSTGRES_PASSWORD
+        fi
+        [[ ${SOURCE_DB:-new_api} != "${MONITOR_DB:-new_api_cockpit}" ]] || fail "源库与监控库必须分开。"
         [[ -n ${SOURCE_DB_PASSWORD:-} && -n ${REDIS_PASSWORD:-} ]] || fail "缺少数据库或缓存密码。"
         SOURCE_DB_AUTH=$(uri_component "$SOURCE_DB_PASSWORD")
         REDIS_AUTH=$(uri_component "$REDIS_PASSWORD")
         export SOURCE_DB_AUTH REDIS_AUTH
         if [[ -f cockpit.yml ]]; then
             [[ -n ${MONITOR_DB_PASSWORD:-} ]] || fail "缺少监控库密码。"
-            MONITOR_DATABASE_URL="postgresql://cockpit_monitor:$(uri_component "$MONITOR_DB_PASSWORD")@postgres:5432/new_api_cockpit?sslmode=disable"
+            MONITOR_DATABASE_URL="postgresql://${MONITOR_USER:-cockpit_monitor}:$(uri_component "$MONITOR_DB_PASSWORD")@postgres:5432/${MONITOR_DB:-new_api_cockpit}?sslmode=disable"
             export MONITOR_DATABASE_URL
         fi
     fi
@@ -442,7 +452,7 @@ rollback() {
     service "$target"
     die_if_link "$dir"
     (cd "$dir"; sha256sum --check --quiet SHA256SUMS)
-    [[ $(compose exec -T postgres psql -XAtU postgres -c 'select system_identifier from pg_control_system()' </dev/null) == "$(cat "$dir/cluster")" ]] || fail "备份不属于当前数据库实例。"
+    [[ $(compose exec -T postgres psql -XAtU "${POSTGRES_USER:-postgres}" -d postgres -c 'select system_identifier from pg_control_system()' </dev/null) == "$(cat "$dir/cluster")" ]] || fail "备份不属于当前数据库实例。"
     tar -xzOf "$dir/private/keys.tar.gz" config/secrets.env | cmp -s - config/secrets.env || fail "密钥已变，禁止直接恢复配置。"
     # Only ordinary configuration of an identical release may be rolled back.
     check_images

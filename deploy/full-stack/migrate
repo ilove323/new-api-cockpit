@@ -9,9 +9,12 @@ fail() { echo "停止：$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 migrate backup 旧站目录 新备份目录               分别备份两库、角色、两份 Redis 与文件
+migrate prepare-pair 网关目录 新批次目录 旧Cockpit目录 [--accept-session-reset] --mode redirect --host 域名 ...
+migrate backup 网关目录 新备份目录 --pair 批次目录    两个 Compose 项目的切换前备份
 migrate prepare 旧站目录 新批次目录 --mode ... --host ... [--cert ... --key ... --subnet ...]
 migrate external 旧外接目录 新批次目录 新接入目录   先 attach、停旧应用并复制旧聊天目录
 migrate capture 旧站目录 批次目录               旧三个应用池停止，两个旧 Redis 仍运行
+migrate stage-data 网关目录 批次目录 停写备份目录   旧双项目已 stop，保留旧容器和卷
 migrate forward 新站目录 批次目录               原 PostgreSQL 已启动，Cockpit 未启动
 migrate reverse 新站目录 批次目录               回退第一步，先停 Cockpit，保留 PostgreSQL
 migrate return-receipts 旧站目录 批次目录       回退第二步，旧回执服务已启动，旧三池仍停止
@@ -21,7 +24,7 @@ HELP
 [[ $EUID == 0 && $# -ge 3 && $2 == /* && $3 == /* && $2 != / && $3 != / && ! -L $2 && ! -L $3 ]] || fail "请用 root 和不同的绝对目录运行。"
 command=$1; root=$(cd -P -- "$2" && pwd); dir=$(realpath -m -- "$3"); shift 3
 [[ "$root" != "$dir" && $dir != "$root/"* && "$root" != / && "$dir" != / ]] || fail "检查点应在实例目录外。"
-if [[ $command == prepare || $command == external || $command == backup ]]; then
+if [[ $command == prepare-pair || $command == prepare || $command == external || $command == backup ]]; then
     [[ ! -e $dir ]] || fail "批次已存在；拒绝重建主密钥。"
     mkdir -m 700 "$dir"
 fi
@@ -30,10 +33,44 @@ exec 8< "$dir"
 flock -n 8 || fail "批次已锁定。"
 site=$dir/site; batch=$dir/checkpoint
 old() { (cd "$root"; docker compose --ansi never --profile chat -f docker-compose.yml "$@"); }
+paired_root() {
+    local location
+    location=$(cat "$batch/pair-root")
+    [[ $location == /* && -d $location && -f $location/docker-compose.yml && $location != "$root" &&
+       $(cd -P -- "$location" && pwd) == "$location" ]] || fail "旧 Cockpit 路径不匹配。"
+    echo "$location"
+}
+oldapp() {
+    if [[ -s $batch/pair-root ]]; then
+        local cpdir; cpdir=$(paired_root)
+        (cd "$cpdir"; docker compose --ansi never --profile chat "$@")
+    else
+        old "$@"
+    fi
+}
+paired_meta() {
+    local reset=$1 host=$2 port=443 address ref redis_version
+    shift 2
+    while (( $# )); do
+        if [[ $1 == --https-port ]]; then port=$2; fi
+        shift
+    done
+    address=$(awk '$1=="ipv4_address:"{print $2;exit}' "$site/docker-compose.yml")
+    ref=$(awk '$1=="image:"{print $2;exit}' "$site/cockpit.yml")
+    redis_version=$(docker exec "$(old ps -q redis)" redis-cli --raw info server | sed -n 's/^redis_version://p'|tr -d '\r')
+    docker exec "$(old ps -q new-api)" wget -qO- http://127.0.0.1:3000/api/status |
+      docker run --rm -i --read-only --network none --entrypoint python "$ref" -c '
+import json,sys
+root,reset,host,port,address,redis=sys.argv[1:]
+print(json.dumps(dict(root=root,accept=reset=="yes",address=address,redis=redis,
+  origin="https://"+host+(":"+port if port!="443" else ""),
+  **{"new-api":json.load(sys.stdin)["data"]["version"]})))
+' "$(paired_root)" "$reset" "$host" "$port" "$address" "$redis_version" >"$batch/pair.json"
+}
 cluster() {
     local db=$1 out
     [[ -n $db ]] || fail "找不到 PostgreSQL。"
-    out=$(docker exec "$db" psql -qXAtU postgres -c 'SELECT system_identifier FROM pg_control_system()')
+    out=$(docker exec "$db" sh -ec 'psql -qXAtU "${POSTGRES_USER:-postgres}" -d postgres -c "SELECT system_identifier FROM pg_control_system()"')
     [[ $out =~ ^[0-9]+$ ]] || fail "无法核对数据库集群。"
     echo "$out"
 }
@@ -49,7 +86,15 @@ stage() {
     [[ $ref =~ ^[a-zA-Z0-9/_.-]+:[a-zA-Z0-9._-]+@sha256:[a-f0-9]{64}$ || $ref =~ ^cockpit-local:[a-zA-Z0-9._-]+$ ]] || fail "候选镜像未固定。"
     docker image inspect "$ref" >/dev/null || fail "请先拉取安装包中指定的镜像。"
     pg=$(cluster "$(old ps -q postgres)")
+    local mounts="$root/data/chat" profiles="$root/config"
     all=$(old ps -aq)
+    if [[ -s $batch/pair-root ]]; then
+        mounts=$(paired_root)/data/chat
+        profiles="$dir/profiles"
+        mkdir -p "$profiles"
+        copy_models "$profiles" chat-capabilities.json image-studio-capabilities.json
+        all+=$'\n'$(oldapp ps -aq)
+    fi
     [[ -n $all ]] || fail "未找到旧容器。"
     local -a containers images
     mapfile -t containers <<<"$all"
@@ -59,20 +104,45 @@ stage() {
     {
         printf '['; old config --format json && printf ',' &&
         docker inspect "${containers[@]}" && printf ',' &&
-        docker image inspect "${images[@]}" && printf ']'
+        docker image inspect "${images[@]}" && printf ','
+        if [[ -s $batch/pair-root ]]; then oldapp config --format json; else printf '{}'; fi
+        printf ']'
     } | docker run --rm -i --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE \
         --security-opt no-new-privileges:true --entrypoint python \
         -v "$kit/legacy.py:/offline.py:ro,z" -v "$site:/site:rw,z" -v "$batch:/batch:rw,z" \
-        -v "$root/config:/config:ro" -v "$root/data/chat:/chat:ro" \
+        -v "$profiles:/config:ro" -v "$mounts:/chat:ro" \
         "$ref" /offline.py "$command" "$root" "$mode" "$pg"
 }
 receipt_id() {
-    local id; id=$(old ps -q image-studio-receipts)
+    local id; id=$(oldapp ps -q image-studio-receipts)
     [[ -n $id ]] || fail "旧生图回执服务未启动。"
     echo "$id"
 }
+copy_models() {
+    local web field file path owner default
+    web=$(oldapp ps -aq statistics)
+    [[ -n $web ]] || fail "此命令需保留已停止的旧应用容器，不能先 down。"
+    for field in CHAT_CAPABILITIES_FILE IMAGE_STUDIO_CAPABILITIES_FILE; do
+        if [[ $field == CHAT_CAPABILITIES_FILE ]]; then
+            file=$2; default='{"schema_version":2,"models":{}}'
+        else
+            file=$3; default='{"schema":2,"channels":{},"profiles":{},"models":{}}'
+        fi
+        path=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$web" | sed -n "s/^$field=//p")
+        if [[ -n $path ]]; then
+            [[ $path == /*.json && $path != *..* ]] || fail "非标准旧模型配置路径。"
+            # The active mount may be on the workload, not the legacy web pool.
+            if [[ $field == CHAT_CAPABILITIES_FILE ]]; then owner=$(oldapp ps -aq chat); else owner=$(oldapp ps -aq image-studio); fi
+            if [[ -z $owner ]] || ! docker cp "$owner:$path" "$1/$file" 2>/dev/null; then
+                docker cp "$web:$path" "$1/$file"
+            fi
+        else
+            printf %s "$default" >"$1/$file"
+        fi
+    done
+}
 external() {
-    local target=$1 ref ids web path field file default
+    local target=$1 ref ids
     [[ $target == /* && -d $target/data/chat && ! -f $target/docker-compose.yml && -f $target/cockpit.yml ]] ||
         fail "请指定刚通过 attach 生成的独立目录，先复制原聊天数据。"
     "$target/ctl" package-check
@@ -81,22 +151,7 @@ external() {
     local -a stopped
     mapfile -t stopped <<<"$ids"
     check_offline "${stopped[@]}"
-    web=$(old ps -aq statistics)
-    [[ -n $web ]] || fail "此命令需保留已停止的旧应用容器，不能先 down。"
-    for field in CHAT_CAPABILITIES_FILE IMAGE_STUDIO_CAPABILITIES_FILE; do
-        if [[ $field == CHAT_CAPABILITIES_FILE ]]; then
-            file=chat.json; default='{"schema_version":2,"models":{}}'
-        else
-            file=image.json; default='{"schema":2,"channels":{},"profiles":{},"models":{}}'
-        fi
-        path=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$web" | sed -n "s/^$field=//p")
-        if [[ -n $path ]]; then
-            [[ $path == /*.json && $path != *..* ]] || fail "非标准旧模型配置路径。"
-            docker cp "$web:$path" "$batch/$file"
-        else
-            printf %s "$default" >"$batch/$file"
-        fi
-    done
+    copy_models "$batch" chat.json image.json
     docker inspect "${stopped[@]}" | docker run --rm -i --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE \
         --security-opt no-new-privileges:true --entrypoint python \
         -v "$kit/legacy.py:/offline.py:ro,z" -v "$target/config:/site/config:rw,z" \
@@ -128,14 +183,14 @@ LUA
     grep -q '^\[' "$batch/pending" || fail "旧回执未完整读取。"
     mv "$batch/pending" "$batch/receipts.json"
     printf %s "$root" >"$batch/origin"
-    (cd "$batch"; sha256sum legacy.json cluster chat.json image.json namespace receipts.json target origin >.checks; mv .checks SHA256SUMS)
+    (cd "$batch"; sha256sum legacy.json cluster chat.json image.json namespace receipts.json target origin >.checks; if [[ -f pair-root ]]; then sha256sum pair-root pair.json >>.checks; fi; mv .checks SHA256SUMS)
     echo '已封存交接检查点。请另存新站密钥并验证两库备份，再按手册切换。'
 }
 return_receipts() {
     local lua ns reply
     local ids
     local -a stopped
-    ids=$(old ps -aq statistics chat image-studio)
+    ids=$(oldapp ps -aq statistics chat image-studio)
     mapfile -t stopped <<<"$ids"
     check_offline "${stopped[@]}"
     [[ -f $batch/reversed && -s $batch/return.json ]] || fail "请先在新站完成 reverse。"
@@ -174,20 +229,144 @@ LUA
     [[ $reply == ok ]] || fail "旧回执回读不一致，请勿开放生图。"
     echo '旧回执已核对。'
 }
+# A redis-server started with appendonly=yes will ignore a plain dump.rdb.
+# Convert a *copy* while isolated, then prove the AOF can load on its own.
+restore_cache() {
+    local redis_ref=$1 rdb=$2 dest=$3
+    install -d -m700 -o 999 -g 1000 "$dest"
+    install -m600 -o 999 -g 1000 "$rdb" "$dest/dump.rdb"
+    docker run --rm --pull never --network none --user 999:1000 --cap-drop ALL --read-only \
+        --tmpfs /tmp:rw,nosuid,nodev,size=16m -v "$dest:/data:rw,z" \
+        --entrypoint sh "$redis_ref" -ec '
+        umask 077
+        start() {
+            redis-server --bind 127.0.0.1 --dir /data --appendonly "$1" --save "" \
+                --daemonize yes --pidfile /tmp/pid --logfile /tmp/log
+            for i in $(seq 1 120); do
+                if redis-cli --raw ping 2>/dev/null | grep -qx PONG; then return 0; fi
+                sleep 1
+            done
+            exit 1
+        }
+        persistent() {
+            redis-cli -e --raw info keyspace | tr -d "\r" | awk -F "[=,]" \
+                "/^db[0-9]+:/{n+=\$2-\$4} END{print n+0}"
+        }
+        redis-check-rdb /data/dump.rdb >/dev/null
+        start no
+        before=$(persistent)
+        redis-cli -e config set appendonly yes | grep -qx OK
+        for i in $(seq 1 120); do
+            status=$(redis-cli -e --raw info persistence | tr -d "\r")
+            if echo "$status" | grep -qx aof_rewrite_in_progress:0 &&
+               echo "$status" | grep -qx aof_rewrite_scheduled:0; then break; fi
+            sleep 1
+        done
+        for flag in aof_enabled:1 aof_rewrite_in_progress:0 aof_rewrite_scheduled:0 aof_last_bgrewrite_status:ok; do
+            echo "$status" | grep -qx "$flag"
+        done
+        redis-cli -e shutdown nosave
+        test -s appendonlydir/appendonly.aof.manifest
+        mv dump.rdb check.rdb
+        start yes
+        test "$before" = "$(persistent)"
+        redis-cli -e shutdown nosave
+        rm check.rdb'
+}
+stage_data() {
+    local backup=$1 pg ref dir_copy cpdir cache d
+    [[ -s $batch/pair-root && -s $batch/final-snapshot && -s $backup/SHA256SUMS &&
+        ! -e $site/data && ! -L $site/data && $(cat "$batch/origin") == "$root" ]] ||
+        fail "仅在双项目停写、封存和最终备份后复制到空目录。"
+    (cd "$batch"; sha256sum -c --quiet SHA256SUMS)
+    (cd "$backup"; sha256sum -c --quiet SHA256SUMS; sha256sum SHA256SUMS | cmp -s - "$batch/final-snapshot") ||
+        fail "请指定本批次停写后的完整备份。"
+    [[ $(cat "$backup/cluster") == "$(cat "$batch/cluster")" ]] || fail "集群不匹配。"
+    cpdir=$(paired_root)
+    [[ -z $(old ps -q) && -z $(oldapp ps -q) ]] || fail "请先正常停止两个旧项目的所有容器，暂不要 down。"
+    pg=$(old ps -aq postgres)
+    ref=$(cat "$backup/postgres-image")
+    [[ $ref =~ ^sha256:[a-f0-9]{64}$ && $(docker inspect -f '{{.Image}}' "$pg") == "$ref" &&
+        $(docker inspect -f '{{.State.Status}}' "$pg") == exited ]] || fail "旧 PostgreSQL 容器与备份不符。"
+    cache=$(awk '$1=="redis:" && NF==1 {r=1;next} r&&$1=="image:"{print $2;exit}' "$site/docker-compose.yml")
+    [[ $(docker image inspect -f '{{.Id}}' "$cache") == "$(docker inspect -f '{{.Image}}' "$(old ps -aq redis)")" ]] ||
+        fail "缓存镜像与预检不符。"
+    for d in "$root/data" "$cpdir/data/chat"; do
+        [[ -d $d && ! -L $d && -z $(find "$d" -type l -print -quit) ]] || fail "旧文件目录缺失或含符号链接。"
+    done
+    dir_copy=$(mktemp -d "$dir/copy.XXXXXXXX")
+    cp -a "$root/data" "$dir_copy/new-api"
+    cp -a "$cpdir/data/chat" "$dir_copy/chat"
+    diff -qr "$cpdir/data/chat" "$dir_copy/chat" >/dev/null
+    diff -qr "$root/data" "$dir_copy/new-api" >/dev/null
+    mkdir "$dir_copy/postgres"
+    docker run --rm --pull never --network none --read-only --volumes-from "$pg:ro" \
+        --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add CHOWN \
+        -v "$dir_copy/postgres:/copy:rw,z" --entrypoint sh "$ref" -ec '
+        export LC_ALL=C
+        src=/var/lib/postgresql/data
+        test -s "$src/PG_VERSION" && test ! -e "$src/postmaster.pid" || exit 1
+        test -z "$(find "$src" -type l -print -quit)"
+        test -z "$(ls -A /copy)"
+        pg_controldata "$src" | grep -Eq "^Database cluster state: +shut down$"
+        pg_controldata "$src" | grep -Eq "^Database system identifier: +$1$"
+        cp -a "$src/." /copy/
+        test "$(stat -c %u:%g:%a "$src")" = "$(stat -c %u:%g:%a /copy)"
+        diff -qr "$src" /copy >/dev/null' sh "$(cat "$batch/cluster")"
+    restore_cache "$cache" "$backup/redis.rdb" "$dir_copy/redis"
+    mv -T "$dir_copy" "$site/data"
+    mkdir -p "$site/backups"
+    echo '已核对停机数据副本、集群标识和缓存转换；原文件和卷未改动。'
+}
 #@snapshot
 case "$command" in
     backup)
         cd "$root"
+        unset POSTGRES_USER SOURCE_DB MONITOR_DB
+        cpdir=""
+        if [[ ${1:-} == --pair ]]; then
+            batch=$2/checkpoint
+            cpdir=$(paired_root)
+            while IFS='=' read -r name value; do
+                case "$name" in
+                    POSTGRES_USER|SOURCE_DB|MONITOR_DB)
+                        [[ $value =~ ^[A-Za-z_][A-Za-z0-9_-]{0,62}$ ]] || fail "备份库名错误。"
+                        printf -v "$name" %s "$value";;
+                esac
+            done <"$2/site/config/secrets.env"
+            [[ -n ${POSTGRES_USER:-} && -n ${SOURCE_DB:-} && -n ${MONITOR_DB:-} ]] || fail "请先完成双项目预检。"
+        fi
         receipts=$(receipt_id)
-        snapshot "$dir" "$(old ps -q postgres)" "$(old ps -q redis)" "$receipts";;
-    prepare)
-        [[ -f $root/docker-compose.yml && -d $root/config && -d $root/data/chat ]] || fail "未识别旧版全量部署。"
+        if [[ -n $cpdir && -f $batch/SHA256SUMS ]]; then
+            [[ -z $(old ps -q new-api) && -z $(oldapp ps -q statistics image-studio chat) ]] ||
+                fail "最终备份前必须停止旧网关及三个应用池。"
+            [[ $(cat "$batch/origin") == "$root" && $(cluster "$(old ps -q postgres)") == "$(cat "$batch/cluster")" ]] ||
+                fail "目标目录或数据库与交接批次不匹配。"
+        fi
+        snapshot "$dir" "$(old ps -q postgres)" "$(old ps -q redis)" "$receipts" "$cpdir"
+        if [[ -n $cpdir && -f $batch/SHA256SUMS ]]; then
+            (cd "$dir"; sha256sum SHA256SUMS) >"$batch/final-snapshot"
+        fi;;
+    stage-data) stage_data "$1";;
+    prepare|prepare-pair)
         mkdir "$batch" "$site" "$site/config"
+        reset=no
+        if [[ $command == prepare-pair ]]; then
+            [[ $1 == /* && -d $1/data/chat && ! -L $1 ]] || fail "请提供旧 Cockpit 绝对路径。"
+            (cd -P "$1" && pwd) >"$batch/pair-root"
+            shift
+            if [[ ${1:-} == --accept-session-reset ]]; then reset=yes; shift; fi
+            [[ ${3:-} == --host ]] || fail "双项目请先写 --mode 后接 --host。"
+            command=prepare
+        else
+            [[ -f $root/docker-compose.yml && -d $root/config && -d $root/data/chat ]] || fail "未识别旧版全量部署。"
+        fi
         cp "$kit"/{ctl,docker-compose.yml,cockpit.yml} "$site/"
         [[ ${1:-} == --mode && ${2:-} =~ ^(http|https|dual|redirect)$ ]] || fail "请先指定 --mode。"
         printf %s "$2" >"$batch/mode"
         "$site/ctl" prepare-entry "$@"
         "$site/ctl" package-check
+        if [[ -f $batch/pair-root ]]; then paired_meta "$reset" "$4" "$@"; fi
         stage "$2"
         echo "预检通过：$site。未启动容器或写入原站。";;
     external)
@@ -196,6 +375,7 @@ case "$command" in
         capture;;
     capture)
         [[ ! -e $batch/SHA256SUMS ]] || fail "此批次已封存；切换期间不要重启旧写入进程。"
+        if [[ -s $batch/pair-root && -n $(old ps -q new-api) ]]; then fail "请先停止网关。"; fi
         stage "$(cat "$batch/mode")"
         capture;;
     forward|reverse)

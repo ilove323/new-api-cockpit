@@ -5,6 +5,7 @@
 | 当前实例 | 操作 |
 | --- | --- |
 | `statistics`、`image-studio`、`chat` 等七个服务和系统 Nginx | [旧版全量实例](#旧版全量实例) |
+| 同机两个项目（网关三服务 + 旧 Cockpit 四服务），要合为一个站点 | [双项目迁移](#同机两个旧项目合并) |
 | 外部 New API，只有旧 Cockpit 容器 | [旧版独立接入实例](#旧版独立接入实例) |
 | 已是 `cockpit` 单容器 | [日常版本更新](#全量安装实例的更新) |
 | 自行编译 | 从[源码](deployment-source.md)生成同版本地包，沿用对应流程，不在原目录覆盖源码 |
@@ -105,6 +106,76 @@ test -s data/postgres/PG_VERSION
 - 把 `$SAVE` 移入 `backups/` 的独立批次，或保存在受控的外部备份目录，记下新位置。回退期内保留原入口配置、旧数据、回执、镜像和工具。旧 Redis 数据目录只能在停止且核对备份后归档。封存历史配置、数据库转储、定制源码与日志；新站不再依赖 `source/`、`install/`、`releases/`、`rollouts/`、根目录 `.env` 和版本 JSON。
 - 清旧镜像前对照 `docker ps -a --no-trunc`、`docker image ls --digests`、回退清单和其他项目。只用 `docker image rm 具体仓库:旧标签`，不使用 `-f` 或全机 prune。共享构建缓存无法归属时暂留。
 
+## 同机两个旧项目合并
+
+适用：同一台机器上，一个 Compose 项目是 New API、PostgreSQL、Redis，另一个是旧版 Cockpit 三池及回执 Redis。两个业务库在同一个 PostgreSQL 容器里，原网关用 `./data`，旧 Cockpit 用 `./data/chat`，PostgreSQL 挂载 `/var/lib/postgresql/data`。要保留独立运维、网关在另一台机器，或入口还服务其他网站，改用[独立接入](#旧版独立接入实例)。
+
+**准备。** 按[下载并校验](deployment.md#2-下载并校验)拿到 `KIT`，遵循[只读盘点](#1-只读盘点)的停机和端口检查。需 Docker Compose 2.30+、`diff`、`find`，可用空间须能另外存下完整的 PostgreSQL 数据卷、文件副本和两次备份。以下用 root Bash，路径须在同一文件系统；`OLD` 可在 `ROOT` 内。网关使用 `docker-compose.yml`，Cockpit 自动合并该目录的标准 override。遇到任何错误先停下核对。
+
+```bash
+set -euo pipefail
+umask 077
+ROOT=/root/new-api
+OLD=/root/new-api-cockpit  # 按现场改，也可能是 /root/new-api/cockpit
+SAVE=$(mktemp -d /root/cockpit-migration.XXXXXXXX)
+BATCH="$SAVE/handoff"
+old_gateway() { (cd "$ROOT"; docker compose -f docker-compose.yml "$@"); }
+old_app() { (cd "$OLD"; docker compose --profile chat "$@"); }
+old_gateway ps
+old_app ps
+docker pull "$(awk '$1=="image:"{print $2;exit}' "$KIT/cockpit.yml")"
+docker pull "$(awk '/^  nginx:/{n=1} n && $1=="image:"{print $2;exit}' "$KIT/docker-compose.yml")"
+"$KIT/migrate" prepare-pair "$ROOT" "$BATCH" "$OLD" \
+  --mode redirect --host api.example.com \
+  --cert /path/to/fullchain.pem --key /path/to/privkey.key --subnet 172.28.242.0/24
+"$KIT/migrate" backup "$ROOT" "$SAVE/online" --pair "$BATCH"
+"$KIT/verify-backup" "$SAVE/online"
+tar -C /etc -czf "$SAVE/old-nginx.tar.gz" nginx
+tar -tzf "$SAVE/old-nginx.tar.gz" >/dev/null
+```
+
+- 核对三个底座镜像 ID、端口、网络、原站的限流和登录策略。示例仅由 Nginx 发布 80 和 443，不保留 3000 等直连入口。按原站证书填写域名和文件，提前处理续证。保管 `SAVE`、原两个路径和本批次生成的密钥。
+- 原网关有固定 `SESSION_SECRET` 但未设置 `CRYPTO_SECRET` 时，按 rc.52 原来的有效值保留。若连会话密钥也未固定，先确认重启会使旧会话、临时签名链接等失效。仅在接受后，用**新批次**在 `"$OLD"` 和 `--mode` 之间加 `--accept-session-reset`。不要用这个参数替换遗失的固定密钥。
+- 预检按实际库名、用户名、模型文件和运行容器准备配置，不会替换底座版本。检测到外部库、非默认 Redis 库、额外挂载或运行配置差异时，先核实是否符合迁移条件。若旧网关使用未持久化的 Redis，提前确认回退时能从快照还原。
+
+**停写与冷复制。** 停止专属入口，排空长请求和定时写入，确认没有其他入口继续写库。先 `stop`，此时不要 `down`，脚本还需要原容器识别数据卷。
+
+```bash
+systemctl stop nginx
+old_app stop statistics image-studio chat
+old_gateway stop new-api
+"$KIT/migrate" capture "$ROOT" "$BATCH"
+"$KIT/migrate" backup "$ROOT" "$SAVE/final" --pair "$BATCH"
+old_app stop
+old_gateway stop
+"$KIT/migrate" stage-data "$ROOT" "$BATCH" "$SAVE/final"
+```
+
+`stage-data` 拒绝在线快照及未正常关机的 PGDATA，只读挂载原卷，核对集群 ID 并逐文件比较副本。如果有外置表空间、链接或其他服务也写该卷，不要使用此流程。缓存快照在断网临时容器中转换为 AOF，移走 RDB 后再次加载校验。两套原目录和原卷此时仍未改动。
+
+**启用。** 切换前可先完整恢复最终备份：`"$KIT/verify-backup" "$SAVE/final"`。保留回退目录，严禁 `down -v`。
+
+```bash
+cd /root
+old_app down
+old_gateway down
+case "$OLD" in "$ROOT"/*) ;; *) mv "$OLD" "$SAVE/old-cockpit";; esac
+mv "$ROOT" "$SAVE/old-gateway"
+mv "$BATCH/site" "$ROOT"
+cd "$ROOT"
+./ctl compose config -q
+./ctl compose run --no-deps --rm -T nginx -t </dev/null
+./ctl compose up -d --no-build --pull never --wait postgres redis new-api
+"$KIT/migrate" forward "$ROOT" "$BATCH"
+./ctl compose up -d --no-build --pull never --wait cockpit
+./ctl compose up -d --no-deps --no-build --pull never --wait nginx
+./ctl check
+```
+
+按[验收与收尾](#4-验收与收尾)核对数据、入口和备份。原 Git 仓库、未提交修改和单独的旧日志随旧目录保留，不要在新目录重新克隆或直接删除原卷。
+
+**双项目回退**：冷复制完成前原目录和原卷未变，可直接重新启动旧容器。已换目录但尚未接入任何新写入时，停新版入口、应用池与网关，保留新版数据和检查点，`./ctl compose down` 后移走新版目录，把 `old-gateway` 和独立的 `old-cockpit` 放回原路径。确认原命名卷仍在、旧缓存已恢复，启动原数据库和两个 Redis，核对集群及回执，再启动两套旧应用和原 Nginx。若已接入流量或产生定时写入，**不能直接启动旧卷**：先停写、备份和执行[逆向交接](#回退)，把当前数据库、缓存、聊天和上传数据一并迁回，核对新增消费及回执后再切入口。
+
 ## 旧版独立接入实例
 
 旧网关、数据库、入口均由外部管理时，不需要停 New API。以下适用于旧目录中 `docker-compose.yml` 管理的 `statistics`、`image-studio`、可选 `chat` 和专用 `image-studio-receipts`。非标准 Redis 地址、定制挂载或旧监控库未配置的，先单独核对。
@@ -157,7 +228,7 @@ cd /root/new-api
 "$KIT/verify-backup" /root/new-api/backups/批次名
 ```
 
-`SHA256SUMS` 最后生成；缺失、校验失败的批次不得用于恢复。`database/` 是数据库逻辑转储，`private/` 内含角色和密钥，`site.tar.gz` 是部署文件，`files.tar.gz` 是聊天与网关本地数据，`redis.rdb` 是缓存快照。旧站还会有 `receipts.rdb`。备份后分开加密托管；验证时临时放回同一批次的完整文件。运行中直接复制 PGDATA 不是数据库备份。
+`SHA256SUMS` 最后生成；缺失、校验失败的批次不得用于恢复。`databases` 按源库、监控库顺序记录实际库名，`database/` 是数据库逻辑转储，`private/` 内含角色和密钥，`site.tar.gz` 是部署文件，`files.tar.gz` 是聊天与网关本地数据，`redis.rdb` 是缓存快照。旧站还会有 `receipts.rdb`。双项目旧站的两套 Compose 和配置在 `private/`，聊天文件在 `chat.tar.gz`，没有单独的 `site.tar.gz`。备份后分开加密托管；验证时临时放回同一批次的完整文件。运行中直接复制 PGDATA 不是数据库备份。
 
 灾难恢复必须先隔离入口，保留故障现场，使用同一 PostgreSQL 大版本的**全新空实例**，先还原角色，再按 `verify-backup` 的方式用 `pg_restore --create --exit-on-error` 还原库和所有者，恢复同一代密钥、聊天数据和删除标记。Redis 开启 AOF 时不能把旧 RDB 直接塞进现有 AOF 目录。先在空目录验证持久化，核对快照后的请求、计费和已执行的任务。校验通过再决定切换，不将旧缓存盖到仍在写入的站点。
 
