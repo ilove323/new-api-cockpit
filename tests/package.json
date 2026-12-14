@@ -3,7 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "devDependencies": {
-    "@vscode/test-electron": "2.5.2",
     "playwright": "1.60.0",
     "typescript": "6.0.3"
   }

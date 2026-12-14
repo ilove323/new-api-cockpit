@@ -118,12 +118,25 @@ curl --fail-with-body http://127.0.0.1:8091/healthz
 
 ## 配合 Nginx
 
-把 [nginx.conf.example](../nginx.conf.example) 的 `/cockpit` 与 `/cockpit/` location 加入现有 HTTPS `server` 块，
-New API 的 `/`、`/api/` 和 `/sign-in` 等路由继续转发到 New API。
-生图/改图的两个精确 location 转发到独立图片池 `127.0.0.1:8092`，配置见[生图工作站请求池](#生图工作站请求池)。
-流式智力测试还需加入示例中 `/cockpit/api/intelligence/test` 的精确 location，关闭缓冲、缓存、gzip 和自动重试。网页使用心跳；一次性 JSON 调用建议将此接口读取超时设为 1020 秒，覆盖长时测试和准备、收尾时间。
-`/cockpit/api/intelligence/preview` 的精确 location 允许最多 2 MiB 表单，用于承载编码后的预览 HTML。
-其他接口继续使用普通 `/cockpit/` 的超时配置。已有 Nginx 不会随应用代码自动更新。
+将 [路由片段](../nginx.conf.example) 包含在已有 HTTPS `server` 中。保留原来的证书、域名、监听、站点上传限制，以及 New API 的 `/`、`/api/`、`/v1/`、`/sign-in` 路由。生图、改图转发至独立图片池，聊天 API 转发至聊天池，其余 Cockpit 请求（含智力测试、预览）走通用网页池。
+
+在同一个 `server` 中统一配置代理参数，示例见[全量站点模板](../deploy/full-stack/nginx-http.conf)：
+
+```nginx
+    proxy_http_version 1.1;
+    proxy_connect_timeout 360s;
+    proxy_send_timeout 300s;
+    proxy_read_timeout 1800s;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    gzip off;
+```
+
+如果已经有站点统一参数，就沿用现有值，不要重复添加。只写在 `location /` 中的设置不适用于同级的 `/cockpit/`。升级旧站时将共享配置移到 `server`，去掉子路由对这些参数的覆盖。删除旧版的智力测试生成、预览两个精确匹配块，不要给它们再建路由。宿主机 Nginx 不会随镜像更新，修改前备份，通过 `nginx -t` 后再平滑重载。
+
+[读取超时](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout)限制相邻两次从应用读取数据的等待时间，不是一次调用总时长。是否结束生成由应用控制。
+
 业务页面、`/cockpit/docs/`、统一的 `/cockpit/api/` 接口和静态资源均由 Cockpit 处理。
 `proxy_pass` 不加末尾斜杠，必须把完整路径前缀转发到应用。
 使用 `Host $http_host` 保留原域名和端口，同源管理请求校验依赖此信息。
@@ -211,7 +224,7 @@ Nginx 统一转发 `/cockpit/`。数据库仅在内部网络开放。
 
 图片池为 2 个 worker、每个 1 个线程，不执行迁移或余额/配额定时器，不承接其他业务接口。
 Compose 服务为 `image-studio`；`statistics` 保持原网页与调度职责。两个付费端点必须走图片池，误转网页池返回 `503`。
-文生图 JSON 上限 192 KiB，编辑 multipart 总上传上限 24 MiB；两条精确路径代理响应等待 330 秒，普通路径不放宽。
+文生图 JSON 上限 192 KiB，编辑 multipart 总上传上限 24 MiB；代理超时跟随站点，上传限制仍按图片接口分别设置。
 应用连接 10 秒、上传 30 秒、总截止 300 秒，工作站浏览器等待 360 秒；反向代理不得自动重发付费请求。
 保留完整路径和 `Host $http_host`。容器化代理应使用图片服务的内部网络地址，不能使用指向代理自身的 `127.0.0.1`。
 
@@ -321,7 +334,7 @@ Redis 不可用、AOF 写入失败、策略不符时，付费请求在派发前�
 聊天默认关闭，不影响现有web/image服务。启用、私有data目录权限、稳定instance ID、只读模型能力文件及可选Compose profile步骤见[AI助手配置](chat.md#配置与可选请求池)。
 chat角色使用同镜像独立8093池，只有它挂载`./data/chat`；不得把数据目录放进镜像或公开为静态资源。
 该角色不执行监控迁移/定时器，readiness不依赖监控库或图片回执Redis；没有新增数据库迁移。
-Nginx仅把`/cockpit/api/chat/`路由给chat池，并关闭SSE缓冲。未启用chat profile时原有默认启动方式保持不变。
+Nginx 仅把 `/cockpit/api/chat/` 路由给 chat 池，响应缓冲由站点统一关闭。未启用chat profile时原有默认启动方式保持不变。
 
 ## IP 与 SSH 隧道访问
 
@@ -335,8 +348,17 @@ server {
     listen 80 default_server;
     listen [::]:80 default_server;
 
+    client_max_body_size 64m;
+    proxy_http_version 1.1;
+    proxy_connect_timeout 360s;
+    proxy_send_timeout 300s;
+    proxy_read_timeout 1800s;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    gzip off;
+
     # 在此放入 nginx.conf.example 中全部 Cockpit location。
-    # 保留精确的图片路由、聊天上传限制和 SSE 设置。
 
     location / {
         proxy_pass http://127.0.0.1:3000;
@@ -344,8 +366,6 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 360s;
-        proxy_buffering off;
     }
 }
 ```

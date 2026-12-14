@@ -17,6 +17,8 @@ GitHub Actions 需要 `packages:write` 和 `contents:write`。GHCR 包须设为 
 5. 工作流执行 `deploy/build_release_bundle.py`，生成全量安装包及独立校验文件，同时保留已有 New API 接入所用的散文件附件。
 6. 工作流从已推送的镜像导出 VSIX 和校验清单，与安装包、`image-digest.txt` 一起上传 Release；提前创建 Release 时仅补充附件，不覆盖手写说明。人工核对最终正文、镜像和附件全部就绪后再部署；只创建 Release 页面不表示镜像和安装包已就绪。
 
+GitHub 的测试只在 Linux 上运行，不安装 VS Code，也不运行插件检查。涉及插件改动时，在开发机按[本地验收步骤](../CONTRIBUTING.md#开发环境)完成类型检查、单元测试和真实编辑器验收。发布镜像仍内置 VSIX，Release 附件从镜像直接导出。
+
 开发分支推送不发布镜像或 Release，发布工作流也不部署服务器。尚未发布的功能不能通过把现有正式镜像换上新模板获得。
 Python 依赖使用 `requirements.txt`；前端构建由 `frontend/studio/package-lock.json` 锁定，提交配套生成文件，运行镜像不在启动时构建前端。
 

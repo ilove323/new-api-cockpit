@@ -313,6 +313,10 @@ install -m 644 install/nginx-http.conf config/nginx/new-api.conf
 )
 ```
 
+代理设置放在站点 `server` 中，New API 和各个 Cockpit 请求池共用：连接 360 秒、发送 300 秒、读取 1,800 秒；关闭响应缓冲、缓存、gzip 和上游重试。使用 [站点模板](../deploy/full-stack/nginx-http.conf) 和 [路由片段](../nginx.conf.example) 时，两份文件要配套。站点自己的上传上限、域名、证书和监听地址按实际情况保留。
+
+`location /` 与 `location ^~ /cockpit/` 是同级路由，写在前者中的超时不会传给后者。接入已有站点时只放一份站点参数，不要重复定义。网页、统计、智力测试（含预览）使用通用网页池；图片和聊天另走各自的进程池，保留各自上传限制。
+
 默认 HTTP 方案无需填写域名。主机禁用 IPv6 时，删除 `config/nginx/new-api.conf` 中的 `listen [::]:80 default_server;` 一行。
 
 **仅 HTTPS 方案需要调整：** 第 4 节选择 `--scheme https`，在上述副本中将监听改为 443 SSL，配置与访问名匹配的证书和私钥，再确定是否另加 80 跳转；域名站按实际域名配置。IP 证书也必须覆盖访问 IP，不使用自签证书替代有效证书。
