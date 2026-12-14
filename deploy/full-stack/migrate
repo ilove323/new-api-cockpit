@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# One-time v0.5 migration from the unpacked kit. Never starts/stops a service,
+# changes live proxy files, publishes ports, drops databases or updates images.
+set -Eeuo pipefail
+set +x
+umask 077
+kit=$(cd -P "$(dirname "$0")" && pwd)
+fail() { echo "停止：$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+migrate backup 旧站目录 新备份目录               分别备份两库、角色、两份 Redis 与文件
+migrate prepare 旧站目录 新批次目录 --mode ... --host ... [--cert ... --key ... --subnet ...]
+migrate external 旧外接目录 新批次目录 新接入目录   先 attach、停旧应用并复制旧聊天目录
+migrate capture 旧站目录 批次目录               旧三个应用池停止，两个旧 Redis 仍运行
+migrate forward 新站目录 批次目录               原 PostgreSQL 已启动，Cockpit 未启动
+migrate reverse 新站目录 批次目录               回退第一步，先停 Cockpit，保留 PostgreSQL
+migrate return-receipts 旧站目录 批次目录       回退第二步，旧回执服务已启动，旧三池仍停止
+HELP
+}
+[[ ${1:-help} != help && ${1:-} != --help ]] || { usage; exit; }
+[[ $EUID == 0 && $# -ge 3 && $2 == /* && $3 == /* && $2 != / && $3 != / && ! -L $2 && ! -L $3 ]] || fail "请用 root 和不同的绝对目录运行。"
+command=$1; root=$(cd -P -- "$2" && pwd); dir=$(realpath -m -- "$3"); shift 3
+[[ "$root" != "$dir" && $dir != "$root/"* && "$root" != / && "$dir" != / ]] || fail "检查点应在实例目录外。"
+if [[ $command == prepare || $command == external || $command == backup ]]; then
+    [[ ! -e $dir ]] || fail "批次已存在；拒绝重建主密钥。"
+    mkdir -m 700 "$dir"
+fi
+[[ -d $dir && $(stat -c %u:%a "$dir") == 0:700 ]] || fail "需要 root 专用的批次目录。"
+exec 8< "$dir"
+flock -n 8 || fail "批次已锁定。"
+site=$dir/site; batch=$dir/checkpoint
+old() { (cd "$root"; docker compose --ansi never --profile chat -f docker-compose.yml "$@"); }
+cluster() {
+    local db=$1 out
+    [[ -n $db ]] || fail "找不到 PostgreSQL。"
+    out=$(docker exec "$db" psql -qXAtU postgres -c 'SELECT system_identifier FROM pg_control_system()')
+    [[ $out =~ ^[0-9]+$ ]] || fail "无法核对数据库集群。"
+    echo "$out"
+}
+check_offline() {
+    local id
+    for id in "$@"; do
+        [[ -z $id || $(docker inspect -f '{{.State.Running}}' "$id") == false ]] || fail "请先停止应用写入进程。"
+    done
+}
+stage() {
+    local mode=$1 pg ref all ids
+    ref=$(awk '$1=="image:" {print $2;exit}' "$site/cockpit.yml")
+    [[ $ref =~ ^[a-zA-Z0-9/_.-]+:[a-zA-Z0-9._-]+@sha256:[a-f0-9]{64}$ || $ref =~ ^cockpit-local:[a-zA-Z0-9._-]+$ ]] || fail "候选镜像未固定。"
+    docker image inspect "$ref" >/dev/null || fail "请先拉取安装包中指定的镜像。"
+    pg=$(cluster "$(old ps -q postgres)")
+    all=$(old ps -aq)
+    [[ -n $all ]] || fail "未找到旧容器。"
+    local -a containers images
+    mapfile -t containers <<<"$all"
+    ids=$(docker inspect -f '{{.Image}}' "${containers[@]}")
+    mapfile -t images <<<"$ids"
+    # This pipe contains effective settings, never write it to disk or stdout.
+    {
+        printf '['; old config --format json && printf ',' &&
+        docker inspect "${containers[@]}" && printf ',' &&
+        docker image inspect "${images[@]}" && printf ']'
+    } | docker run --rm -i --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE \
+        --security-opt no-new-privileges:true --entrypoint python \
+        -v "$kit/legacy.py:/offline.py:ro,z" -v "$site:/site:rw,z" -v "$batch:/batch:rw,z" \
+        -v "$root/config:/config:ro" -v "$root/data/chat:/chat:ro" \
+        "$ref" /offline.py "$command" "$root" "$mode" "$pg"
+}
+receipt_id() {
+    local id; id=$(old ps -q image-studio-receipts)
+    [[ -n $id ]] || fail "旧生图回执服务未启动。"
+    echo "$id"
+}
+external() {
+    local target=$1 ref ids web path field file default
+    [[ $target == /* && -d $target/data/chat && ! -f $target/docker-compose.yml && -f $target/cockpit.yml ]] ||
+        fail "请指定刚通过 attach 生成的独立目录，先复制原聊天数据。"
+    "$target/ctl" package-check
+    ref=$(awk '$1=="image:" {print $2;exit}' "$target/cockpit.yml")
+    ids=$(old ps -aq statistics image-studio chat)
+    local -a stopped
+    mapfile -t stopped <<<"$ids"
+    check_offline "${stopped[@]}"
+    web=$(old ps -aq statistics)
+    [[ -n $web ]] || fail "此命令需保留已停止的旧应用容器，不能先 down。"
+    for field in CHAT_CAPABILITIES_FILE IMAGE_STUDIO_CAPABILITIES_FILE; do
+        if [[ $field == CHAT_CAPABILITIES_FILE ]]; then
+            file=chat.json; default='{"schema_version":2,"models":{}}'
+        else
+            file=image.json; default='{"schema":2,"channels":{},"profiles":{},"models":{}}'
+        fi
+        path=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$web" | sed -n "s/^$field=//p")
+        if [[ -n $path ]]; then
+            [[ $path == /*.json && $path != *..* ]] || fail "非标准旧模型配置路径。"
+            docker cp "$web:$path" "$batch/$file"
+        else
+            printf %s "$default" >"$batch/$file"
+        fi
+    done
+    docker inspect "${stopped[@]}" | docker run --rm -i --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE \
+        --security-opt no-new-privileges:true --entrypoint python \
+        -v "$kit/legacy.py:/offline.py:ro,z" -v "$target/config:/site/config:rw,z" \
+        -v "$batch:/batch:rw,z" -v "$target/data/chat:/chat:ro" "$ref" /offline.py external
+}
+capture() {
+    local lua ns
+    ns=$(cat "$batch/namespace")
+    # Writers stopped; scan only this instance. A missing expiry is an error.
+    lua=$(cat <<'LUA'
+local cursor="0";local result={};local seen={}
+repeat
+  local page=redis.call("SCAN",cursor,"MATCH",ARGV[1]..":*","COUNT",500)
+  cursor=page[1]
+  for _,key in ipairs(page[2]) do
+    if not seen[key] then
+      local val=redis.call("GET",key)
+      local exp=redis.call("PEXPIRETIME",key)
+      if exp==-1 then return redis.error_reply("missing expiry") end
+      if val and exp>0 then table.insert(result,{key,val,exp}) end
+      seen[key]=true
+    end
+  end
+until cursor=="0"
+return result
+LUA
+)
+    docker exec "$(receipt_id)" redis-cli -e --json EVAL "$lua" 0 "$ns" >"$batch/pending"
+    grep -q '^\[' "$batch/pending" || fail "旧回执未完整读取。"
+    mv "$batch/pending" "$batch/receipts.json"
+    printf %s "$root" >"$batch/origin"
+    (cd "$batch"; sha256sum legacy.json cluster chat.json image.json namespace receipts.json target origin >.checks; mv .checks SHA256SUMS)
+    echo '已封存交接检查点。请另存新站密钥并验证两库备份，再按手册切换。'
+}
+return_receipts() {
+    local lua ns reply
+    local ids
+    local -a stopped
+    ids=$(old ps -aq statistics chat image-studio)
+    mapfile -t stopped <<<"$ids"
+    check_offline "${stopped[@]}"
+    [[ -f $batch/reversed && -s $batch/return.json ]] || fail "请先在新站完成 reverse。"
+    [[ $(cat "$batch/origin") == "$root" ]] || fail "不是原站目录。"
+    if [[ $(cat "$batch/cluster") != external ]]; then
+        [[ $(cluster "$(old ps -q postgres)") == "$(cat "$batch/cluster")" ]] || fail "不是原数据库。"
+    fi
+    ns=$(cat "$batch/namespace")
+    lua=$(cat <<'LUA'
+local now=redis.call("TIME");local ms=now[1]*1000+math.floor(now[2]/1000)
+local items={}
+for _,row in ipairs(cjson.decode(ARGV[2])) do
+  if row.expires_ms>ms then
+    local key=ARGV[1]..":"..row.owner_id..":"..row.request_hash
+    local exp=row.expires_ms
+    row.expires_ms=nil;row.request_hash=nil
+    local current=redis.call("GET",key)
+    if current then
+      local old=cjson.decode(current)
+      if exp~=redis.call("PEXPIRETIME",key) or old.owner_id~=row.owner_id or old.digest~=row.digest or old.state~=row.state or old.started_at~=row.started_at or old.ended_at~=row.ended_at then
+        return redis.error_reply("receipt conflict")
+      end
+    else
+      table.insert(items,{key,cjson.encode(row),exp})
+    end
+  end
+end
+for _,item in ipairs(items) do
+  redis.call("SET",item[1],item[2],"PXAT",string.format("%.0f",item[3]))
+  if redis.call("GET",item[1])~=item[2] or redis.call("PEXPIRETIME",item[1])~=item[3] then return redis.error_reply("readback") end
+end
+return "ok"
+LUA
+)
+    reply=$(docker exec -i "$(receipt_id)" redis-cli -e --raw -x EVAL "$lua" 0 "$ns" <"$batch/return.json")
+    [[ $reply == ok ]] || fail "旧回执回读不一致，请勿开放生图。"
+    echo '旧回执已核对。'
+}
+#@snapshot
+case "$command" in
+    backup)
+        cd "$root"
+        receipts=$(receipt_id)
+        snapshot "$dir" "$(old ps -q postgres)" "$(old ps -q redis)" "$receipts";;
+    prepare)
+        [[ -f $root/docker-compose.yml && -d $root/config && -d $root/data/chat ]] || fail "未识别旧版全量部署。"
+        mkdir "$batch" "$site" "$site/config"
+        cp "$kit"/{ctl,docker-compose.yml,cockpit.yml} "$site/"
+        [[ ${1:-} == --mode && ${2:-} =~ ^(http|https|dual|redirect)$ ]] || fail "请先指定 --mode。"
+        printf %s "$2" >"$batch/mode"
+        "$site/ctl" prepare-entry "$@"
+        "$site/ctl" package-check
+        stage "$2"
+        echo "预检通过：$site。未启动容器或写入原站。";;
+    external)
+        mkdir "$batch"
+        external "$1"
+        capture;;
+    capture)
+        [[ ! -e $batch/SHA256SUMS ]] || fail "此批次已封存；切换期间不要重启旧写入进程。"
+        stage "$(cat "$batch/mode")"
+        capture;;
+    forward|reverse)
+        (cd "$batch"; sha256sum -c --quiet SHA256SUMS)
+        cd "$root"
+        check_offline "$(./ctl compose ps -aq cockpit)"
+        ./ctl package-check
+        if [[ $(cat "$batch/cluster") != external ]]; then
+            [[ $(cluster "$(./ctl compose ps -q postgres)") == "$(cat "$batch/cluster")" ]] || fail "数据库不是本次检查点对应的集群。"
+        else
+            [[ ! -f docker-compose.yml ]] || fail "外接站检查点不能直接用于全量站。"
+        fi
+        mode=ro
+        if [[ $command == reverse ]]; then
+            mode=rw
+        else
+            [[ ! -f $batch/reversed ]] || fail "已经回退，请新建批次，重新交接回执。"
+        fi
+        ./ctl compose run -T --rm --no-deps -u 0:0 --entrypoint python \
+            -v "$kit/legacy.py:/offline.py:ro,z" -v "$batch:/batch:$mode,z" cockpit /offline.py "$command" </dev/null
+        if [[ $command == reverse ]]; then touch "$batch/reversed"; fi;;
+    return-receipts)
+        (cd "$batch"; sha256sum -c --quiet SHA256SUMS)
+        return_receipts;;
+    *) usage; exit 1;;
+esac

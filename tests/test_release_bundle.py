@@ -1,11 +1,10 @@
-"""Release installation assets are version-locked, public and build-free."""
+"""Reproduce a pinned install kit from a miniature public checkout."""
 
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
-import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +15,7 @@ spec = importlib.util.spec_from_file_location(
 )
 bundle = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bundle)
+DIGEST = "sha256:" + "1" * 64
 
 
 class ReleaseBundleTest(unittest.TestCase):
@@ -29,17 +29,27 @@ class ReleaseBundleTest(unittest.TestCase):
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, target)
-        migrations = self.root / "src/new_api_cockpit/migrations"
-        migrations.mkdir(parents=True)
-        for name in ("001_fixture.sql", "002_fixture.sql"):
-            (migrations / name).write_text("-- synthetic migration\n")
+        self.migrations = self.root / "src/new_api_cockpit/migrations"
+        self.migrations.mkdir(parents=True)
+        (self.migrations / "001_first.sql").write_text("-- fixture")
 
-    def build(self, directory="output", tag="v9.8.7"):
-        return bundle.build(self.root, tag, Path(self.temp.name) / directory)
+    def build(self, directory="out", tag="v9.8.7", digest=DIGEST):
+        return bundle.build(
+            self.root, tag, Path(self.temp.name) / directory, digest=digest
+        )
 
-    def test_archive_contains_only_matching_public_runtime_files(self):
-        (self.root / ".env").write_text("PRIVATE_FIXTURE_DO_NOT_PACKAGE=1\n")
-        (self.root / "DEPLOYMENT.private.md").write_text("private fixture\n")
+    def test_kit_contains_only_public_runtime_templates_and_separate_one_time_tools(
+        self,
+    ):
+        for secret in (
+            ".env",
+            "private.local.md",
+            "config/secrets.env",
+            "deploy/full-stack/other",
+        ):
+            file = self.root / secret
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text("PRIVATE_FIXTURE_DO_NOT_PACKAGE")
         archive, checksum = self.build()
         self.assertEqual(
             checksum.read_text(),
@@ -49,90 +59,87 @@ class ReleaseBundleTest(unittest.TestCase):
             + "\n",
         )
         with tarfile.open(archive) as tar:
-            members = tar.getmembers()
-            self.assertEqual(
-                {m.name for m in members},
-                {"install/" + name for name in bundle.PUBLIC_FILES}
-                | {
-                    "install/release.env",
-                    "install/release.json",
-                    "install/migrations.txt",
-                },
-            )
-            self.assertTrue(all(m.isfile() and m.mode == 0o644 for m in members))
-            metadata = json.load(tar.extractfile("install/release.json"))
-            self.assertEqual(metadata["tag"], "v9.8.7")
-            self.assertEqual(
-                tar.extractfile("install/release.env").read().decode(),
-                "COCKPIT_IMAGE=ghcr.io/ilove323/new-api-cockpit:9.8.7\n",
-            )
-            self.assertEqual(
-                tar.extractfile("install/migrations.txt").read().decode(),
-                "001_fixture.sql\n002_fixture.sql\n",
-            )
-            compose = tar.extractfile("install/compose.yml").read().decode()
-            self.assertNotRegex(compose, r"(?m)^\s*build:")
-            self.assertNotIn("./source", compose)
-            self.assertIn("./install/postgres-init.sql", compose)
-            self.assertIn("${COCKPIT_IMAGE:?", compose)
+            names = {
+                "docker-compose.yml",
+                "cockpit.yml",
+                "ctl",
+                "migrate",
+                "legacy.py",
+                "nginx.conf.example",
+                "verify-backup",
+            }
+            self.assertEqual(set(tar.getnames()), {"install/" + n for n in names})
+            for name in names:
+                member = tar.getmember("install/" + name)
+                self.assertTrue(member.isfile())
+                self.assertEqual(
+                    member.mode,
+                    0o755 if name in ("migrate", "ctl", "verify-backup") else 0o644,
+                )
+                data = tar.extractfile(member).read()
+                self.assertNotIn(b"PRIVATE_FIXTURE_DO_NOT_PACKAGE", data)
+                if name in ("ctl", "migrate"):
+                    subprocess.run(["bash", "-n"], input=data, check=True)
+            cockpit = tar.extractfile("install/cockpit.yml").read().decode()
+            self.assertIn("ghcr.io/ilove323/new-api-cockpit:9.8.7@" + DIGEST, cockpit)
 
-    def test_same_inputs_produce_identical_bundles(self):
-        first, _ = self.build("one")
-        second, _ = self.build("two")
-        self.assertEqual(first.read_bytes(), second.read_bytes())
-
-    def test_wrong_or_prerelease_tag_is_rejected_before_writing(self):
-        for tag in ("v9.8.6", "v9.8.7-rc.1", "latest", "../9.8.7"):
-            with self.subTest(tag=tag), self.assertRaises(ValueError):
-                self.build(tag=tag)
-        self.assertFalse((Path(self.temp.name) / "output").exists())
-
-    def test_source_symlink_cannot_package_external_files(self):
-        path = self.root / "nginx.conf.example"
-        path.unlink()
-        path.symlink_to(ROOT / "nginx.conf.example")
-        with self.assertRaises(ValueError):
-            self.build()
-
-    def test_missing_migration_inventory_stops_packaging(self):
-        shutil.rmtree(self.root / "src")
-        with self.assertRaises(ValueError):
-            self.build()
-
-    def test_existing_bundle_is_not_overwritten(self):
-        archive, _ = self.build()
-        before = archive.read_bytes()
+    def test_same_inputs_reproduce_and_refuse_overwrite(self):
+        first, _ = self.build()
+        before = first.read_bytes()
+        second, _ = self.build("another")
+        self.assertEqual(before, second.read_bytes())
         with self.assertRaises(FileExistsError):
             self.build()
-        self.assertEqual(archive.read_bytes(), before)
+        self.assertEqual(before, first.read_bytes())
 
-    def test_source_build_is_a_separate_override_not_release_runtime(self):
-        text = (ROOT / "deploy/full-stack/compose.source.yml").read_text()
-        roles = re.findall(r"^  ([a-z-]+):$", text, re.M)
-        self.assertEqual(set(roles), {"statistics", "image-studio", "chat"})
-        self.assertEqual(text.count('context: "./source"'), 3)
-        self.assertNotIn("image:", text)
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("python deploy/build_release_bundle.py", workflow)
-        self.assertIn('"dist/$bundle.sha256"', workflow)
+    def test_unpinned_references_and_wrong_versions_rejected_before_writing(self):
+        for tag, digest in (
+            ("v9.8.6", DIGEST),
+            ("v9.8.7-rc.1", DIGEST),
+            ("../v9.8.7", DIGEST),
+            ("v9.8.7", ""),
+            ("v9.8.7", "latest"),
+            ("v9.8.7", "sha256:abcd"),
+        ):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.build(tag=tag, digest=digest)
+        self.assertFalse((Path(self.temp.name) / "out").exists())
+        with self.assertRaises(ValueError):
+            bundle.render(
+                self.root, "v9.8.7", digest=DIGEST, local_image="cockpit-local:qa"
+            )
 
-    def test_image_deployment_docs_never_clone_or_build_application_source(self):
-        for name in ("deployment.md", "existing-installation.md"):
-            text = (ROOT / "docs" / name).read_text()
-            blocks = "\n".join(re.findall(r"```bash\n(.*?)```", text, re.S))
-            with self.subTest(name=name):
-                self.assertNotRegex(blocks, r"git\s+clone")
-                self.assertNotRegex(blocks, r"docker compose[^\n]*\sbuild\b")
-                self.assertNotIn("--build", blocks)
-                self.assertIn("--no-build", blocks)
-                self.assertIn("sha256sum -c", blocks)
-        guide = (ROOT / "docs/deployment.md").read_text()
-        self.assertLess(guide.index("sha256sum -c"), guide.index("tar --extract"))
-        self.assertIn("install/migrations.txt", guide)
-        self.assertIn("cat install/release.env >> .env", guide)
-        source = (ROOT / "docs/deployment-source.md").read_text()
-        self.assertIn("-f compose.source.yml build statistics", source)
+    def test_source_build_cannot_masquerade_as_a_release(self):
+        path, _ = bundle.build(
+            self.root,
+            "v9.8.7",
+            Path(self.temp.name) / "out",
+            local_image="cockpit-local:dev1",
+        )
+        self.assertTrue(path.name.endswith("-local.tar.gz"))
+        with tarfile.open(path) as kit:
+            self.assertIn(
+                b"image: cockpit-local:dev1\n",
+                kit.extractfile("install/cockpit.yml").read(),
+            )
 
+    def test_ctl_detects_sql_or_migration_content_change_not_just_file_names(self):
+        def script():
+            return bundle.render(self.root, "v9.8.7", digest=DIGEST)["ctl"]
 
-if __name__ == "__main__":
-    unittest.main()
+        original = script()
+        (self.migrations / "001_first.sql").write_text("-- another fixture")
+        changed = script()
+        self.assertNotEqual(original, changed)
+        (self.root / "deploy/full-stack/source-grants.sql").write_text("-- test")
+        self.assertNotEqual(changed, script())
+        shutil.rmtree(self.migrations)
+        with self.assertRaises(ValueError):
+            script()
+
+    def test_resource_symlink_cannot_package_external_files(self):
+        path = self.root / "deploy/full-stack/nginx.conf.in"
+        path.unlink()
+        path.symlink_to(ROOT / "deploy/full-stack/nginx.conf.in")
+        with self.assertRaises(ValueError):
+            self.build()

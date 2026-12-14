@@ -1177,11 +1177,8 @@ class ImageStudioConfigurationTest(unittest.TestCase):
         self.assertIn("jsonb_build_object", sql)
         self.assertNotIn("header_override", sql)
 
-    def test_example_configuration_loads_without_widening_unconfigured_routes(self):
-        path = (
-            Path(__file__).resolve().parents[1]
-            / "image-studio-capabilities.example.json"
-        )
+    def test_legacy_configuration_loads_without_widening_unconfigured_routes(self):
+        path = Path(__file__).parent / "fixtures/legacy-image-capabilities.json"
         config = image_contracts.validate_configuration(
             image_contracts.loads(path.read_bytes())
         )

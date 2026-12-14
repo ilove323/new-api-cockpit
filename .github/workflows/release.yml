@@ -60,7 +60,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          python deploy/build_release_bundle.py --tag "$RELEASE_TAG" --output-dir dist
+          python deploy/build_release_bundle.py --tag "$RELEASE_TAG" --image-digest "$IMAGE_DIGEST" --output-dir dist
           bundle="new-api-cockpit-${RELEASE_TAG}-deploy.tar.gz"
           image="ghcr.io/${GITHUB_REPOSITORY}:${RELEASE_TAG#v}"
           printf '%s@%s\n' "${image%%:*}" "$IMAGE_DIGEST" > dist/image-digest.txt
@@ -82,10 +82,8 @@ jobs:
           tar -xf dist/clients.tar -C dist
           rm dist/clients.tar
           vsix=$(python -c 'import json; print(json.load(open("dist/vscode-extension.json"))["filename"])')
-          cp .env.example default.env.example
-          sha256sum compose.release.yml default.env.example nginx.conf.example image-studio-capabilities.example.json > SHA256SUMS
-          (cd sql && sha256sum source_pat_function.sql) >> SHA256SUMS
-          assets=(compose.release.yml default.env.example nginx.conf.example image-studio-capabilities.example.json sql/source_pat_function.sql SHA256SUMS "dist/$bundle" "dist/$bundle.sha256" "dist/$vsix" dist/vscode-extension.json dist/image-digest.txt)
+          (cd dist && sha256sum "$bundle" "$vsix" vscode-extension.json image-digest.txt > SHA256SUMS)
+          assets=(dist/SHA256SUMS "dist/$bundle" "dist/$bundle.sha256" "dist/$vsix" dist/vscode-extension.json dist/image-digest.txt)
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else

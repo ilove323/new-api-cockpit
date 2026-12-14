@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends antiword fonts-
  && useradd --uid 10003 --no-create-home cockpit-image
 RUN --mount=type=bind,from=wheel-builder,source=/wheels,target=/wheels \
     pip install --no-index --no-cache-dir --find-links=/wheels new-api-cockpit
-COPY deploy/full-stack/bootstrap-admin.py deploy/full-stack/postgres-init.sql deploy/full-stack/source-grants.sql sql/source_pat_function.sql /app/setup/
+COPY deploy/full-stack/maintenance.py deploy/full-stack/postgres-init.sql deploy/full-stack/source-grants.sql sql/source_pat_function.sql /app/setup/
 USER 10001:10001
 EXPOSE 8091 8092 8093
 ENTRYPOINT ["python", "-m", "new_api_cockpit.runtime"]
