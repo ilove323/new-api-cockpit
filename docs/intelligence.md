@@ -12,17 +12,16 @@
 |---|---|---|
 | 调用协议 | 当前分组优先渠道支持的协议 | 想比较同一模型的不同接口时，选目录里提供的另一种协议。这里显示的是 Cockpit 请求 New API 的接口，不是渠道最终转发的协议。 |
 | 思考等级 | 该模型和协议已知的最高档，比如 max、xhigh、high；未确认支持时用模型默认值 | 想降低耗时或费用时，选较低档或“模型默认”。模型默认表示不传档位，不等于关闭思考。 |
-| 输出上限 | 已知支持时普通档 16,384；high、xhigh、max 为 32,768，均不超过该模型配置上限 | 可选 8,192、16,384、32,768、65,536 中当前协议支持的值。上限可能同时包含思考和正文，不是承诺的输出量。 |
 
-例如，选 `claude-fable-5-2` 的 Messages 接口，默认请求 `max` 和 32,768 Token。切换到“模型默认”后不再传 `output_config.effort`，自动预算降至 16,384。模型别名或线路没有明确参数配置时，不为它猜测档位和上限。上游若拒绝参数，页面显示原因，等你调整后再发，不会自动降档或换协议补发。
+Chat Completions 和 Responses 不指定输出长度，由网关和模型决定。Claude Messages 按模型支持的最大输出量请求。例如 `claude-fable-5` 默认为 `max` 档，`max_tokens` 为 128,000。改选“模型默认”只省略思考档位，不改变最大输出量。实际消耗取决于这一轮的思考和正文长度，最高档可能显著增加费用。渠道拒绝参数时不会换协议或自动补发。
 
 页面会显示校验模型、准备 KEY、等待响应、思考、输出等进度。部分模型不发送思考事件，长时间“等待响应”不代表没有推理。点击 **停止生成** 会断开这次请求；服务端检测到断开后关闭模型连接并释放名额。已经处理的内容仍可能计费。
 
 ## 看结果和费用
 
-- **效果 / 源码**：流式显示源码。收到协议结束标记并提取到完整图画后就能先看效果，页面继续接收用量。源码保留说明和代码围栏。只提取唯一、完整的作品，不补标签、不改图。
+- **效果 / 源码**：生成时只显示作品代码，去掉模型的开场白、保存提示和 Markdown 代码围栏。完整 HTML 从 `<!DOCTYPE html>` 或 `<html>` 开始，到 `</html>` 结束，保留文档内的样式、SVG 和脚本。只返回独立 SVG 时，源码就是这份 SVG。收到结束标记后先看效果，页面继续接收用量。
 - **已截断**：如果已经收到完整、带命名空间的独立 SVG，仍能以只读图片查看，但这轮不算完整通过。残缺文档、未知停止原因、拒答、多个候选或正文超限时只展示可用源码。渲染失败与模型生成失败分开提示。
-- **用量**：输入、输出和推理 Token 未返回时显示“—”。推理明细不再叠加到输出。平均速度是输出 Token 除以生成耗时，含等待和思考，不含收尾和核账。首段正文指收到首块非空文本的时间，不是首个心跳。
+- **用量**：推理 Token 是输出总量的一部分，不重复相加。Claude 读取最终用量中的 `output_tokens_details.thinking_tokens`，OpenAI 读取 `completion_tokens_details.reasoning_tokens` 或 `output_tokens_details.reasoning_tokens`。缺失时从本次匹配的消费日志补充；两边都没有就显示“—”，不把全部输出当成推理。平均速度是输出 Token 除以生成耗时，含等待和思考，不含收尾和核账。首段正文指收到首块非空文本的时间，不是首个心跳。
 - **本次消费**：按 New API 消费日志的 quota 和站点每美元额度换算，跟随站点币种。切换 RMB / USD 只影响显示。日志尚未匹配时显示“待入账”，没有可靠依据则显示“—”，都不是免费。请求详情中可查请求 ID、停止原因、时间和用量来源；管理员还能核对渠道。
 - **重新播放** 只重新载入预览，不再调用模型。刷新或离开页面后不能找回结果。Cockpit 不保存生成内容、推理正文或测试历史，不创建后台任务；New API 仍可能按站点策略记录调用。
 
@@ -32,23 +31,25 @@
 
 优先当前用户组，否则按组名排序；组内按渠道优先级降序、ID 升序选择参考渠道。管理员生成时固定该渠道，普通用户交给 New API 在组内正常路由，不强制渠道，也看不到渠道编号。提交时重新核实可用分组、路由、参数和测试 KEY 的 `/v1/models`，不接受页面传入的组、用户、渠道、密钥或自定义请求。
 
-| 协议 | 路径 | 可选档位字段 | 预算字段 | 完成标记 |
+| 协议 | 路径 | 可选档位字段 | 输出长度 | 完成标记 |
 |---|---|---|---|---|
-| Chat Completions | `/v1/chat/completions` | `reasoning_effort` | `max_completion_tokens` 或 `max_tokens`，二选一 | `finish_reason`，继续收取用量及 `[DONE]` |
-| Responses | `/v1/responses` | `reasoning.effort` | `max_output_tokens` | `response.completed` 或 `response.incomplete`，失败事件另行处理 |
-| Messages | `/v1/messages` | `output_config.effort` | `max_tokens` | `stop_reason` 和 `message_stop` 缺一不可 |
+| Chat Completions | `/v1/chat/completions` | `reasoning_effort` | 不指定 | `finish_reason`，继续收取用量及 `[DONE]` |
+| Responses | `/v1/responses` | `reasoning.effort` | 不指定 | `response.completed` 或 `response.incomplete`，失败事件另行处理 |
+| Messages | `/v1/messages` | `output_config.effort` | `max_tokens` 取该模型单次 Messages 最大输出量 | `stop_reason` 和 `message_stop` 缺一不可 |
+
+模型最大输出量以 [Claude 模型表](https://platform.claude.com/docs/en/models/overview)为准，不使用批处理专属额度。Fable 5 系列、Opus 4.6–4.8、Sonnet 4.6 等为 128,000，Opus / Sonnet / Haiku 4.5 为 64,000，Opus 4 / 4.1 为 32,000。命名带日期的快照使用同一型号的参数。
 
 Anthropic 渠道优先用 Messages，其余优先 Chat；只有 Responses 可用时就选 Responses。协议选择参考目录、渠道类型和站点配置。OpenAI 类型渠道只列首选 Chat 时，已识别的 GPT 系列还可以手动选 Responses。实际可用性取决于上游。调用参数参考 [OpenAI 推理配置](https://developers.openai.com/api/docs/guides/reasoning) 和 [Claude 思考档位](https://platform.claude.com/docs/en/build-with-claude/effort)，不把“请求档位”当作上游执行证明。
 
 ### 为自定义模型指定能力（可选）
 
-不需要改 New API。若渠道别名不在内置配置中，或服务商限制更低，可在`config/cockpit.env`中加入一行，按真实能力填写，重新创建 `cockpit` 服务后生效。例如，别名 `team-model` 只允许 Chat 和 Responses 两种接口：
+若模型使用别名，或 Messages 线路支持的最大值更低，可以在 `config/cockpit.env` 中加入一行，重新创建 `cockpit` 服务后生效。下面的 `team-model` 支持两种 OpenAI 接口，`team-claude` 是最大输出 64,000 的 Messages 线路。按实例文件的原值格式填写，整段 JSON 外不加引号。
 
 ```dotenv
-COCKPIT_INTELLIGENCE_PROFILES='{"team-model":{"openai":{"limit":16384,"parameter":"max_tokens","efforts":["low","high"]},"responses":{"limit":32768,"efforts":["high","max"]}}}'
+COCKPIT_INTELLIGENCE_PROFILES={"team-model":{"openai":{"efforts":["low","high"],"stream_usage":true},"responses":{"efforts":["high","max"]}},"team-claude":{"anthropic":{"limit":64000,"efforts":["low","medium","high"]}}}
 ```
 
-按完整模型名匹配，覆盖这个模型的整份协议配置，不能借此访问未授权模型。Chat 设置 `limit` 时必填 `parameter`，支持用量尾帧时可加 `"stream_usage":true`。限制值为 1–65,536；应按该模型实际输出、剩余上下文及线路限制取较小值。省略 `limit` 不传上限；省略 `efforts` 不传思考参数。未知的 Messages 路由在透传模式下如果要求显式 `max_tokens`，请为它配置 `limit`。不写入密钥、地址或请求模板。
+按完整模型名配置可选协议和档位，不改变用户权限。省略 `efforts` 时不传档位。旧版 Chat 的 `parameter` 和两种 OpenAI 协议的 `limit` 不再生效。仅 Messages 读取 `limit`，表示这条线路支持的最大值，不会突破已知型号的最大值。已知型号未配置时沿用模型最大值；未识别的别名不会套用其他型号的值，若线路要求显式 `max_tokens`，请填写实际的 `limit`。
 
 ## 专用 KEY
 
@@ -75,7 +76,7 @@ KEY 创建、配置沿用现有操作审计，完整 KEY、PAT 和生成内容�
 | Cockpit 连接 New API | 15 秒，包括解析、TCP 和 TLS |
 | 首个有效思考或文本事件 | 普通 180 秒，长时 420 秒 |
 | 已有进展后未再收到思考或正文 | 普通 120 秒，长时 300 秒。推理项开始、结束也算进展；心跳和纯空白占位不算 |
-| 生成总时限 | 普通 600 秒；high 及以上或输出上限大于 16,384 时 900 秒。包含连接、等待、思考、正文，不因持续输出延长 |
+| 生成总时限 | 普通 600 秒；high 及以上 900 秒。包含连接、等待、思考、正文，不因持续输出延长 |
 | HTTP 收尾 | 协议终点后单独等待至多 4 秒。正常读完响应体；收尾异常会提示，已显示的图仍保留 |
 | 流式响应 | 整个 SSE 响应体最多 16 MiB，单事件 1 MiB，最多 131,072 帧；限制密集事件。非流式 JSON 及目录响应各限 2 MiB |
 | 模型正文和预览 | 分别最多 512 KiB，按 UTF-8 字节计。超限只保留可解码的源码前缀，不拿截断的代码做预览。应用在解析预览表单前限制请求体为 3 × 512 KiB + 8 KiB |
@@ -102,7 +103,7 @@ HTML 不放在 URL，不生成临时文件或服务端结果缓存。
 HTML 预览使用独立桌面尺寸画布，按当前窗口等比例缩放；SVG 图片按自身比例适配预览区域。
 预览窗口高度随屏幕调整，也可拖动右下角调整高度；全屏时重新适配。
 沙箱内的尺寸测量脚本只回传宽高，管理页面只接受当前 iframe 的尺寸消息，并限制尺寸及调整次数。
-内容超出初始画布时扩展画布再缩放，避免居中布局把标题、底部裁掉；源码仍是模型原始输出，尺寸脚本只加入预览响应。
+内容超出初始画布时扩展画布再缩放，避免居中布局把标题、底部裁掉。尺寸脚本只加入预览响应，不写入源码。
 尺寸脚本是随包分发的固定资源，由应用进程复用；HTML 每次从当前请求读取，不缓存生成结果。
 
 iframe 只允许脚本，不允许 `allow-same-origin`；响应本身也有 HTTP CSP sandbox，直接打开响应仍受限制。

@@ -779,7 +779,9 @@ class IntelligenceTest(unittest.TestCase):
         self.assertEqual(api.call_count, 1)
         self.assertEqual(api.call_args.args[:2], ("/v1/chat/completions", KEY + "-25"))
 
-    def test_upstream_truncation_keeps_source_and_names_the_actual_stop_reason(self):
+    def test_upstream_truncation_keeps_source_and_separates_stop_code_from_warning(
+        self,
+    ):
         with (
             patch.object(intel, "exclusive_test", return_value=nullcontext()),
             patch.object(
@@ -811,8 +813,9 @@ class IntelligenceTest(unittest.TestCase):
             result = intel.run(ACTOR, "fixture-pat", {"model": "model-a"})
         self.assertIsNone(result["html"])
         self.assertEqual(result["source"], HTML)
-        self.assertIn("New API 或上游的输出上限", result["warning"])
-        self.assertIn("max_tokens", result["warning"])
+        self.assertEqual(result["stop_reason"], "max_tokens")
+        self.assertIn("正文被截断", result["warning"])
+        self.assertNotIn("max_tokens", result["warning"])
         self.assertNotIn("8192", result["warning"])
         self.assertEqual(api.call_count, 1)
 

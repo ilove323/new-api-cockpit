@@ -452,7 +452,6 @@ def model_options(identity, credential, *, selected=None, prepare_by=None):
         "key_name": KEY_NAME,
         "prompt": PROMPT,
         "limits": dict(
-            outputs=policy.LIMITS,
             standard=policy.STANDARD_SECONDS,
             deep=policy.DEEP_SECONDS,
             margin=policy.CLIENT_MARGIN,
@@ -622,25 +621,37 @@ def test_key(operator, choice, *, credential=None, pat_credential=None, meter=No
     return "sk-" + raw
 
 
+_ROOT = re.compile(
+    r"(?<!`)(?:<!doctype\s+html(?=[\s>])|<html(?=[\s>])|<svg(?=[\s/>]))", re.I
+)
+_FENCE = re.compile(r"\r?\n[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?=\r?$)", re.M)
+_PENDING_FENCE = re.compile(r"(?:\r|\r?\n[ \t]{0,3}[`~]{0,2})\Z")
+
+
 class DocumentCheck(HTMLParser):
     def __init__(self):
         super().__init__()
         self.html = self.closed = self.svg = self.invalid = False
         self.depth = 0
         self.in_script = False
+        self.end = None
 
     def handle_starttag(self, tag, attrs):
+        if self.end:
+            return
         if tag == "script":
             self.in_script = True
         if tag == "html":
             self.invalid |= self.html or self.closed
             self.html = True
         if tag == "svg":
-            self.invalid |= self.closed or not self.html
+            self.invalid |= self.closed
             self.svg = True
             self.depth += 1
 
     def handle_endtag(self, tag):
+        if self.end:
+            return
         if tag == "script":
             self.in_script = False
         if tag == "html":
@@ -649,6 +660,10 @@ class DocumentCheck(HTMLParser):
         if tag == "svg":
             self.depth -= 1
             self.invalid |= self.depth < 0
+        if tag == "html" or (tag == "svg" and not self.html and self.depth == 0):
+            # getpos points at the actual closing tag, not a literal "</html>"
+            # inside a script, style or comment. Keep original whitespace/case.
+            self.end = self.getpos()
 
     def handle_data(self, data):
         # Some models create the SVG root at runtime. This is only a preview
@@ -663,53 +678,45 @@ class DocumentCheck(HTMLParser):
 
 
 def _document(text):
-    text = text.strip().lstrip("\ufeff").lstrip()
-    if "```" in text:
-        # Split before matching so thousands of unterminated delimiters
-        # can't turn the fallback search into quadratic work.
-        if text.count("```") == 2:
-            before, body, after = text.split("```")
-            match = re.fullmatch(
-                r"(?:html|svg|xml)?[ \t]*\r?\n(.*?)\r?\n[ \t]*", body, re.S | re.I
-            )
-            if (
-                match
-                and not before.rsplit("\n", 1)[-1].strip()
-                and not after.split("\n", 1)[0].strip()
-                and not re.search(r"<(?:svg|html)(?=[\s/>])", before + after, re.I)
-            ):
-                return match[1].strip()
-        raise IntelligenceError("绘图代码块未闭合或包含多个候选，请查看源码。")
-    # Preserve the whole HTML document (including CSS and animation scripts),
-    # even if the answer has a short plain-text introduction or afterword.
-    # Never extract the inner SVG from a truncated/multi-document answer.
-    start = re.search(r"<!doctype\s+html(?=[\s>])|<html(?=[\s>])", text, re.I)
-    if start and "<" not in text[: start.start()]:
-        end = text.rfind(">")
-        if end > start.start() and "<" not in text[end + 1 :]:
-            return text[start.start() : end + 1]
-    # For prose without fences accept only one whole XML root surrounded
-    # by plain text. Two roots or a markup suffix fail XML validation.
-    start = re.search(r"<svg(?=[\s/>])", text)
-    if start and "<" not in text[: start.start()]:
-        end = text.rfind(">")
-        if end > start.start() and "<" not in text[end + 1 :]:
-            return text[start.start() : end + 1]
-    return text
-
-
-def extract_drawing(text):
-    if not isinstance(text, str) or not text.strip():
-        raise IntelligenceError("模型没有返回可预览的 HTML 动画或 SVG。")
-    if len(text.encode()) > MAX_HTML_BYTES:
-        raise IntelligenceError("生成内容超过预览大小限制。")
-    html = _document(text)
+    """Separate source from commentary even when the drawing cannot run."""
+    start = _ROOT.search(text)
     check = DocumentCheck()
+    if not start:
+        return "", check
+    before, body = text[: start.start()], text[start.start() :]
     try:
-        check.feed(html)
+        check.feed(body)
         check.close()
     except (ValueError, AssertionError):
-        raise IntelligenceError("绘图文档结构无效。") from None
+        check.invalid = True
+    if check.end is None:
+        # Preserve an interrupted document, never promote its inner SVG.
+        return _FENCE.split(body, 1)[0], check
+    line, column = check.end
+    offset = len(body) - len(body.split("\n", line - 1)[-1]) + column
+    # A self-closing SVG can have a quoted ">" in its opening tag.
+    end = (
+        len(check.get_starttag_text())
+        if offset == 0 and not check.html
+        else body.find(">", offset) + 1
+    )
+    source, after = body[:end], body[end:]
+    if check.html:
+        check.invalid |= bool(_ROOT.search(after))
+    else:
+        # Keep the standalone XML path strict: no DTD, extra roots or scripts
+        # outside the SVG. A fenced SVG must still be a single closed block.
+        check.invalid |= (
+            "<" in re.sub(r"<\?xml\s[^>]*\?>\s*$", "", before, flags=re.I)
+            or "<" in after
+            or ("```" in before and "```" not in after)
+        )
+    return source, check
+
+
+def _preview_drawing(html, check):
+    if not html:
+        raise IntelligenceError("模型没有返回可预览的 HTML 动画或 SVG。")
     if (
         check.html
         and check.closed
@@ -720,7 +727,11 @@ def extract_drawing(text):
         and re.search(r"</html\s*>$", html, re.I)
     ):
         return html, None
-    if not re.search(r"<!\s*(?:DOCTYPE|ENTITY)", html, re.I):
+    if (
+        not check.html
+        and not check.invalid
+        and not re.search(r"<!\s*(?:DOCTYPE|ENTITY)", html, re.I)
+    ):
         try:
             root = ElementTree.fromstring(html)
             if root.tag in {"svg", "{http://www.w3.org/2000/svg}svg"}:
@@ -736,9 +747,15 @@ def extract_drawing(text):
                 return document, html if root.tag != "svg" else None
         except ElementTree.ParseError:
             pass
-    raise IntelligenceError(
-        "未找到完整的 HTML 动画文档或 SVG，可切换源码查看模型原文。"
-    )
+    raise IntelligenceError("未找到完整的 HTML 动画文档或 SVG，请查看源码。")
+
+
+def extract_drawing(text):
+    if not isinstance(text, str) or not text.strip():
+        raise IntelligenceError("模型没有返回可预览的 HTML 动画或 SVG。")
+    if len(text.encode()) > MAX_HTML_BYTES:
+        raise IntelligenceError("生成内容超过预览大小限制。")
+    return _preview_drawing(*_document(text))
 
 
 def _response_suffix(prefix, snapshot):
@@ -766,19 +783,63 @@ def _response_suffix(prefix, snapshot):
     return None
 
 
+class _SourceDeltas:
+    """Send code as it arrives. Defer ambiguous endings to the document parser."""
+
+    def __init__(self):
+        self.sent = 0
+        self.tail = ""
+        self.overlap = 0
+        self.stop = None
+        self.paused = False
+
+    def feed(self, chunk):
+        if self.paused:
+            return ""
+        text = self.tail + chunk
+        if self.stop is None:
+            start = _ROOT.search(text)
+            if not start:
+                # Keep enough overlap for a split doctype or root tag.
+                self.tail = text[-32:]
+                return ""
+            text = text[start.start() :]
+            closing = r"</svg\s*>|/>" if start[0].lower() == "<svg" else r"</html\s*>"
+            self.stop = re.compile(f"({closing})|" + _FENCE.pattern, re.I | re.M)
+        # A closing tag can be a literal inside a string or a nested SVG.
+        # Send the exact remainder once, after parsing, not the afterword.
+        stop = self.stop.search(text)
+        if stop:
+            self.paused = True
+            end = stop.end() if stop[1] else stop.start()
+        elif pending := _PENDING_FENCE.search(text):
+            # A line break and one or two backticks may be a split fence.
+            end = pending.start()
+        else:
+            end = len(text)
+        delta = text[self.overlap : end]
+        self.overlap = min(8, end)
+        self.tail = text[end - self.overlap :]
+        self.sent += len(delta)
+        return delta
+
+
 def _artifact(text, reason, oversized):
+    source, check = _document(text)
     html = svg = None
     warning = ""
     if oversized:
         warning = "生成内容过大，只显示部分源码，不预览。"
     elif reason not in NORMAL:
         reason = reason if reason in WARNINGS else "unknown"
-        warning = f"{WARNINGS[reason]}（{reason}）。"
+        warning = WARNINGS[reason] + "。"
         # A truncated reply is never a passed test. A *complete* independent
         # SVG inside it may still be inspected as a passive image, not HTML.
         if reason in {"length", "max_tokens", "max_output_tokens"}:
+            if not text.strip():
+                warning = "已达到本次输出上限，尚未收到正文。"
             try:
-                document, image = extract_drawing(text)
+                document, image = _preview_drawing(source, check)
                 if image:
                     html, svg = document, image
                     warning += "仅预览其中的完整 SVG。"
@@ -786,10 +847,10 @@ def _artifact(text, reason, oversized):
                 pass
     else:
         try:
-            html, svg = extract_drawing(text)
+            html, svg = _preview_drawing(source, check)
         except IntelligenceError as exc:
             warning = str(exc)
-    return dict(
+    return source, dict(
         html=html,
         svg=svg,
         warning=warning,
@@ -868,6 +929,7 @@ def run_events(identity, credential, body):
         _check_time(prepare_by)
         meter.started = time.monotonic()
         parts, size, oversized, stop_reason = [], 0, False, None
+        deltas = _SourceDeltas()
         artifact = None
         conflicting_snapshot = False
         events = stream_upstream(
@@ -902,7 +964,8 @@ def run_events(identity, credential, body):
                         if text:
                             parts.append(text)
                             size += len(text.encode())
-                            yield {"type": "text", "text": text}
+                            if delta := deltas.feed(text):
+                                yield {"type": "text", "text": delta}
                     elif event["type"] in ("terminal", "finish"):
                         stop_reason = event["reason"]
                         if conflicting_snapshot:
@@ -912,11 +975,14 @@ def run_events(identity, credential, body):
                                     code="RESPONSE_MISMATCH",
                                 )
                             continue
-                        if event["type"] == "terminal":
-                            artifact = _artifact("".join(parts), stop_reason, oversized)
-                            if artifact["html"]:
-                                # This is not the final event: the client must
-                                # continue consuming the HTTP/accounting tail.
+                        if artifact is None:
+                            source, artifact = _artifact(
+                                "".join(parts), stop_reason, oversized
+                            )
+                            if delta := source[deltas.sent :]:
+                                yield {"type": "text", "text": delta}
+                            if event["type"] == "terminal" and artifact["html"]:
+                                # Continue draining the HTTP/accounting tail.
                                 yield {"type": "artifact_ready", **artifact}
                     else:
                         yield event
@@ -931,8 +997,8 @@ def run_events(identity, credential, body):
             )
             raise
         elapsed = meter.elapsed()
-        text = "".join(parts)
-        artifact = artifact or _artifact(text, stop_reason, oversized)
+        if artifact is None:
+            source, artifact = _artifact("".join(parts), stop_reason, oversized)
         details = meter.details(identity, model, elapsed)
         if meter.tail_warning or details["cost"].get("stream_error"):
             artifact["warning"] += (
@@ -950,7 +1016,7 @@ def run_events(identity, credential, body):
             key_name=KEY_NAME,
             elapsed_ms=elapsed,
             settings=selected,
-            source=text,
+            source=source,
             **artifact,
             **details,
         )

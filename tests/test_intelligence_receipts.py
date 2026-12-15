@@ -85,6 +85,44 @@ class ConsumptionReceiptTests(unittest.TestCase):
                 tuple(row.values()),
             )
 
+    def test_receipt_updates_total_but_not_response_thinking_breakdown(self):
+        self.log(
+            other=json.dumps(
+                {"usage": {"output_tokens_details": {"thinking_tokens": 13}}}
+            )
+        )
+        self.log(
+            request_id="fixture-receipt-0008", other=json.dumps({"reasoning_tokens": 9})
+        )
+        for request_id, reported, expected in [
+            (ID, 20, 20),
+            (ID, 0, 0),
+            (ID, None, 13),
+            ("fixture-receipt-0008", None, 9),
+        ]:
+            with self.subTest(request_id=request_id, reported=reported):
+                meter = Meter(request_id=request_id, token_id=11, http_status=200)
+                meter.usage(
+                    {
+                        "output_tokens": 28,
+                        "output_tokens_details": {"thinking_tokens": reported},
+                    }
+                )
+                details = meter.details(ACTOR, LUNA, 1000)
+                self.assertEqual(
+                    details["usage"],
+                    dict(
+                        source="log",
+                        input_tokens=11,
+                        output_tokens=29,
+                        reasoning_tokens=expected,
+                    ),
+                )
+                self.assertEqual(details["tokens_per_second"], 29)
+                self.assertEqual(
+                    Decimal(details["cost"]["amount_usd"]), Decimal("0.0625")
+                )
+
     def test_result_correlates_an_http_header_to_exactly_one_owners_dedicated_key_and_model(
         self,
     ):

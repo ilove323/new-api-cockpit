@@ -878,15 +878,16 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 
 均接受启用用户的有效登录会话或管理员 PAT。不能指定另一用户。普通用户通过本人会话操作专用 KEY，不创建 PAT；管理员使用本人 PAT。提交测试必须带 `X-Intelligence-Request: 1`。
 
-`GET /models` 返回 `rows`、`key_name`、`prompt` 和 `limits`。每行提供 `model`、`group`、`available_groups`、默认 `endpoint`、可选协议 `protocols`，以及仅管理员可见的 `channel_id`、`channel_type`（普通用户为 null）。每个协议提供 `efforts`（从低到高）、`limit`、`parameter` 和 `stream_usage`。目录只读，不修改 KEY。
+`GET /models` 返回 `rows`、`key_name`、`prompt` 和生成时限 `limits`（`standard`、`deep`、`margin`，单位秒）。每行提供 `model`、`group`、`available_groups`、默认 `endpoint`、可选协议 `protocols`，以及仅管理员可见的 `channel_id`、`channel_type`（普通用户为 null）。每个协议提供 `efforts`（从低到高）、`limit`（仅 Messages 使用，其他协议为 null）和 `stream_usage`。目录只读，不修改 KEY。
 
-`POST /test` 仍可只传 `{"model":"模型名"}`。其余三个字段都可省略：
+`POST /test` 只需传 `{"model":"模型名"}`。另有两个可选字段：
 
 | 字段 | 可选值 | 默认行为 |
 |---|---|---|
 | `protocol` | `auto`、`openai`、`responses`、`anthropic` | 使用当前目录的默认协议；手选必须在对应的 `protocols` 内 |
 | `effort` | `auto`、`default` 或该协议的 `efforts` 项 | `auto` 取支持的最高档；`default` 或能力未知时不传档位 |
-| `max_tokens` | 整数 8192、16384、32768、65536，且不大于该协议的 `limit` | 普通 16384、深度 32768，受配置限制；`limit` 为 null 时不传上限，也不可指定 |
+
+旧调用方请删除 `max_tokens`。手动指定长度参数会在准备测试 KEY 之前返回 400。Chat Completions 和 Responses 不发送长度参数。Claude Messages 按模型和线路支持的最大输出量发送 `max_tokens`，不随思考档位缩减；取值见[智力测试设置](intelligence.md#模型与分组)。
 
 题目为 `创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画`，不添加系统提示、历史或工具。开始时重新核对权限、路由与参数。优先当前用户组，再按组名排序。组内按优先级降序、渠道 ID 升序选参考渠道，管理员固定该渠道，普通用户按组路由。只提交一次，出错不更换协议、模型或档位重试。
 
@@ -895,7 +896,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 | event | data 内容 |
 |---|---|
 | `status` | `stage` 为 checking、key、waiting、thinking；waiting 附带本轮 settings |
-| `text` | `text` 为新增源码，不包含协议中的思考内容。不要在父页面执行 |
+| `text` | `text` 为新增的 HTML 或独立 SVG 源码，过滤文档外的说明、Markdown 围栏和思考内容。不要在父页面执行 |
 | `heartbeat` | 服务端仍在等待，不表示模型有新输出 |
 | `artifact_ready` | 可选；已能预览，包含 html、svg、warning 等作品信息。仍需继续读取 |
 | `result` | 最终事件，`result` 对象与一次性 JSON 相同 |
@@ -904,11 +905,12 @@ curl --fail-with-body "$BASE_URL/cockpit/api/quality/summary?start=2026-10-09&en
 结果字段：
 
 - `model`、`group`、`key_name`、`endpoint`、`channel_id`、`channel_type`：本轮模型与路由信息。普通用户的渠道字段为 null。`settings` 是实际请求的协议、档位、上限和生成时间预算。上游未确认时不能把请求档位当执行证明。
-- `source` 为原始正文（最多 512 KiB），`html` 是兼容预览文档，`svg` 是可作为只读图片的独立 SVG，否则为 null。`stop_reason` 为协议停止原因，`artifact_status` 为 svg / html / oversized / unavailable。`complete` 表示服务端完成检查，不代表浏览器已渲染。输出截断但有完整独立 SVG 时 `complete=false` 也可能有图。检查 `warning`、`tail_warning`。
+- `source` 只含提取出的作品源码（最多 512 KiB）。完整 HTML 与预览使用同一份文档，独立 SVG 保留原码，不含预览外壳。截断时返回已收到的代码，未找到代码时为空字符串。
+- `html` 是兼容预览文档，`svg` 是可作为只读图片的独立 SVG，否则为 null。`stop_reason` 为协议停止原因，`artifact_status` 为 svg / html / oversized / unavailable。`complete` 表示服务端完成检查，不代表浏览器已渲染。输出截断但有完整独立 SVG 时 `complete=false` 也可能有图。检查 `warning`、`tail_warning`。
 - `usage.input_tokens`、`output_tokens`、`reasoning_tokens`：未知为 null，推理明细不重复加到输出中。`usage.source` 为 log、response 或 null。`cost.status` 为 confirmed、pending 或 unknown；只有 confirmed 才有 `cost.amount_usd`（十进制字符串）和 `cost.currency_display`。按 `request_id`、所属用户、专用 KEY、模型精确核对唯一消费日志，不估价。
 - 从发起上游请求起，`first_event_ms`、`first_text_ms`、`last_text_ms`、`generation_ms`、`elapsed_ms` 分别为首个有效事件、首段正文、末段正文、协议结束和 HTTP 收尾的累计毫秒数。`wire_bytes` 为读取的响应体字节数；`tokens_per_second` 为输出 Token 除以生成耗时（秒）。
 
-同一用户并发返回 409，站点已有两轮或上游限频返回 429。输入错误为 400。普通生成最多 600 秒、深度或大预算最多 900 秒，JSON 客户端超时可收到 504。SSE 开始后须等 `result` 或 `error`，不能只看 HTTP 200。未知结果可能已经计费。没有任务 ID、后台续跑或结果查询接口。
+同一用户并发返回 409，站点已有两轮或上游限频返回 429。输入错误为 400。普通生成最多 600 秒、深度生成最多 900 秒，JSON 客户端超时可收到 504。SSE 开始后须等 `result` 或 `error`，不能只看 HTTP 200。未知结果可能已经计费。没有任务 ID、后台续跑或结果查询接口。
 
 测试 KEY 名为 `cockpit-智力测试专用`，只在当前用户名下查找或创建，永久保留。
 首次创建永久有效、无限 KEY 额度，仍扣账户余额；已有 KEY 的额度、到期、启禁与 IP 配置不重置。
@@ -927,7 +929,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/intelligence/test" \
 curl -N --fail-with-body "$BASE_URL/cockpit/api/intelligence/test" \
   -H "Authorization: Bearer $ADMIN_PAT" \
   -H 'Content-Type: application/json' -H 'X-Intelligence-Request: 1' \
-  -H 'Accept: text/event-stream' --data '{"model":"gpt-6-astra","protocol":"responses","effort":"high","max_tokens":16384}'
+  -H 'Accept: text/event-stream' --data '{"model":"gpt-6-astra","protocol":"responses","effort":"high"}'
 ```
 
 预览 JSON 只接受 `{"html":"完整 HTML 文档"}`，同样携带确认头，最多 512 KiB，返回 `text/html`。

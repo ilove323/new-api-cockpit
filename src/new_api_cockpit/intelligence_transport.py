@@ -16,7 +16,7 @@ MAX_STREAM_BYTES = 16 * 1024 * 1024
 
 
 def too_large():
-    return GenerationError("流式响应超过 16 MiB，请调低输出上限。", code="STREAM_LIMIT")
+    return GenerationError("流式响应超过 16 MiB，已停止接收。", code="STREAM_LIMIT")
 
 
 class Clock:

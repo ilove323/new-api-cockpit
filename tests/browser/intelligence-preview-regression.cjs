@@ -17,9 +17,14 @@ const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/p
   +'  html=f\'<html><head><style>@keyframes ride {{ to {{ transform:translateX(140px) }} }}#rider {{animation:ride 3s linear infinite}}</style></head><body><h1>{tag}</h1>\'\n'
   +'  html+=\'<svg width="360" height="200"><circle id="rider" cx="25" cy="25" r="10"/><circle id="wheel" cy="70" r="22"><animate attributeName="cx" from="35" to="260" dur="4s" repeatCount="indefinite"/></circle><rect id="pedal" width="16" height="12" y="115"/></svg>\'\n'
   +'  html+=\'<script>document.body.dataset.ready="yes";function step(t){document.querySelector("#pedal").setAttribute("x", t/16%200);requestAnimationFrame(step)}step(0);</script></body></html>\'\n'
-  +'  results[tag]={"html":html,"preview":intelligence.preview_document(html)}\n'
+  +'  answer="将以下代码保存为 `pelican.html`：\\n```html\\n"+html+"\\n```\\n用浏览器打开。"\n'
+  +'  source,artifact=intelligence._artifact(answer,"stop",False)\n'
+  +'  assert source == artifact["html"] == html\n'
+  +'  results[tag]={"html":html,"source":source,"preview":intelligence.preview_document(html)}\n'
   +'  svg=f\'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400"><title>{tag}</title><script>parent.document.body.dataset.svgExecuted="yes"</script><image href="/must-not-load.png"/><rect width="600" height="400" fill="red"/></svg>\'\n'
-  +'  images[tag]={"html":intelligence.extract_html(svg),"svg":svg,"source":"```svg\\n"+svg+"\\n```"}\n'
+  +'  source,artifact=intelligence._artifact("```svg\\n"+svg+"\\n```","stop",False)\n'
+  +'  assert source == artifact["svg"] == svg\n'
+  +'  images[tag]={"html":artifact["html"],"svg":svg,"source":source}\n'
   +'with app.test_request_context("/cockpit/intelligence/"):\n'
   +' g.current_user={"id":1,"username":"fixture","role":100,"session_id":"fixture-session","expires_at":4102444800}\n'
   +' page=render_template("intelligence.html",site_name="Offline fixture",prompt=intelligence.PROMPT)\n'
@@ -46,7 +51,8 @@ async function openPage(context,origin,tab,kind='html'){
     if(url.pathname==='/cockpit/api/intelligence/models'){
       const rows=[{model:'fixture-model',group:'fixture-group'}];
       if(kind==='profile')rows.unshift({model:'profile',group:'test',endpoint:'openai',
-        protocols:{openai:{efforts:['medium','high','max'],limit:65536},responses:{efforts:['medium','high'],limit:16384}}});
+        protocols:{openai:{efforts:['medium','high','max'],limit:null},responses:{efforts:['medium','high'],limit:null},
+          anthropic:{efforts:['high','max'],limit:128000}}});
       await route.fulfill({json:{rows}});return;
     }
     if(url.pathname==='/cockpit/api/intelligence/test'){
@@ -114,13 +120,16 @@ async function expectSettingsAndBilling(context,origin){
   const el=id=>page.locator('#intelligence-'+id);
   const label=id=>el(id).locator('option:checked').innerText();
   assert.match(await label('effort'),/max/);
-  assert.match(await label('budget'),/32,768/);
+  assert.equal(await el('budget').count(),0);
+  assert.equal(await el('test').locator('select').count(),3);
+  assert.match(await el('deadline').innerText(),/15 分钟/);
+  await el('protocol').selectOption('anthropic');
+  assert.match(await label('effort'),/max/);
+  assert.equal(await el('budget').count(),0);
   await el('protocol').selectOption('responses');
   assert.match(await label('effort'),/high/);
-  assert.match(await label('budget'),/16,384/);
-  assert.equal(await el('budget').locator('option[value="32768"]').count(),0);
   await el('effort').selectOption('medium');
-  await el('budget').selectOption('8192');
+  assert.match(await el('deadline').innerText(),/10 分钟/);
   await page.evaluate(()=>{
     const original=window.fetch,encoder=new TextEncoder();
     window.draws=[];
@@ -139,7 +148,7 @@ async function expectSettingsAndBilling(context,origin){
   });
   await el('start').click();
   assert.deepEqual(await page.evaluate(()=>draws[0].payload),
-    {model:'profile',protocol:'responses',effort:'medium',max_tokens:8192});
+    {model:'profile',protocol:'responses',effort:'medium'});
   const {svg,source,html}=fixture.images['tab-a-1'];
   await page.evaluate(({svg,source,html})=>{
     draws[0].emit({type:'text',text:source});
@@ -149,20 +158,21 @@ async function expectSettingsAndBilling(context,origin){
   assert.equal(await page.evaluate(()=>!!draws[0].closed),false);
   assert.equal(await el('stop').isDisabled(),true);
   const result={model:'profile',group:'test',svg,source,html,elapsed_ms:2000,stop_reason:'completed',
-    settings:{endpoint:'responses',effort:'medium',max_tokens:8192},
-    usage:{input_tokens:60,output_tokens:3000,reasoning_tokens:null,source:'log'},
+    settings:{endpoint:'responses',effort:'medium',max_tokens:null},
+    usage:{input_tokens:60,output_tokens:3000,reasoning_tokens:1234,source:'log'},
     cost:{status:'confirmed',amount_usd:'0.0625',currency_display:{default_currency:'CNY',usd_cny_rate:'6.8'}},
     request_id:'offline-only-test',first_text_ms:1100,tokens_per_second:1500};
   await page.evaluate(result=>draws[0].emit({type:'result',result}),result);
   await el('start').waitFor();
   assert.equal((await el('price').innerText()).replace(/\s/g,''),'¥0.425');
-  assert.equal(await el('reasoning').innerText(),'—');
+  assert.equal(await el('reasoning').innerText(),'1,234');
+  assert.doesNotMatch(await el('params').innerText(),/上限|max_tokens|completed/);
   assert.equal(await el('output').innerText(),'3,000');
   await page.click('[data-drawing-currency="USD"]');
   assert.equal((await el('price').innerText()).replace(/\s/g,''),'$0.0625');
   assert.ok(await page.evaluate(()=>draws[0].closed&&draws.length===1));
   await el('model').selectOption('fixture-model');
-  assert.equal(await el('budget').isDisabled(),true);
+  assert.equal(await el('budget').count(),0);
   await el('start').click();
   await page.evaluate(()=>draws[1].emit({type:'text',text:'partial'}));
   await el('source').waitFor();await el('stop').click();await el('start').waitFor();
@@ -172,11 +182,12 @@ async function expectSettingsAndBilling(context,origin){
   assert.equal(await el('log').textContent(),'');
   assert.ok(await page.evaluate(()=>draws.length===2&&draws[1].aborted));
   await el('start').click();
-  await page.evaluate(result=>draws[2].emit({type:'result',result:{...result,svg:'<svg>',source:'unrenderable',cost:{status:'pending'}}}),result);
+  await page.evaluate(result=>draws[2].emit({type:'result',result:{...result,svg:'<svg>',source:'unrenderable',usage:{reasoning_tokens:null},cost:{status:'pending'}}}),result);
   await el('start').waitFor();
   assert.match(await el('status').innerText(),/预览加载失败/);
   assert.equal(await el('source').innerText(),'unrenderable');
   assert.equal(await el('price').innerText(),'待入账');
+  assert.equal(await el('reasoning').innerText(),'—');
   assert.equal(await el('currency').isVisible(),false);
   assert.deepEqual(state.errors,[]);assert.deepEqual(state.unexpected,[]);
   assert.ok(await page.evaluate(()=>draws.length===3));

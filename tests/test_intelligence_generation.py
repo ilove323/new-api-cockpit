@@ -85,7 +85,6 @@ class RequestProfiles(unittest.TestCase):
                 openai_wire(content=answer),
                 {
                     "reasoning_effort": "max",
-                    "max_completion_tokens": 32768,
                     "stream_options": {"include_usage": True},
                 },
             ),
@@ -104,18 +103,31 @@ class RequestProfiles(unittest.TestCase):
                 ),
                 {
                     "reasoning": {"effort": "xhigh"},
-                    "max_output_tokens": 32768,
                     "store": False,
                 },
             ),
             (
-                FABLE,
+                "gpt-6.3-astra",
+                1,
+                ["openai"],
+                {"protocol": "responses"},
+                "/v1/responses",
+                sse(
+                    {
+                        "type": "response.completed",
+                        "response": responses(contents=answer),
+                    }
+                ),
+                {"reasoning": {"effort": "max"}, "store": False},
+            ),
+            (
+                "claude-fable-5",
                 14,
                 ["anthropic", "openai"],
                 {},
                 "/v1/messages",
                 anthropic_wire(content=answer),
-                {"output_config": {"effort": "max"}, "max_tokens": 32768},
+                {"output_config": {"effort": "max"}, "max_tokens": 128000},
             ),
             (
                 "claude-opus-4-6",
@@ -127,7 +139,7 @@ class RequestProfiles(unittest.TestCase):
                 {
                     "output_config": {"effort": "max"},
                     "thinking": {"type": "adaptive"},
-                    "max_tokens": 32768,
+                    "max_tokens": 128000,
                 },
             ),
             (
@@ -137,7 +149,7 @@ class RequestProfiles(unittest.TestCase):
                 {},
                 "/v1/chat/completions",
                 openai_wire(content=answer),
-                {"reasoning_effort": "xhigh", "max_tokens": 32768},
+                {"reasoning_effort": "xhigh"},
             ),
             (
                 "gemini-4-carbon",
@@ -146,7 +158,7 @@ class RequestProfiles(unittest.TestCase):
                 {},
                 "/v1/chat/completions",
                 openai_wire(content=answer),
-                {"reasoning_effort": "high", "max_tokens": 32768},
+                {"reasoning_effort": "high"},
             ),
             (
                 "company-claude-fable-5-2-test",
@@ -191,7 +203,7 @@ class RequestProfiles(unittest.TestCase):
                     }
                 ],
             )
-            self.assertEqual(result["source"], answer)
+            self.assertEqual(result["source"], document)
             self.assertEqual(result["html"], document)
             self.assertEqual(result["artifact_status"], "html")
             self.assertIsNone(result["svg"])
@@ -200,15 +212,71 @@ class RequestProfiles(unittest.TestCase):
             self.assertEqual(
                 result["settings"]["timeout_seconds"],
                 900
-                if "max_tokens" in fields
-                or "max_completion_tokens" in fields
-                or "max_output_tokens" in fields
+                if fields.get("output_config")
+                or fields.get("reasoning")
+                or fields.get("reasoning_effort")
                 else 600,
             )
+            self.assertEqual(result["settings"]["max_tokens"], fields.get("max_tokens"))
 
-    def test_gateway_override_caps_eager_parameters_and_allows_a_deliberate_lower_setting(
-        self,
-    ):
+    def test_messages_uses_the_model_maximum_independent_of_effort(self):
+        for model, expected, highest in [
+            ("claude-fable-5", 128000, "max"),
+            ("claude-fable-5-1", 128000, "max"),
+            (FABLE, 128000, "max"),
+            ("claude-opus-5-5", 128000, "max"),
+            ("claude-sonnet-4-6", 128000, "max"),
+            ("claude-haiku-5-5", 128000, "max"),
+            ("claude-opus-4-5-20251101", 64000, "high"),
+            ("claude-sonnet-4-5", 64000, None),
+            ("claude-haiku-4-5", 64000, None),
+            ("claude-opus-4-1-20250805", 32000, None),
+            ("company-claude-fable-5-test", None, None),
+        ]:
+            with self.subTest(model=model):
+                choice = {"model": model, "endpoint": "anthropic"}
+                for effort, requested in [("auto", highest), ("default", None)]:
+                    settings = policy.select(choice, {"effort": effort})
+                    _, body, _ = intel.generation_request(choice, settings)
+                    self.assertEqual(body.get("max_tokens"), expected)
+                    self.assertEqual(
+                        body.get("output_config", {}).get("effort"), requested
+                    )
+                if highest:
+                    settings = policy.select(choice, {"effort": "low"})
+                    _, body, _ = intel.generation_request(choice, settings)
+                    self.assertEqual(body["max_tokens"], expected)
+                    self.assertEqual(body["output_config"]["effort"], "low")
+
+    def test_messages_route_maximum_and_alias_are_not_openai_caps(self):
+        raw = {
+            "alias": {"anthropic": {"limit": 96000, "efforts": ["max", "low"]}},
+            FABLE: {"anthropic": {"efforts": ["max"]}, "openai": {"efforts": ["high"]}},
+            "claude-sonnet-4-5": {"anthropic": {"limit": 128000}},
+            "claude-opus-4-6": {"anthropic": {"limit": 48000}},
+        }
+        with patch.dict(os.environ, {"COCKPIT_INTELLIGENCE_PROFILES": json.dumps(raw)}):
+            settings = policy.overrides()
+        for model, expected in [
+            ("alias", 96000),
+            (FABLE, 128000),
+            ("claude-sonnet-4-5", 64000),
+            ("claude-opus-4-6", 48000),
+        ]:
+            choice = dict(model=model, endpoint="anthropic", protocols=settings[model])
+            with self.subTest(model=model):
+                self.assertEqual(
+                    intel.generation_request(choice)[1]["max_tokens"], expected
+                )
+        choice = dict(model=FABLE, endpoint="anthropic", protocols=settings[FABLE])
+        selection = policy.select(choice, {"protocol": "openai"})
+        _, body, _ = intel.generation_request(choice, selection)
+        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertFalse(
+            {"max_tokens", "max_completion_tokens", "max_output_tokens"} & body.keys()
+        )
+
+    def test_legacy_gateway_profiles_cannot_reintroduce_openai_caps(self):
         name = "company-alias"
         raw = {
             name: {
@@ -216,7 +284,9 @@ class RequestProfiles(unittest.TestCase):
                     "limit": 16384,
                     "parameter": "max_tokens",
                     "efforts": ["high", "low"],
-                }
+                    "stream_usage": True,
+                },
+                "responses": {"limit": 32768, "efforts": ["medium", "max"]},
             }
         }
         with patch.dict(os.environ, {"COCKPIT_INTELLIGENCE_PROFILES": json.dumps(raw)}):
@@ -225,12 +295,18 @@ class RequestProfiles(unittest.TestCase):
 
         def observe(handler):
             captured.append(json.loads(handler.request_body))
-            streamed(openai_wire())(handler)
+            wire = (
+                sse({"type": "response.completed", "response": responses()})
+                if "input" in captured[-1]
+                else openai_wire()
+            )
+            streamed(wire)(handler)
 
-        for opts, effort, budget in [
-            ({}, "high", 16384),
-            ({"effort": "default"}, None, 16384),
-            ({"effort": "low", "max_tokens": 8192}, "low", 8192),
+        for opts, effort in [
+            ({}, "high"),
+            ({"effort": "default"}, None),
+            ({"effort": "low"}, "low"),
+            ({"protocol": "responses"}, "max"),
         ]:
             with (
                 self.subTest(opts=opts),
@@ -238,15 +314,25 @@ class RequestProfiles(unittest.TestCase):
             ):
                 result = draw(name, **opts)
             self.assertEqual(len(calls), 1)
-            self.assertEqual(captured[-1].get("reasoning_effort"), effort)
-            self.assertEqual(captured[-1]["max_tokens"], budget)
-            self.assertNotIn("max_completion_tokens", captured[-1])
+            request = captured[-1]
+            self.assertFalse(
+                {"max_tokens", "max_completion_tokens", "max_output_tokens"}
+                & request.keys()
+            )
+            if opts.get("protocol") == "responses":
+                self.assertEqual(request["reasoning"], {"effort": effort})
+            else:
+                self.assertEqual(request.get("reasoning_effort"), effort)
+                self.assertEqual(request["stream_options"], {"include_usage": True})
+            self.assertIsNone(result["settings"]["max_tokens"])
             self.assertEqual(result["settings"]["effort"], effort)
         with gateway(observe, name, settings=config) as (calls, issue):
             for rejected in (
-                {"protocol": "responses"},
+                {"protocol": "anthropic"},
                 {"effort": "max"},
                 {"max_tokens": 32768},
+                {"max_completion_tokens": 32768},
+                {"protocol": "responses", "max_output_tokens": 32768},
             ):
                 with self.assertRaises(intel.IntelligenceError):
                     draw(name, **rejected)
@@ -298,6 +384,125 @@ class RequestProfiles(unittest.TestCase):
 
 
 class ResponseAccounting(unittest.TestCase):
+    def test_messages_final_thinking_tokens_in_stream_and_json_even_without_body(self):
+        usage = {
+            "output_tokens": 32768,
+            "output_tokens_details": {"thinking_tokens": 32768},
+        }
+        frames = [
+            {
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "usage": {"input_tokens": 46, "output_tokens": 1},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "hidden-draft"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 120}},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "max_tokens"},
+                "usage": usage,
+            },
+            {"type": "message_stop"},
+        ]
+        for reply in (
+            streamed(b"".join(sse(f) for f in frames)),
+            respond(
+                json.dumps(
+                    {
+                        "stop_reason": "max_tokens",
+                        "content": [{"type": "thinking", "thinking": "hidden-draft"}],
+                        "usage": {"input_tokens": 46, **usage},
+                    }
+                ).encode()
+            ),
+        ):
+            with gateway(reply, FABLE, channel=14, advertised=["anthropic"]) as (
+                calls,
+                _,
+            ):
+                result = draw(FABLE)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                result["usage"],
+                dict(
+                    input_tokens=46,
+                    output_tokens=32768,
+                    reasoning_tokens=32768,
+                    source="response",
+                ),
+            )
+            self.assertEqual(result["source"], "")
+            self.assertIsNone(result["first_text_ms"])
+            self.assertEqual(result["stop_reason"], "max_tokens")
+            self.assertIn("尚未收到正文", result["warning"])
+            self.assertNotIn("hidden-draft", str(result))
+
+    def test_reasoning_usage_preserves_zero_and_rejects_invalid_breakdowns(self):
+        for value, expected in [
+            (0, 0),
+            (110, 110),
+            (None, None),
+            (-1, None),
+            (True, None),
+            ("81", None),
+            (113, None),
+        ]:
+            with self.subTest(value=value):
+                meter = Meter()
+                meter.usage(
+                    {
+                        "output_tokens": 1,
+                        "output_tokens_details": {"thinking_tokens": 0},
+                    },
+                    initial=True,
+                )
+                self.assertIsNone(meter.reasoning_tokens)
+                meter.usage(
+                    {
+                        "output_tokens": 112,
+                        "output_tokens_details": {"thinking_tokens": value},
+                    }
+                )
+                totals = meter.details(ACTOR, FABLE, 1200)["usage"]
+                self.assertEqual(totals["reasoning_tokens"], expected)
+                self.assertEqual(totals["output_tokens"], 112)
+
+    def test_chat_usage_after_finish_uses_completion_details_once(self):
+        usage = {
+            "prompt_tokens": 46,
+            "completion_tokens": 87,
+            "completion_tokens_details": {"reasoning_tokens": 40},
+        }
+        wire = (
+            openai_wire().rsplit(b"data: [DONE]", 1)[0]
+            + sse({"choices": [], "usage": usage})
+            + sse("[DONE]")
+        )
+        with gateway(streamed(wire)) as (calls, _):
+            result = draw()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            result["usage"],
+            dict(
+                input_tokens=46,
+                output_tokens=87,
+                reasoning_tokens=40,
+                source="response",
+            ),
+        )
+
     def test_responses_json_and_sse_agree_about_truncation_and_unknown_status(self):
         for status, reason, expected, preview in [
             ("completed", None, "completed", True),
@@ -370,7 +575,7 @@ class ResponseAccounting(unittest.TestCase):
             self.assertIn({"type": "status", "stage": "thinking"}, events)
             result = events[-1]["result"]
             self.assertNotIn("fixture-never-visible", str(events))
-            self.assertEqual(result["source"].strip(), SVG)
+            self.assertEqual(result["source"], SVG)
             self.assertEqual(result["svg"], SVG)
             self.assertEqual(len(calls), 1)
         # A real compatibility pattern: one blank delta, private reasoning,
@@ -388,7 +593,7 @@ class ResponseAccounting(unittest.TestCase):
                 )
             )
             self.assertNotIn("snapshot", [e["type"] for e in events])
-            self.assertEqual(events[-1]["result"]["source"], "\n" + SVG)
+            self.assertEqual(events[-1]["result"]["source"], SVG)
             self.assertTrue(events[-1]["result"]["complete"])
         mismatch = sse(
             {"type": "response.output_text.delta", "delta": "<svg>unrelated"}

@@ -11,6 +11,13 @@ from new_api_cockpit.openapi import document, serialized_document
 
 
 class APIDocsTest(unittest.TestCase):
+    def test_intelligence_accepts_only_model_protocol_and_effort(self):
+        test = document()["paths"]["/cockpit/api/intelligence/test"]["post"]
+        body = test["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(set(body["properties"]), {"model", "protocol", "effort"})
+        self.assertEqual(body["required"], ["model"])
+        self.assertFalse(body["additionalProperties"])
+
     def test_wecom_schema_has_masked_response_and_write_only_webhook(self):
         spec = document()
         path = spec["paths"]["/cockpit/api/statistics/balance/channel"]
