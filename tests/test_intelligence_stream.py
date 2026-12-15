@@ -468,9 +468,81 @@ class DrawingTransportTest(unittest.TestCase):
 
 
 class DrawingEventsTest(unittest.TestCase):
-    def test_prose_and_fenced_svg_preview_without_changing_source_or_repeating_call(
-        self,
-    ):
+    def test_only_html_reaches_live_source_preview_and_result(self):
+        intro = (
+            "下面是一个完整的 **SVG 鹈鹕骑自行车 2D 动画**，包含：\n"
+            "- 🚲 车轮旋转\n将以下代码保存为 **`pelican.html`**。\n\n```html\n"
+        )
+        document = (
+            '<!DOCTYPE html>\r\n<html lang="zh-CN">\r\n<head>'
+            '<meta charset="UTF-8"><style>body{margin:0}</style></head>\r\n'
+            "<body><!-- </html> --><svg><text>鹈鹕</text></svg>"
+            '<script>const example = "</html> and ```";</script></body></html>'
+        )
+        for ending in ("\n```\n打开文件即可。", "\n保存后打开。", ""):
+            answer = intro + document + ending
+            for width in (1, 17, len(answer)):
+
+                def upstream_events():
+                    for i in range(0, len(answer), width):
+                        yield {"type": "text", "text": answer[i : i + width]}
+                    yield {"type": "terminal", "reason": "stop"}
+                    yield {"type": "finish", "reason": "stop"}
+
+                with (
+                    self.subTest(width=width, ending=ending),
+                    prepared(upstream_events()) as call,
+                ):
+                    events = list(
+                        intel.run_events(ACTOR, "fixture-pat", {"model": "model-a"})
+                    )
+                pieces = [e["text"] for e in events if e["type"] == "text"]
+                self.assertEqual("".join(pieces), document)
+                ready = next(e for e in events if e["type"] == "artifact_ready")
+                self.assertEqual(ready["html"], document)
+                result = events[-1]["result"]
+                self.assertEqual(result["source"], document)
+                self.assertEqual(result["html"], document)
+                self.assertTrue(result["complete"])
+                call.assert_called_once()
+
+    def test_interrupted_html_is_visible_without_prose_or_inner_svg_preview(self):
+        partial = '<html lang="zh"><body>' + SVG + "<script>animate("
+
+        def upstream_events(ending):
+            yield {"type": "text", "text": "以下是源码：\n```html\n<ht"}
+            yield {"type": "text", "text": partial[3:]}
+            for char in ending:
+                yield {"type": "text", "text": char}
+            yield {"type": "finish", "reason": "length"}
+
+        for ending in ("", "\r\n```\n保存后打开。"):
+            with self.subTest(ending=ending), prepared(upstream_events(ending)):
+                events = intel.run_events(ACTOR, "fixture-pat", {"model": "model-a"})
+                first = next(e for e in events if e["type"] == "text")
+                self.assertEqual(first["text"], partial)
+                rest = list(events)
+                self.assertNotIn("text", [e["type"] for e in rest])
+                result = rest[-1]["result"]
+                self.assertEqual(result["source"], partial)
+                self.assertIsNone(result["html"])
+                self.assertIsNone(result["svg"])
+                self.assertFalse(result["complete"])
+
+    def test_no_source_for_prose_without_a_drawing(self):
+        def upstream_events():
+            yield {"type": "text", "text": "请保存为 pelican.html。"}
+            yield {"type": "finish", "reason": "stop"}
+
+        with prepared(upstream_events()):
+            events = list(intel.run_events(ACTOR, "fixture-pat", {"model": "model-a"}))
+        self.assertNotIn("text", [e["type"] for e in events])
+        result = events[-1]["result"]
+        self.assertEqual(result["source"], "")
+        self.assertIsNone(result["html"])
+        self.assertTrue(result["warning"])
+
+    def test_fenced_svg_returns_only_the_original_svg_without_repeating_call(self):
         source = (
             "I’ll create the drawing. Save as `pelican.svg`:\n\n```svg\n"
             + SVG
@@ -485,14 +557,12 @@ class DrawingEventsTest(unittest.TestCase):
         with prepared(upstream_events()) as generation:
             events = list(intel.run_events(ACTOR, "fixture-pat", {"model": "model-a"}))
         result = events[-1]["result"]
-        self.assertEqual(result["source"], source)
+        self.assertEqual(result["source"], SVG)
         self.assertEqual(result["warning"], "")
         self.assertEqual(result["svg"], SVG)
         self.assertIn(SVG, result["html"])
         self.assertNotIn("I’ll create", result["html"])
-        self.assertEqual(
-            "".join(e["text"] for e in events if e["type"] == "text"), source
-        )
+        self.assertEqual("".join(e["text"] for e in events if e["type"] == "text"), SVG)
         generation.assert_called_once()
 
     def test_http_disconnect_closes_generation_and_releases_the_user_lock(self):

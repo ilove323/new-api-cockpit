@@ -2401,9 +2401,8 @@ def document():
             ),
             "limit": {
                 **drawing_int,
-                "description": "该配置允许的最大输出预算，null 表示不下发上限。",
+                "description": "Messages 使用的模型最大输出量。Chat 和 Responses 为 null，不传长度参数。",
             },
-            "parameter": drawing_text,
             "stream_usage": BOOL,
         }
     )
@@ -2429,12 +2428,11 @@ def document():
             "prompt": text(),
             "limits": obj(
                 {
-                    "outputs": array(integer()),
                     "standard": integer(),
                     "deep": integer(),
                     "margin": integer(),
                 },
-                description="可选输出预算及普通、长时、客户端余量秒数。",
+                description="普通生成、长时生成和客户端余量秒数。",
             ),
         }
     )
@@ -2446,7 +2444,7 @@ def document():
                 "max_tokens": drawing_int,
                 "timeout_seconds": integer(),
             },
-            description="本轮发给 New API 的协议、档位、上限及生成期限。null 表示省略参数。",
+            description="本轮协议、思考档位和生成期限。仅 Messages 使用模型最大输出量；null 表示未发送该参数。",
         ),
         "request_id": drawing_text,
         "first_event_ms": drawing_int,
@@ -2470,7 +2468,7 @@ def document():
                     "enum": ["response", "log", None],
                 },
             },
-            description="推理 Token 为明细，不要再加到输出中。未知为 null。",
+            description="推理 Token 包含在输出总量中，兼容 Claude 的 thinking_tokens 和 OpenAI 的 reasoning_tokens。未知为 null。",
         ),
         "cost": obj(
             {
@@ -2524,7 +2522,9 @@ def document():
                             "type": ["string", "null"],
                             "description": "可作为图片预览的完整、带命名空间 SVG 原文；HTML 或无命名空间 SVG 为 null。",
                         },
-                        "source": text(),
+                        "source": text(
+                            "只含 HTML 或独立 SVG 源码，不含文档外的说明和 Markdown 围栏。截断时保留已收到的代码，未找到代码时为空字符串。"
+                        ),
                         "warning": text(),
                     }
                 ),
@@ -2540,11 +2540,6 @@ def document():
                             "default": "auto",
                             "description": "auto 使用该协议配置的最高档，default 不传档位。",
                         },
-                        "max_tokens": integer(
-                            1,
-                            enum=list(drawing_policy.LIMITS),
-                            description="省略则按协议及思考档位自动选择；不能超过该模型的 limit。",
-                        ),
                     },
                     ("model",),
                     additionalProperties=False,
@@ -2554,9 +2549,9 @@ def document():
                 effect="write",
                 description=(
                     f"固定题目：{drawing_policy.PROMPT}。不加系统提示。完整 HTML 在独立沙箱中预览，独立 SVG 按图片兼容展示。"
-                    "除 model 外只接受目录支持的 protocol、effort、max_tokens。只用当前账号的专用测试 KEY（没有时创建），"
+                    "除 model 外只接受目录支持的 protocol、effort。只用当前账号的专用测试 KEY（没有时创建），"
                     "重核模型和分组。管理员固定所选渠道，普通用户走组内正常路由。默认优先最高已知思考档，可能增加费用。"
-                    "普通生成 600 秒，深度或大预算 900 秒。单用户同时一轮，全站两轮，超额不排队。"
+                    "Chat 和 Responses 不传长度参数。Messages 按模型最大输出量请求。普通生成 600 秒，深度生成 900 秒。单用户同时一轮，全站两轮，超额不排队。"
                     "Accept: text/event-stream 接收 status、text、heartbeat、artifact_ready、result 或 error。"
                     "artifact_ready 可先预览，仍须等最终事件。complete 为服务端检查结果，不保证浏览器渲染或绘图质量。"
                     "已截断时也可能提供只读 SVG，查看 stop_reason 和 warning。费用仅在 cost.status=confirmed 时有值。"

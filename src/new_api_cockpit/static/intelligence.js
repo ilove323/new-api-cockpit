@@ -107,13 +107,13 @@
     }
   }
   const names={openai:'Chat Completions',responses:'Responses',anthropic:'Messages'};
-  const protocol=$('intelligence-protocol'),effort=$('intelligence-effort'),budget=$('intelligence-budget');
+  const protocol=$('intelligence-protocol'),effort=$('intelligence-effort');
   const stop=$('intelligence-stop'),start=$('intelligence-start');
   const price=window.CockpitReportCurrency?.create();
   const number=n=>Number.isFinite(n)?n.toLocaleString('zh-CN'):'—';
   const seconds=n=>Number.isFinite(n)?(n/1000).toFixed(2)+' 秒':'—';
   const syncCurrency=price?.bind('drawing',renderPrice);
-  let limits={standard:600,deep:900,outputs:[8192,16384,32768,65536],margin:94};
+  let limits={standard:600,deep:900,margin:94};
   let currentModel='',pendingText=[],flushTimer=null,sourceNode=null;
   function modelRow(){return models.find(row=>row.model===$('intelligence-model').value);}
   function chosen(){
@@ -132,18 +132,10 @@
   function timeLimit(){
     const opts=chosen();
     const level=effort.value==='auto'?opts.efforts?.at(-1):effort.value;
-    return ['max','xhigh','high'].includes(level)||Number(budget.value)>16384?limits.deep:limits.standard;
+    return ['max','xhigh','high'].includes(level)?limits.deep:limits.standard;
   }
   function timeHint(){
     $('intelligence-deadline').textContent=modelRow()?'单次生成最长 '+Math.ceil(timeLimit()/60)+' 分钟。':'';
-  }
-  function tokenOptions(keep){
-    const cap=chosen().limit;
-    const depth=effort.value==='auto'?chosen().efforts?.at(-1):effort.value;
-    const count=cap?Math.min(cap,['max','xhigh','high'].includes(depth)?32768:16384):null;
-    fill(budget,[['auto',count?'自动 · '+number(count):'上游默认'],
-      ...limits.outputs.filter(n=>n<=cap).map(n=>[String(n),number(n)])],keep);
-    timeHint();
   }
   function protocolOptions(keep){
     const levels=chosen().efforts||[];
@@ -152,7 +144,7 @@
       ...(levels.length?[['default','模型默认']]:[]),
       ...levels.slice(0,-1).reverse().map(e=>[e,e]),
     ],keep);
-    tokenOptions(keep);
+    timeHint();
   }
   function select(){
     const row=modelRow(),keep=currentModel===row?.model;
@@ -188,14 +180,13 @@
     $('intelligence-speed').textContent=Number.isFinite(data.tokens_per_second)?number(data.tokens_per_second)+' tok/s':'—';
     $('intelligence-currency').hidden=cost.status!=='confirmed'||!price;
     if(price){price.configure(cost.currency_display);syncCurrency();}renderPrice();
-    const params=[names[settings.endpoint||data.endpoint],settings.effort?'请求档位 '+settings.effort:'模型默认',
-      settings.max_tokens?'上限 '+number(settings.max_tokens)+' Token':'上游默认上限'];
+    const params=[names[settings.endpoint||data.endpoint],settings.effort?'请求档位 '+settings.effort:'模型默认'];
     if(cost.reported_effort&&cost.reported_effort!==settings.effort)params.push('网关记录 '+cost.reported_effort);
-    if(data.stop_reason)params.push(data.stop_reason);
     $('intelligence-params').textContent=params.filter(Boolean).join(' · ');
     const log=$('intelligence-log');log.replaceChildren();
     for(const [k,value] of [
       ['请求 ID',data.request_id],['渠道 ID',cost.channel_id??data.channel_id],
+      ['Messages 最大输出',settings.max_tokens?number(settings.max_tokens)+' Token':null],
       ['用量来源',usage.source==='log'?'New API 消费日志':usage.source==='response'?'模型响应':'未返回'],
       ['首个有效事件',seconds(data.first_event_ms)],['正文结束',seconds(data.last_text_ms)],
       ['生成用时',seconds(data.generation_ms)],['含收尾用时',seconds(data.elapsed_ms)],
@@ -281,8 +272,7 @@
   $('intelligence-search').addEventListener('input',options);
   $('intelligence-model').addEventListener('change',select);
   protocol.addEventListener('change',()=>protocolOptions(false));
-  effort.addEventListener('change',()=>tokenOptions(true));
-  budget.addEventListener('change',timeHint);
+  effort.addEventListener('change',timeHint);
   stop.addEventListener('click',()=>{
     if(!busy||stop.disabled)return;
     stop.disabled=true;
@@ -293,7 +283,6 @@
     const model=modelRow().model,body={model};
     if(protocol.value!=='auto')body.protocol=protocol.value;
     if(effort.value!=='auto')body.effort=effort.value;
-    if(budget.value!=='auto')body.max_tokens=Number(budget.value);
     busy=true;clear();select();stop.disabled=false;
     $('intelligence-model').disabled=true;$('intelligence-search').disabled=true;
     const current=ticket;controller=new AbortController();

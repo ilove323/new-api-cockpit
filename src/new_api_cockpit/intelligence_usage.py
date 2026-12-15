@@ -15,6 +15,22 @@ def count(value):
     return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
 
 
+def _reasoning_count(data):
+    """One cumulative breakdown, never an extra charge or a text estimate."""
+    if isinstance(data, dict):
+        for details in (
+            data.get("output_tokens_details"),
+            data.get("completion_tokens_details"),
+            data,
+        ):
+            if isinstance(details, dict):
+                for name in ("thinking_tokens", "reasoning_tokens"):
+                    value = count(details.get(name))
+                    if value is not None:
+                        return value
+    return None
+
+
 def _details(raw):
     if isinstance(raw, str) and len(raw) <= 65536:
         try:
@@ -95,15 +111,12 @@ class Meter:
             out = None
         if out is not None:
             self.output_tokens = out
-        for key in ("output_tokens_details", "completion_tokens_details"):
-            details = data.get(key)
-            if (
-                isinstance(details, dict)
-                and count(details.get("reasoning_tokens")) is not None
-            ):
-                self.reasoning_tokens = details["reasoning_tokens"]
-        if count(data.get("reasoning_tokens")) is not None:
-            self.reasoning_tokens = data["reasoning_tokens"]
+        # Messages reports thinking_tokens on the final message_delta. Ignore
+        # placeholders in message_start and keep a real zero distinct from null.
+        if not initial:
+            reasoning = _reasoning_count(data)
+            if reasoning is not None:
+                self.reasoning_tokens = reasoning
         if inp is not None or out is not None:
             self.usage_source = "response"
 
@@ -133,6 +146,10 @@ class Meter:
                     self.usage_source = "log"
                 site, settings = currency_display.read_site(conn)
                 other = _details(row["other"])
+                if self.reasoning_tokens is None:
+                    self.reasoning_tokens = _reasoning_count(other.get("usage"))
+                if self.reasoning_tokens is None:
+                    self.reasoning_tokens = _reasoning_count(other)
                 stream = other.get("stream_status")
                 effort = other.get("reasoning_effort")
                 result = {
@@ -152,6 +169,13 @@ class Meter:
 
     def details(self, identity, model, elapsed):
         cost = self._charge(identity, model)
+        reasoning = self.reasoning_tokens
+        if (
+            self.output_tokens is not None
+            and reasoning is not None
+            and reasoning > self.output_tokens
+        ):
+            reasoning = None
         duration = self.finished_ms if self.finished_ms is not None else elapsed
         speed = None
         if self.output_tokens is not None and duration > 0:
@@ -161,7 +185,7 @@ class Meter:
             usage=dict(
                 input_tokens=self.input_tokens,
                 output_tokens=self.output_tokens,
-                reasoning_tokens=self.reasoning_tokens,
+                reasoning_tokens=reasoning,
                 source=self.usage_source,
             ),
             cost=cost,

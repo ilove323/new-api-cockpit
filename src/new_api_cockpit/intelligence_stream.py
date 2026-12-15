@@ -64,7 +64,7 @@ def upstream_failure(payload, status=None):
         ):
             code, hint = (
                 "OUTPUT_PARAMETER",
-                "上游拒绝了输出上限参数，请调低上限或检查协议。",
+                "上游拒绝了输出长度参数，请检查模型和渠道配置。",
             )
         elif re.search(r"thinking|reasoning|effort", message) or error.get("param") in (
             "thinking",
@@ -93,9 +93,9 @@ def upstream_failure(payload, status=None):
 
 NORMAL = {"stop", "end_turn", "stop_sequence", "completed"}
 WARNINGS = {
-    "length": "模型达到 New API 或上游的输出上限",
-    "max_tokens": "模型达到 New API 或上游的输出上限",
-    "max_output_tokens": "模型达到 New API 或上游的输出上限",
+    "length": "已达到本次输出上限，正文被截断",
+    "max_tokens": "已达到本次输出上限，正文被截断",
+    "max_output_tokens": "已达到本次输出上限，正文被截断",
     "model_context_window_exceeded": "模型达到上下文窗口上限",
     "content_filter": "输出被上游内容规则拦截",
     "refusal": "模型拒绝了本次生成",

@@ -25,7 +25,6 @@ NON_TEXT = re.compile(
     re.I,
 )
 LEVELS = ("low", "medium", "high", "xhigh", "max")
-LIMITS = (8192, 16384, 32768, 65536)
 PREPARE_SECONDS = 45
 STANDARD_SECONDS = 600
 DEEP_SECONDS = 900
@@ -72,11 +71,10 @@ class GenerationTimeout(GenerationError):
     code = "GENERATION_TIMEOUT"
 
 
-def _profile(efforts=(), limit=None, parameter=None, stream_usage=False):
+def _profile(efforts=(), limit=None, *, stream_usage=False):
     return dict(
         efforts=list(efforts),
         limit=limit,
-        parameter=parameter,
         stream_usage=stream_usage,
     )
 
@@ -115,10 +113,10 @@ def overrides():
                     x not in LEVELS for x in efforts
                 ):
                     raise ValueError
-                if limit is not None and (
-                    type(limit) is not int or not 1 <= limit <= LIMITS[-1]
-                ):
+                if limit is not None and (type(limit) is not int or limit <= 0):
                     raise ValueError
+                # Older sites may still configure a Chat parameter/limit or a
+                # Responses limit. Accept those settings but never forward them.
                 if param is not None and (
                     protocol != "openai"
                     or param not in ("max_tokens", "max_completion_tokens")
@@ -128,10 +126,16 @@ def overrides():
                     stream_usage and protocol != "openai"
                 ):
                     raise ValueError
-                if protocol == "openai" and limit and not param:
-                    raise ValueError
+                if protocol == "anthropic":
+                    maximum = _builtin(name, protocol)["limit"]
+                    if maximum is not None:
+                        limit = min(maximum, limit) if limit else maximum
+                else:
+                    limit = None
                 out[name][protocol] = _profile(
-                    [x for x in LEVELS if x in efforts], limit, param, stream_usage
+                    [x for x in LEVELS if x in efforts],
+                    limit,
+                    stream_usage=stream_usage,
                 )
         return out
     except (ValueError, TypeError, RecursionError):
@@ -145,15 +149,21 @@ def _builtin(model, protocol):
     # or set a second, conflicting effort on a gateway's suffixed model.
     name = re.sub(r"-(?:20\d\d-\d\d-\d\d|20\d{6})$", "", model)
     if protocol == "anthropic":
+        # Synchronous Messages (including streaming), not the Batches beta.
+        # https://platform.claude.com/docs/en/build-with-claude/thinking#output-limits
         if re.fullmatch(
             r"claude-(?:(?:fable|mythos)-5(?:-[12])?|mythos-preview|(?:sonnet|opus)-5(?:-5)?|haiku-5-5|opus-4-[78])",
             name,
         ):
-            return _profile(LEVELS, 65536)
+            return _profile(LEVELS, 128_000)
         if name in ("claude-opus-4-6", "claude-sonnet-4-6"):
-            return _profile((*LEVELS[:3], "max"), 65536)
+            return _profile((*LEVELS[:3], "max"), 128_000)
         if name == "claude-opus-4-5":
-            return _profile(LEVELS[:3], 65536)
+            return _profile(LEVELS[:3], 64_000)
+        if name in ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4"):
+            return _profile(limit=64_000)
+        if name in ("claude-opus-4", "claude-opus-4-1"):
+            return _profile(limit=32_000)
         return _profile()
     if re.fullmatch(
         r"gpt-(?:5\.6(?:-sol|-terra|-luna)?|6-(?:astra|sol|luna)|6\.1-(?:terra|sol)|6\.2-(?:astra|sol)|6\.3-astra)",
@@ -171,15 +181,10 @@ def _builtin(model, protocol):
         levels = (
             LEVELS[:4] if name in ("gemini-4-hydrogen", "gemini-4-neon") else LEVELS[:3]
         )
-        return _profile(levels, 32768, "max_tokens")
+        return _profile(levels)
     else:
         return _profile()
-    return _profile(
-        levels,
-        65536,
-        "max_completion_tokens" if protocol == "openai" else None,
-        protocol == "openai",
-    )
+    return _profile(levels, stream_usage=protocol == "openai")
 
 
 def capabilities(model, channel_type, advertised, settings):
@@ -208,13 +213,8 @@ def capabilities(model, channel_type, advertised, settings):
 
 
 def validate(body):
-    if not isinstance(body, dict) or set(body) - {
-        "model",
-        "protocol",
-        "effort",
-        "max_tokens",
-    }:
-        raise IntelligenceError("仅允许选择模型、协议、思考等级和输出上限。")
+    if not isinstance(body, dict) or set(body) - {"model", "protocol", "effort"}:
+        raise IntelligenceError("仅允许选择模型、协议和思考等级。")
     model = body.get("model")
     if (
         not isinstance(model, str)
@@ -228,10 +228,6 @@ def validate(body):
         "effort", "auto"
     ) not in ("auto", "default", *LEVELS):
         raise IntelligenceError("调用协议或思考等级无效。")
-    if "max_tokens" in body and (
-        type(body["max_tokens"]) is not int or body["max_tokens"] not in LIMITS
-    ):
-        raise IntelligenceError("请选择有效的输出上限。")
     return model
 
 
@@ -253,19 +249,12 @@ def select(choice, body):
         effort = None
     elif effort not in policy["efforts"]:
         raise IntelligenceError("该模型当前不支持所选思考等级。")
-    deep = effort in ("high", "xhigh", "max")
-    cap = policy["limit"]
-    budget = body.get("max_tokens")
-    if budget is not None and (cap is None or budget > cap):
-        raise IntelligenceError("所选输出上限未获当前模型支持。")
-    if budget is None and cap:
-        budget = min(cap, 32768 if deep else 16384)
     return dict(
         endpoint=protocol,
         effort=effort,
-        max_tokens=budget,
+        max_tokens=policy["limit"] if protocol == "anthropic" else None,
         timeout_seconds=DEEP_SECONDS
-        if deep or (budget or 0) > 16384
+        if effort in ("high", "xhigh", "max")
         else STANDARD_SECONDS,
     )
 
@@ -279,28 +268,23 @@ def generation_request(choice, selected=None):
     profile = choice.get("protocols", {}).get(protocol) or _builtin(model, protocol)
     payload = dict(model=model, stream=True)
     effort = settings["effort"]
-    budget = settings["max_tokens"]
     headers = {}
     messages = [{"role": "user", "content": PROMPT}]
     if protocol == "responses":
         payload.update(input=messages, store=False)
-        if budget:
-            payload["max_output_tokens"] = budget
         if effort:
             payload["reasoning"] = {"effort": effort}
     elif protocol == "anthropic":
         payload.update(messages=messages)
         headers["anthropic-version"] = "2023-06-01"
-        if budget:
-            payload["max_tokens"] = budget
+        if settings["max_tokens"] is not None:
+            payload["max_tokens"] = settings["max_tokens"]
         if effort:
             payload["output_config"] = {"effort": effort}
             if re.fullmatch(r"claude-(opus|sonnet)-4-[678](?:-\d{8})?", model):
                 payload["thinking"] = {"type": "adaptive"}
     else:
         payload.update(messages=messages)
-        if budget:
-            payload[profile["parameter"]] = budget
         if effort:
             payload["reasoning_effort"] = effort
         if profile["stream_usage"]:
