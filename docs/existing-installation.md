@@ -108,7 +108,9 @@ include /etc/nginx/cockpit-locations.inc;
 # 保持原有 location / 及 WebSocket 代理。
 ```
 
-`nginx.conf.example` 只接管 `/cockpit` 路由。原站 New API 的 `location /`、单列的 `/v1/` 等也应继承上面的 `proxy_buffering off;`，若已单独设置为 `on` 则在原处改为 `off`。请求缓冲单独控制，关闭响应缓冲无需关闭请求缓冲。共享 Nginx 只调整对应的网关站点。
+`nginx.conf.example` 在当前网关的 `server` 统一开启 [gzip 响应压缩](deployment.md#7-nginx-入口与换证)，包括 JSON 和 SSE；只新增 `/cockpit` 路由。若同一 `server` 已有 `gzip` 或 `gzip_*` 指令，先合并为一份再引入，避免重复定义。共享 Nginx 不需要改其他站点。
+
+原站 New API 的 `location /`、单列的 `/v1/` 等也应继承全站压缩和 `proxy_buffering off;`。检查旧路由中是否还留有 `gzip off;` 或 `proxy_buffering on;`。请求缓冲单独控制，关闭响应缓冲无需关闭请求缓冲。
 
 **已有容器 Nginx**：使用共享网络的服务名，而非容器内部的 `127.0.0.1`。去掉独立 `cockpit.yml` 的三个回环端口映射，将入口网络与 nginx 共享；把示例中 `127.0.0.1:8091/8092/8093` 分别替换为该网络上的 `cockpit:8091/8092/8093`。使用支持动态解析的 upstream 或在替换应用容器后重载代理。
 

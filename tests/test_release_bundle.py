@@ -84,7 +84,7 @@ class ReleaseBundleTest(unittest.TestCase):
             cockpit = tar.extractfile("install/cockpit.yml").read().decode()
             self.assertIn("ghcr.io/ilove323/new-api-cockpit:9.8.7@" + DIGEST, cockpit)
 
-    def test_packaged_proxies_stream_responses_and_buffer_uploads(self):
+    def test_packaged_proxies_buffer_uploads_and_stream_compressed_responses(self):
         archive, _ = self.build()
         with tarfile.open(archive) as tar:
             ctl = tar.extractfile("install/ctl").read().decode()
@@ -105,6 +105,27 @@ class ReleaseBundleTest(unittest.TestCase):
         check(defaults)
         self.assertIn("proxy_pass http://gateway;", servers)
         self.assertNotRegex(servers, r"\bproxy_buffering\s+on\s*;")
+
+        # The same gzip policy must cover the whole gateway, not only /v1/.
+        # External installs include the example directly inside their server.
+        def gzip_policy(config):
+            return re.findall(r"(?m)^[ \t]*(gzip\w*)\s+([^;]+);", config)
+
+        policy = gzip_policy(defaults)
+        self.assertEqual(gzip_policy(nginx), policy)
+        self.assertEqual(gzip_policy(external.partition("location ")[0]), policy)
+        self.assertEqual(gzip_policy(external), policy)
+        settings = dict(policy)
+        self.assertEqual(len(settings), len(policy))
+        self.assertEqual(settings["gzip"], "on")
+        self.assertEqual(settings["gzip_vary"], "on")
+        self.assertEqual(settings["gzip_comp_level"], "1")
+        self.assertEqual(settings["gzip_min_length"], "256")
+        self.assertEqual(settings["gzip_proxied"], "any")
+        self.assertTrue(
+            {"application/json", "text/event-stream"}
+            <= set(settings["gzip_types"].split())
+        )
 
         # An external server may have the opposite defaults. Every generated
         # proxy location must work without inheriting the host's values.
