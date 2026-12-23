@@ -217,6 +217,8 @@ install -m 600 "$KIT/cockpit.yml" ./cockpit.yml
 ./ctl check
 ```
 
+只更新 Cockpit 不会覆盖现有 Nginx 配置。升级时按[代理缓冲标准](deployment.md#7-nginx-入口与换证)核对模型接口和 Cockpit 路由：响应缓冲关闭，请求缓冲默认开启。若需修改，保留原端口、域名、证书和定制路由，改后执行 `./ctl nginx-test && ./ctl nginx-reload`。使用[外部 Nginx](existing-installation.md#4-配合-nginx) 时在原站检查和重载。
+
 独立接入实例要保留 `cockpit.yml` 中的外部网络、项目名和端口，不能用全量模板直接覆盖。只更新官方 New API 时，另按其发行说明和兼容范围评估网关迁移；不要顺带更新 PostgreSQL 或 Redis，尤其不能直接切换 PostgreSQL 大版本。
 
 ## 备份与恢复

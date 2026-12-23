@@ -41,6 +41,7 @@ def existing_routes(routes):
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Forwarded "";
     proxy_set_header Connection "";
+    proxy_request_buffering on;
     proxy_buffering off;
     proxy_next_upstream off;"""
     for name, port in (("web", 8091), ("image", 8092), ("chat", 8093)):
@@ -48,7 +49,12 @@ def existing_routes(routes):
             f"proxy_pass http://{name};",
             f"proxy_pass http://127.0.0.1:{port};" + headers,
         )
-    return "# Include inside the existing gateway server block.\n" + routes
+    return (
+        "# Include inside the existing gateway server block. Only /cockpit is defined here.\n"
+        "# For the existing New API proxy (including /v1/), set in server or location:\n"
+        "#   proxy_buffering off;\n"
+        "#   proxy_request_buffering on;\n" + routes
+    )
 
 
 def render(root, tag, *, digest=None, local_image=None):

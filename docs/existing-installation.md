@@ -101,11 +101,14 @@ proxy_send_timeout 300s;
 proxy_read_timeout 1800s;
 proxy_http_version 1.1;
 proxy_buffering off;
+proxy_request_buffering on;
 proxy_cache off;
 proxy_next_upstream off;
 include /etc/nginx/cockpit-locations.inc;
 # 保持原有 location / 及 WebSocket 代理。
 ```
+
+`nginx.conf.example` 只接管 `/cockpit` 路由。原站 New API 的 `location /`、单列的 `/v1/` 等也应继承上面的 `proxy_buffering off;`，若已单独设置为 `on` 则在原处改为 `off`。请求缓冲单独控制，关闭响应缓冲无需关闭请求缓冲。共享 Nginx 只调整对应的网关站点。
 
 **已有容器 Nginx**：使用共享网络的服务名，而非容器内部的 `127.0.0.1`。去掉独立 `cockpit.yml` 的三个回环端口映射，将入口网络与 nginx 共享；把示例中 `127.0.0.1:8091/8092/8093` 分别替换为该网络上的 `cockpit:8091/8092/8093`。使用支持动态解析的 upstream 或在替换应用容器后重载代理。
 

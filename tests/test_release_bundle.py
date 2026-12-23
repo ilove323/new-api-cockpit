@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -82,6 +83,35 @@ class ReleaseBundleTest(unittest.TestCase):
                     subprocess.run(["bash", "-n"], input=data, check=True)
             cockpit = tar.extractfile("install/cockpit.yml").read().decode()
             self.assertIn("ghcr.io/ilove323/new-api-cockpit:9.8.7@" + DIGEST, cockpit)
+
+    def test_packaged_proxies_stream_responses_and_buffer_uploads(self):
+        archive, _ = self.build()
+        with tarfile.open(archive) as tar:
+            ctl = tar.extractfile("install/ctl").read().decode()
+            external = tar.extractfile("install/nginx.conf.example").read().decode()
+
+        def check(block):
+            for directive, expected in (
+                ("proxy_buffering", "off"),
+                ("proxy_request_buffering", "on"),
+            ):
+                values = re.findall(rf"(?m)^\s*{directive}\s+(\w+)\s*;", block)
+                self.assertEqual(values, [expected], directive)
+
+        # Full and base-only installs share the http defaults. Do not let a
+        # child location turn buffering back on for /v1/ or Cockpit streams.
+        nginx = ctl.split("<<'NGINX_TEMPLATE'\n", 1)[1].split("\nNGINX_TEMPLATE", 1)[0]
+        defaults, _, servers = nginx.partition("server {")
+        check(defaults)
+        self.assertIn("proxy_pass http://gateway;", servers)
+        self.assertNotRegex(servers, r"\bproxy_buffering\s+on\s*;")
+
+        # An external server may have the opposite defaults. Every generated
+        # proxy location must work without inheriting the host's values.
+        locations = [part for part in external.split("}") if "proxy_pass " in part]
+        self.assertTrue(locations)
+        for location in locations:
+            check(location)
 
     def test_same_inputs_reproduce_and_refuse_overwrite(self):
         first, _ = self.build()
