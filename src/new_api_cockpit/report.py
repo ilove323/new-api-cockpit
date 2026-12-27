@@ -320,8 +320,10 @@ def expand_historical_rows(source, details, prices_by_snapshot):
             info["rule_multiplier"],
             info["rule_summary"],
             info["pricing_rule"],
-            info["price_condition"],
-            info["historical_tier"],
+            # A ratio record and an expression snapshot can identify the
+            # same current tariff. Only unmatched tiers need separate labels.
+            None if match else info["price_condition"],
+            None if match else info["historical_tier"],
         )
         if info["billing_unit"] in ("request", "image", "task", "dynamic"):
             tier_name = info["historical_tier"] or "-"
@@ -329,11 +331,18 @@ def expand_historical_rows(source, details, prices_by_snapshot):
             grouped[key] = {
                 "tier_name": tier_name,
                 "prices": display,
-                "billing": info,
+                "billing": dict(info),
                 "matched": bool(match),
                 "ratio": ratio,
                 "buckets": [],
             }
+        elif match:
+            # Only attribute a historical condition or tier to the whole row
+            # if every contributing snapshot reported the same value.
+            billing = grouped[key]["billing"]
+            for field, empty in (("price_condition", None), ("historical_tier", "")):
+                if billing[field] != info[field]:
+                    billing[field] = empty
         grouped[key]["buckets"].append(bucket)
 
     order = {tier["name"]: i for i, tier in enumerate(candidates)}

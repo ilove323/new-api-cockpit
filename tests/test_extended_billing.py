@@ -80,6 +80,33 @@ class ExtendedBilling(unittest.TestCase):
         self.assertEqual(book["表达式价格"]["H5"].value, "已拆分")
         self.assertEqual(row["write_12h_price"], 20)
 
+    def test_equivalent_ratio_and_expression_group_without_borrowing_labels(self):
+        expr = 'len <= 200 ? tier("a",p*2+c*10+cr*0.2+cc*2.5) : tier("b",p*4+c*20)'
+        direct = log(expr, "a", cache_tokens=3, cache_write_tokens=2)
+        legacy = dict(
+            direct,
+            id=2,
+            other=json.dumps(
+                dict(
+                    model_price=-1,
+                    model_ratio=1,
+                    completion_ratio=5,
+                    cache_ratio=0.1,
+                    group_ratio=2,
+                    cache_creation_ratio_5m=1.25,
+                    cache_tokens=3,
+                    cache_write_tokens=2,
+                )
+            ),
+        )
+        (row,) = rows([direct, legacy], expr)
+        self.assertEqual(
+            (row["tier_name"], row["request_count"], row["amount"]), ("a", 2, D("0.04"))
+        )
+        self.assertEqual(row["historical_tier"], "")
+        self.assertIsNone(row["price_condition"])
+        self.assertEqual(row["cost_formula"]["calculated"], D("0.0015824"))
+
     def test_changed_long_price_splits_and_preserves_quota(self):
         current = 'tier("base",p*1+c*2+cc*3+cc1h*6)'
         old = current.replace("cc1h*6", "cc1h*7")
