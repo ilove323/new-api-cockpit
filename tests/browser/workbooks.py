@@ -36,9 +36,15 @@ def verify(folder):
             assert [c.value for c in detail[2][start:]] == [
                 "普通缓存写入 Token",
                 "计费单位",
+                "计费方式",
                 "单价说明",
             ]
-            assert [c.value for c in detail[3][start:]] == [0, "Token", "已拆分"]
+            assert [c.value for c in detail[3][start:]] == [
+                0,
+                "Token",
+                "倍率计费",
+                "已拆分",
+            ]
             assert ("整个账本区间" if filename == "ledger" else "筛选明细") in detail[
                 "C1"
             ].value

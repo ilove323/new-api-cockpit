@@ -40,6 +40,7 @@ try {
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '906.25');
   await page.locator('[data-detail-currency="USD"]').click();
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '125');
+  assert.equal(await page.locator('#rows [data-column=billing_method]').first().innerText(), '倍率计费');
   const cost = page.locator('#rows [data-column=amount]').first();
   await cost.focus();
   const formula = page.locator('#money-tooltip');

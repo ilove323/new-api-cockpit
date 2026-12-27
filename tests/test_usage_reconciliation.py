@@ -434,7 +434,13 @@ class ReconcileTest(unittest.TestCase):
         full = workbook("&export_scope=ledger")
         self.assertEqual(
             [c.value for c in full.active[2][15:]],
-            ["消费金额（元）", "普通缓存写入 Token", "计费单位", "单价说明"],
+            [
+                "消费金额（元）",
+                "普通缓存写入 Token",
+                "计费单位",
+                "计费方式",
+                "单价说明",
+            ],
         )
         exported = list(full.active.rows)[2:-1]
         valid = [r for r in exported if r[16].value is not None]
@@ -620,13 +626,24 @@ class ReconcileTest(unittest.TestCase):
             priced = [
                 r for r in rows if r["model_name"] == "model" and r["token_id"] == 7
             ]
-            self.assertEqual(
-                [(r["tier_name"], r["request_count"], r["amount"]) for r in priced],
-                [("a", 2, 2), ("b", 1, 1)],
+            self.assertCountEqual(
+                [
+                    (
+                        r["billing_method"],
+                        r["tier_name"],
+                        r["request_count"],
+                        r["amount"],
+                        r["write_price"],
+                    )
+                    for r in priced
+                ],
+                [
+                    ("ratio", "a", 1, 1, Decimal("2.5")),
+                    ("expression", "a", 1, 1, Decimal("2.5")),
+                    ("expression", "b", 1, 1, Decimal(5)),
+                ],
             )
-            self.assertEqual(
-                [r["write_price"] for r in priced], [Decimal("2.5"), Decimal(5)]
-            )
+            self.assertEqual(report.totals(priced)["amount"], 3)
             self.assertEqual({r["model_name"] for r in rows}, {"model", None, ""})
             self.assertEqual(report.totals(rows)["request_count"], 5 + int(fallback))
             for ident in (None, 0):

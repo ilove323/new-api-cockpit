@@ -316,14 +316,13 @@ def expand_historical_rows(source, details, prices_by_snapshot):
         key = (
             *key,
             ratio,
+            info["billing_method"],
             info["billing_unit"],
             info["rule_multiplier"],
             info["rule_summary"],
             info["pricing_rule"],
-            # A ratio record and an expression snapshot can identify the
-            # same current tariff. Only unmatched tiers need separate labels.
-            None if match else info["price_condition"],
-            None if match else info["historical_tier"],
+            info["price_condition"],
+            info["historical_tier"],
         )
         if info["billing_unit"] in ("request", "image", "task", "dynamic"):
             tier_name = info["historical_tier"] or "-"
@@ -331,18 +330,11 @@ def expand_historical_rows(source, details, prices_by_snapshot):
             grouped[key] = {
                 "tier_name": tier_name,
                 "prices": display,
-                "billing": dict(info),
+                "billing": info,
                 "matched": bool(match),
                 "ratio": ratio,
                 "buckets": [],
             }
-        elif match:
-            # Only attribute a historical condition or tier to the whole row
-            # if every contributing snapshot reported the same value.
-            billing = grouped[key]["billing"]
-            for field, empty in (("price_condition", None), ("historical_tier", "")):
-                if billing[field] != info[field]:
-                    billing[field] = empty
         grouped[key]["buckets"].append(bucket)
 
     order = {tier["name"]: i for i, tier in enumerate(candidates)}
@@ -944,6 +936,7 @@ def _extra_headers(rows):
                 result[price] = label + "价格（元/M）"
     for key, label in (
         ("billing_unit", "计费单位"),
+        ("billing_method", "计费方式"),
         ("fixed_price", "固定价格（元/次或张）"),
         ("image_count", "计费图片数"),
         ("task_plugin", "任务插件"),
@@ -995,6 +988,12 @@ def export_excel(
         value = row.get(field)
         if field in ("task_counts", "task_rates"):
             return _rate_text(value)
+        if field == "billing_method":
+            return {
+                "ratio": "倍率计费",
+                "expression": "表达式计费",
+                "fixed": "按次计费",
+            }.get(value)
         if field == "billing_unit":
             return UNITS.get(value)
         if (

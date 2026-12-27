@@ -388,6 +388,7 @@ SCHEMAS = {
             **REPORT_PRICES,
             **{key: NULL_COUNT for key in EXTRA_COUNTS},
             "fixed_price": NULL_REPORT_MONEY,
+            "billing_method": choice("ratio", "expression", "fixed", "unknown"),
             "billing_unit": choice(
                 "token", "image", "request", "task", "dynamic", "unknown"
             ),

@@ -11,7 +11,8 @@ let ranking = 'model_amount';
 const baseTokenFields = ['total_tokens','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'];
 const optionalCounts = ['write_short_tokens', 'write_1h_tokens', 'write_12h_tokens', 'image_input_tokens', 'image_cache_tokens', 'image_output_tokens', 'audio_input_tokens', 'audio_output_tokens', 'image_count'];
 const tokenFields = [...baseTokenFields,...optionalCounts];
-const tariffNotes = ['billing_unit', 'rule_multiplier', 'pricing_status', 'historical_tier', 'task_plugin'];
+const tariffNotes = ['billing_method', 'billing_unit', 'rule_multiplier', 'pricing_status', 'historical_tier', 'task_plugin'];
+const methodLabels = {ratio:'倍率计费',expression:'表达式计费',fixed:'按次计费'};
 const billingLabels = {token:'Token',image:'按张',request:'按次',task:'任务',dynamic:'动态计价'};
 const optionalPrices = ['write_1h_price', 'write_12h_price', 'image_input_price', 'image_cache_price', 'image_output_price', 'audio_input_price', 'audio_output_price', 'fixed_price'];
 const priceFields = ['input_price','output_price','cache_price','write_price',...optionalPrices];
@@ -296,7 +297,7 @@ function showDetailPage(index){
       if(priceFields.includes(key)){
         moneyCell(tr,key,r[key],'price-breakdown');
       }else if(tariffNotes.includes(key)){
-        const value=key==='billing_unit'?billingLabels[r[key]]:r[key];
+        const value=key==='billing_method'?methodLabels[r[key]]:key==='billing_unit'?billingLabels[r[key]]:r[key];
         cell(tr,value??'—','',key);
       }else if(key==='amount'){
         bindMoneyTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));

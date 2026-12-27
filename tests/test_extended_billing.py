@@ -80,7 +80,7 @@ class ExtendedBilling(unittest.TestCase):
         self.assertEqual(book["表达式价格"]["H5"].value, "已拆分")
         self.assertEqual(row["write_12h_price"], 20)
 
-    def test_equivalent_ratio_and_expression_group_without_borrowing_labels(self):
+    def test_equivalent_ratio_and_expression_stay_separate(self):
         expr = 'len <= 200 ? tier("a",p*2+c*10+cr*0.2+cc*2.5) : tier("b",p*4+c*20)'
         direct = log(expr, "a", cache_tokens=3, cache_write_tokens=2)
         legacy = dict(
@@ -99,13 +99,29 @@ class ExtendedBilling(unittest.TestCase):
                 )
             ),
         )
-        (row,) = rows([direct, legacy], expr)
-        self.assertEqual(
-            (row["tier_name"], row["request_count"], row["amount"]), ("a", 2, D("0.04"))
-        )
-        self.assertEqual(row["historical_tier"], "")
-        self.assertIsNone(row["price_condition"])
-        self.assertEqual(row["cost_formula"]["calculated"], D("0.0015824"))
+        for expression, name in [(expr, "a"), ("p*2+c*10+cr*0.2+cc*2.5", "")]:
+            direct = log(expression, name, cache_tokens=3, cache_write_tokens=2)
+            result = rows([direct, legacy, dict(legacy, id=3)], expression)
+            self.assertEqual(len(result), 2)
+            split = {r["billing_method"]: r for r in result}
+            self.assertEqual(split["ratio"]["request_count"], 2)
+            self.assertEqual(split["expression"]["request_count"], 1)
+            self.assertEqual(split["expression"]["historical_tier"], name)
+            self.assertEqual(split["ratio"]["historical_tier"], "")
+            self.assertIsNone(split["ratio"]["price_condition"])
+            self.assertEqual(report.totals(result)["amount"], D("0.06"))
+            self.assertEqual(
+                sum(r["cost_formula"]["calculated"] for r in result), D("0.0023736")
+            )
+            sheet = load_workbook(
+                report.export_excel(
+                    result, "2026-12-01", "2026-12-01", usd_cny_rate=D(1)
+                )
+            ).active
+            index = [c.value for c in sheet[2]].index("计费方式")
+            self.assertCountEqual(
+                [sheet[i][index].value for i in (3, 4)], ["倍率计费", "表达式计费"]
+            )
 
     def test_changed_long_price_splits_and_preserves_quota(self):
         current = 'tier("base",p*1+c*2+cc*3+cc1h*6)'

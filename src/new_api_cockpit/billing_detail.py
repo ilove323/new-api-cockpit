@@ -85,7 +85,16 @@ def observed(snapshot):
         reason = "任务用量动态计价"
     if factor is None:
         reason = rules
+    # Per-request provenance is distinct from the currently configured pricing_mode.
+    method = "unknown"
+    if snapshot.get("expr_b64"):
+        method = "expression"
+    elif prices:
+        method = "ratio"
+    elif fixed is not None or number(snapshot.get("model_price")) is not None:
+        method = "fixed"
     return prices, dict(
+        billing_method=method,
         billing_unit=unit or "unknown",
         fixed_price=fixed,
         rule_multiplier=factor if rules else None,
