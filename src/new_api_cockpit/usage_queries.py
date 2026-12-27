@@ -7,6 +7,7 @@ parse failure is exactly the source of the owner's ordinary aggregate.
 
 from pathlib import Path
 from string import Template
+from .billing_usage import counter_sql
 
 _source = Template(Path(__file__).with_name("usage_source.sql").read_text())
 _window = "created_at >= %(start)s AND created_at < %(end)s"
@@ -50,7 +51,9 @@ _REPORT_PRICES = """,
         -- Exact text values, not a hash. A single compact grouping key
         -- prevents a wide sort across every price field. Build JSON later.
         ARRAY[o->>'matched_tier',o->>'expr_b64',o->>'model_price',o->>'model_ratio',
-               o->>'completion_ratio',o->>'cache_ratio',o->>'cache_creation_ratio_5m',o->>'cache_creation_ratio'] AS tariff"""
+               o->>'completion_ratio',o->>'cache_ratio',o->>'cache_creation_ratio_5m',o->>'cache_creation_ratio',o->>'billing_unit',o->>'fixed_price',
+               o->>'request_rules',o->>'usage_facts',o#>>'{admin_info,task_plugin,key}',o->>'usage_semantic',
+               CASE WHEN jsonb_typeof(o->'billing_tokens')='object' THEN '1' END] AS tariff, """ + counter_sql()
 
 SITE_USAGE_SQL = (
     _source.substitute(

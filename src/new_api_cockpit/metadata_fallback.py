@@ -8,6 +8,7 @@ No source DDL/functions, guessed cache counts or current-price substitutions.
 import json
 from decimal import Decimal, DecimalException
 
+from .billing_usage import add_optional
 from .money import QUOTA_PER_USD
 from .usage_queries import REPORT_FALLBACK_SQL
 from .historical_prices import SNAPSHOT_KEYS, active_keys, number as price_number
@@ -57,7 +58,18 @@ def price_snapshot(record):
     snapshot = {}
     for key in SNAPSHOT_KEYS:
         try:
-            snapshot[key] = text(record.get(key))
+            raw = record.get(key)
+            if key in ("usage_facts", "request_rules") and isinstance(
+                raw, (list, dict)
+            ):
+                raw = json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str)
+            elif key == "plugin_key":
+                info = record.get("admin_info")
+                plugin = info.get("task_plugin") if isinstance(info, dict) else None
+                raw = plugin.get("key") if isinstance(plugin, dict) else None
+            elif key == "normalized_media":
+                raw = "1" if isinstance(record.get("billing_tokens"), dict) else None
+            snapshot[key] = text(raw)
         except ValueError:
             if key in active_keys(record):
                 return {}
@@ -234,6 +246,7 @@ def aggregate(records, by_token, *, failures=False, quota_per_unit=QUOTA_PER_USD
             ),
         )
         add_counts(bucket, counts)
+        add_optional(bucket, o)
         bucket["request_count"] += 1
         bucket["quota"] += quota
         if latest > (bucket["latest_at"], bucket["latest_id"]):

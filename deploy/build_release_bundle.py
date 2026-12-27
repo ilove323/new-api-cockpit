@@ -20,6 +20,7 @@ PUBLIC_FILES = {
         "cockpit.yml",
         "ctl",
         "nginx.conf.in",
+        "gzip.conf",
         "locations.conf",
         "postgres-init.sql",
         "source-grants.sql",
@@ -32,7 +33,7 @@ PUBLIC_FILES = {
 } | {"source_pat_function.sql": "sql/source_pat_function.sql"}
 
 
-def existing_routes(routes):
+def existing_routes(routes, compression):
     """Host Nginx inherits timeouts, but needs proxy headers per location."""
     headers = """
     proxy_set_header Host $http_host;
@@ -41,6 +42,7 @@ def existing_routes(routes):
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Forwarded "";
     proxy_set_header Connection "";
+    proxy_request_buffering on;
     proxy_buffering off;
     proxy_next_upstream off;"""
     for name, port in (("web", 8091), ("image", 8092), ("chat", 8093)):
@@ -48,7 +50,14 @@ def existing_routes(routes):
             f"proxy_pass http://{name};",
             f"proxy_pass http://127.0.0.1:{port};" + headers,
         )
-    return "# Include inside the existing gateway server block.\n" + routes
+    return (
+        "# Include once in the gateway server. Merge any existing gzip settings first.\n"
+        f"{compression}\n\n"
+        "# Only /cockpit locations are defined below.\n"
+        "# For the existing New API proxy (including /v1/), set in server or location:\n"
+        "#   proxy_buffering off;\n"
+        "#   proxy_request_buffering on;\n" + routes
+    )
 
 
 def render(root, tag, *, digest=None, local_image=None):
@@ -75,10 +84,12 @@ def render(root, tag, *, digest=None, local_image=None):
         version, migrations, sources
     )
     template = sources["cockpit.yml"].read_text().replace("@COCKPIT_IMAGE@", image)
+    compression = sources["gzip.conf"].read_text().strip()
     routes = sources["locations.conf"].read_text()
     nginx = (
         sources["nginx.conf.in"]
         .read_text()
+        .replace("    #@gzip", textwrap.indent(compression, "    "))
         .replace(
             "        #@routes",
             "        #@start-routes\n"
@@ -105,7 +116,7 @@ def render(root, tag, *, digest=None, local_image=None):
         .replace("#@snapshot", snapshot)
         .encode(),
         "verify-backup": sources["verify-backup"].read_bytes(),
-        "nginx.conf.example": existing_routes(routes).encode(),
+        "nginx.conf.example": existing_routes(routes, compression).encode(),
     }
 
 

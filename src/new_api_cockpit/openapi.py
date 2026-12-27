@@ -11,6 +11,7 @@ import re
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 
+from .expression_prices import PRICE_FIELDS, EXTRA_COUNTS
 from . import intelligence_policy as drawing_policy
 
 
@@ -134,7 +135,7 @@ REPORT_PRICES = {
         **NULL_REPORT_MONEY,
         "description": "请求发生时的 USD / 百万 Token 单价，无法还原时为 null。",
     }
-    for key in ("input_price", "output_price", "cache_price", "write_price")
+    for key in PRICE_FIELDS
 }
 NULL_COUNT = {"type": ["integer", "null"], "minimum": 0}
 TIME = text("ISO 8601 时间，含时区。", format="date-time")
@@ -385,6 +386,27 @@ SCHEMAS = {
                 )
             },
             **REPORT_PRICES,
+            **{key: NULL_COUNT for key in EXTRA_COUNTS},
+            "fixed_price": NULL_REPORT_MONEY,
+            "billing_method": choice("ratio", "expression", "fixed", "unknown"),
+            "billing_unit": choice(
+                "token", "image", "request", "task", "dynamic", "unknown"
+            ),
+            "pricing_status": text(),
+            "historical_tier": text(),
+            "rule_multiplier": NULL_MONEY,
+            **{
+                k: {"type": ["string", "null"]}
+                for k in (
+                    "task_plugin",
+                    "rule_summary",
+                    "pricing_rule",
+                    "price_condition",
+                    "task_rule",
+                )
+            },
+            "task_rates": obj(additionalProperties=REPORT_MONEY),
+            "task_counts": obj(additionalProperties=text()),
             "group_ratio": {
                 **NULL_MONEY,
                 "description": "请求日志记录的分组倍率；不同倍率分别成行。",
@@ -2311,12 +2333,7 @@ def document():
                                     "type": ["string", "null"],
                                     "description": "历史单价（USD / 百万 Token），无法还原时为 null。",
                                 }
-                                for key in (
-                                    "input_price",
-                                    "output_price",
-                                    "cache_price",
-                                    "write_price",
-                                )
+                                for key in PRICE_FIELDS
                             },
                         },
                     }

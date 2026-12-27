@@ -23,6 +23,7 @@ const data=Array.from({length:2400},(_,i)=>({
   user_id:1+Math.floor(i/125),username:'员工'+(1+Math.floor(i/125)),display_name:'研发',model_name:'model-'+(i%125),
   request_count:1,total_tokens:100,input_tokens:70,output_tokens:10,cache_read_tokens:20,cache_write_tokens:0,
   amount:'1',input_price:'0.25',output_price:'0.5',cache_price:'0.1',write_price:null,tier_name:'-',group_ratio:'1',
+  write_12h_price:'20',audio_input_price:'8',billing_unit:'token',pricing_status:'已拆分',
   report_id:'00000000-0000-4000-8000-000000000001',row_id:i
 }));
 function stats(values){
@@ -154,6 +155,22 @@ async function run(browser){
   const filters=requests.at(-1).searchParams;
   assert.equal(filters.get('user_id'),'2');assert.equal(filters.get('model'),'model-84');assert.equal(filters.get('export_scope'),'filtered');
   assert.equal(requests.length,beforePage+2,'one detail plus one export only');
+  const picker=page.locator('.column-picker > summary');
+  await picker.click();
+  for(const name of ['write_12h_price','audio_input_price','pricing_status']){
+    const toggle=page.locator('[data-column-toggle="'+name+'"]');
+    assert.equal(await toggle.isChecked(),false);
+    await toggle.check();
+  }
+  await picker.click();
+  const read=field=>page.locator('#rows [data-column="'+field+'"]').first().innerText();
+  assert.equal(await read('write_12h_price'),'20');
+  assert.equal(await read('audio_input_price'),'8');
+  assert.equal(await read('pricing_status'),'已拆分');
+  await page.locator('[data-detail-currency="CNY"]').click();
+  assert.equal(await read('write_12h_price'),'140');
+  assert.equal(await read('audio_input_price'),'56');
+  assert.equal(requests.length,beforePage+2,'extra columns and exchange rate changes remain local');
   assert.deepEqual(errors,[]);
   if(process.env.COCKPIT_STRICT_PERF==='1'){
     assert.ok(runs>=30);assert.ok(metrics.render_ms.p95<=100);assert.ok(metrics.toggle_ms.p95<=50);

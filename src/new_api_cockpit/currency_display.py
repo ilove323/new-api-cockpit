@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 
+from .expression_prices import PRICE_FIELDS
 from .money import NEW_API_DEFAULT_USD_CNY_RATE, SiteMoney, rate_value
 
 __all__ = [
@@ -72,16 +73,29 @@ def rmb_rows(rows, rate):
             value if isinstance(value, Decimal) else Decimal(str(value))
         )
 
-    prices = ("input_price", "output_price", "cache_price", "write_price")
+    prices = (*PRICE_FIELDS, "fixed_price")
+
+    def rates(row):
+        return {
+            name: convert(price)
+            for name, price in (row.get("task_rates") or {}).items()
+        }
+
     result = []
     for row in rows:
         copied = dict(row)
         for key in (*prices, "amount"):
             if key in row:
                 copied[key] = convert(row[key])
+        if "task_rates" in row:
+            copied["task_rates"] = rates(row)
         if "price_tiers" in row:
             copied["price_tiers"] = [
-                dict(tier, **{key: convert(tier.get(key)) for key in prices})
+                dict(
+                    tier,
+                    task_rates=rates(tier),
+                    **{key: convert(tier.get(key)) for key in prices},
+                )
                 for tier in row["price_tiers"] or []
             ]
         result.append(copied)

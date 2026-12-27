@@ -261,7 +261,7 @@ curl --fail-with-body "$BASE_URL/cockpit/api/statistics/alert?scope_id=3" \
 
 | 字段 | 含义 |
 |---|---|
-| `base_currency` | API 金额和四类单价以 USD 返回，不受网页切换影响 |
+| `base_currency` | API 金额和各项单价以 USD 返回，不受网页切换影响 |
 | `default_currency` | `general_setting.quota_display_type` 为 CNY 时为 CNY（RMB）；USD、未设置或其他展示类型为 USD |
 | `quota_per_unit` | 十进制字符串，每美元对应的额度数，未配置时为 500000 |
 | `usd_cny_rate` | 十进制字符串，1 USD 对应的人民币金额。未配置时为 7.3；已保存但无效时为 null，网页只显示 USD，不能导出 RMB |
@@ -305,14 +305,22 @@ curl --fail-with-body --get "$BASE_URL/cockpit/api/statistics/usage" \
 | request_count | 消费请求数，不含失败请求 |
 | total_tokens / input_tokens / output_tokens / cache_read_tokens / cache_write_tokens | 展示口径用量；无法确认时可为 null，不以零替代损坏的元数据 |
 | group_ratio | 请求日志记录的分组倍率，十进制字符串；无法确认时可为 null |
-| input_price / output_price / cache_price / write_price | 请求价格，USD / 百万 Token，字符串或 null；缓存写按 5 分钟档 |
+| input_price / output_price / cache_price / write_price | 请求价格，USD / 百万 Token，字符串或 null；write_price 为普通缓存写入价 |
+| write_1h_price / write_12h_price | 1 小时、12 小时缓存写入价（USD / 百万 Token） |
+| write_short_tokens / write_1h_tokens / write_12h_tokens | 缓存写入总量内的普通、1 小时、12 小时用量 |
+| image_input_price / image_cache_price / image_output_price / audio_input_price / audio_output_price | 图片输入、图片缓存读、图片输出、音频输入、音频输出价（USD / 百万 Token）；对应的用量将后缀 `_price` 换为 `_tokens`。未上报时为 null |
+| billing_method | 历史计费方式：ratio（倍率）、expression（表达式）、fixed（按次）、unknown（未确认），与当前模型配置区分 |
+| billing_unit / fixed_price / image_count | 报表计费方式（token、request、image、task、dynamic、unknown）、固定单价（USD / 次或张）、图片数量 |
+| historical_tier / price_condition / pricing_status | 日志原始档位、历史适用条件、拆分状态或原因 |
+| rule_multiplier / rule_summary / pricing_rule | 请求规则倍率、命中说明、附加或动态规则；与分组倍率分开 |
+| task_plugin / task_counts / task_rates / task_rule | 任务插件标识、用量、可拆分的各用量 USD 单价或动态任务规则 |
 | amount | 日志实际消费（USD），十进制字符串，不用当前价格覆盖历史账单 |
 | failure_count / failure_codes | 勾选失败查询时提供；例如 `3` / `{"429":2,"502":1}`，无法解析错误码为 `未知` |
 | cost_formula | 公式对象；`details=lazy` 时通过详情接口读取 |
 
 行的实际金额始终取 `amount`。公式 `mode=historical` 时，`prices` 是单价，`buckets[].actual` 是按日志倍率拆分的实际消费，`calculated` 为试算合计，`difference` 为实际消费减试算合计。试算依据不足时后两项为 null。`mode=unknown` 时不提供分桶，`actual` 保留日志金额，`calculated` 与 `difference` 均为 null。
 
-相同用户、模型、价格、日志分组倍率（以及分令牌模式的令牌）合并，不同价格或倍率分别成行。
+相同用户、模型、历史计费方式、价格、日志分组倍率（以及分令牌模式的令牌）合并，不同价格或倍率分别成行。
 所有日期的 Token 用量取日志统计值，倍率不随当前分组配置改变。
 缺少可靠历史价格时单价可能为空，金额仍保留；完整口径见[统计口径](calculation.md)。
 同一模型分成多条价格行时，不要把同组失败次数在每行重复累加。

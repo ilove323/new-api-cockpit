@@ -33,7 +33,7 @@ docker network ls -q | xargs -r docker network inspect -f '{{.Name}} {{range .IP
 ```bash
 set -euo pipefail
 umask 077
-TAG=v0.6.1
+TAG=v0.6.2
 ROOT=/root/new-api
 WORK=$(mktemp -d /var/tmp/cockpit-kit.XXXXXXXX)
 PKG="new-api-cockpit-$TAG-deploy.tar.gz"
@@ -189,7 +189,26 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$SITE/cockpit/api/auth/session"
 
 只有 Nginx 对外监听。网关走 `/`、`/api/`、`/v1/`，网页走 `/cockpit`、`/cockpit/`；聊天 API 走 8093，生图生成和编辑走 8092，其他 Cockpit 请求走 8091。内部端口、数据库、缓存、工作池健康检查不对外发布。上游地址随容器 IP 重新解析。
 
-站点统一使用 128m 请求体、连接 360s、发送 300s、读取 1800s。模型转发关闭响应缓冲、缓存和自动改投。智力测试沿用站点超时，不设特殊规则。聊天单文件最多 50 MiB，请求额外留 64 KiB 表单空间；生成图片请求 192 KiB、编辑请求 24 MiB。更改代理总上限不等于解除应用限制。
+**代理缓冲和响应压缩**：新装、仅安装 New API 和旧站迁移生成的 `config/nginx/nginx.conf` 都在 `http` 块统一设置：
+
+```nginx
+proxy_buffering off;         # 响应：收到流式数据就向客户端转发
+proxy_request_buffering on;  # 请求：由 Nginx 收完上传内容再交给后端
+gzip on;
+gzip_comp_level 1;
+gzip_min_length 256;
+gzip_vary on;
+gzip_proxied any;
+gzip_types application/json text/event-stream text/plain text/css text/javascript application/javascript application/xml text/xml image/svg+xml;
+```
+
+New API 和 Cockpit 共用这套配置，不单列 `/v1/`。自定义路由时检查下层是否覆盖了 `gzip` 或 `proxy_buffering`。直连 New API 端口不经过 Nginx。
+
+客户端声明支持 gzip 时，Nginx 可压缩 HTML、JSON、SSE 和文本资源。256 字节门槛按响应的 `Content-Length` 判断，不能用它推算流式首包的大小。这套配置不压缩上传给上游的请求体。
+
+验收时带 `Accept-Encoding: gzip` 请求较大的 JS 文件，检查 `Content-Encoding: gzip` 和 `Vary: Accept-Encoding`。对 SSE 还要验证客户端逐段收到事件。HTTPS 页面若把秘密值和用户可控内容放在同一响应里，需评估 [Nginx 提示的压缩侧信道风险](https://nginx.org/en/docs/http/ngx_http_gzip_module.html)。
+
+站点统一使用 128m 请求体、连接 360s、发送 300s、读取 1800s。模型转发关闭缓存和自动改投。智力测试沿用站点超时，不设特殊规则。聊天单文件最多 50 MiB，请求额外留 64 KiB 表单空间；生成图片请求 192 KiB、编辑请求 24 MiB。更改代理总上限不等于解除应用限制。
 
 证书替换前备份旧证书。Nginx 挂载的是整个配置目录，替换目录内的文件即可：
 

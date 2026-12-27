@@ -40,12 +40,13 @@ try {
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '906.25');
   await page.locator('[data-detail-currency="USD"]').click();
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '125');
+  assert.equal(await page.locator('#rows [data-column=billing_method]').first().innerText(), '倍率计费');
   const cost = page.locator('#rows [data-column=amount]').first();
   await cost.focus();
   const formula = page.locator('#money-tooltip');
   await formula.waitFor();
   const lines = await formula.innerText();
-  assert.match(lines,/10 × 2 \+ 2 × 10/);
+  assert.match(lines,/计价输入 10 × 2 \+ 输出 2 × 10/);
   assert.match(lines,/试算合计：\$ 0\.00004/);
   assert.match(lines,/实际消费金额：\$ 1/);
   await page.keyboard.press('Escape');

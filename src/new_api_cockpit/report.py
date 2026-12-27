@@ -26,14 +26,15 @@ from .usage_queries import (
     TOKEN_OPTIONS_SQL,
     scoped_sql,
 )
-from .expression_prices import extract_prices, PRICE_VARS
+from .expression_prices import parse_prices, PRICE_VARS, DIMENSIONS, EXTRA_COUNTS
+from .billing_usage import COUNTERS
+from .billing_detail import observed, task_counts, token_terms, UNITS, effective_rates
 from .historical_prices import (
     PRICE_FIELDS,
     SNAPSHOT_KEYS,
     matching_current_price,
     number,
     price_key,
-    request_prices,
 )
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -58,7 +59,7 @@ HEADERS = [
     "输入价格（元/M）",
     "输出价格（元/M）",
     "缓存读价格（元/M）",
-    "缓存写价格（元/M）",
+    "普通缓存写入价格（元/M）",
     "消费金额（元）",
 ]
 FIELDS = [
@@ -143,11 +144,18 @@ def price_details(model, options):
             "pricing_mode": "ratio",
             "price_tiers": [],
         }
-    tiers = extract_prices(options.get("billing_setting.billing_expr", {}).get(model))
+    tiers, reason = parse_prices(
+        options.get("billing_setting.billing_expr", {}).get(model)
+    )
     prices = dict.fromkeys([*list(PRICE_VARS.values())])
     if tiers and len(tiers) == 1:
         prices.update({field: tiers[0][field] for field in PRICE_VARS.values()})
-    return {**prices, "pricing_mode": "expression", "price_tiers": tiers or []}
+    return {
+        **prices,
+        "pricing_mode": "expression",
+        "price_tiers": tiers,
+        "price_reason": reason,
+    }
 
 
 def group_usage(buckets):
@@ -162,6 +170,9 @@ def group_usage(buckets):
         dimension = tuple(raw.pop(k) for k in dimensions)
         for field in metadata_fallback.TOKENS:
             raw[field] = int(raw[field])
+        for field in COUNTERS:
+            if raw.get(field) is not None:
+                raw[field] = int(raw[field])
         grouped.setdefault(dimension, []).append(raw)
     result = []
     for key, items in grouped.items():
@@ -183,6 +194,16 @@ def bucket_row(source, buckets, ratio):
         *TOKEN_FIELDS,
     ):
         row[field] = sum(int(bucket[field]) for bucket in buckets)
+    for field in COUNTERS:
+        if not field.startswith("priced_"):
+            known = [int(b[field]) for b in buckets if b.get(field) is not None]
+            row[field] = sum(known) if known else None
+    short = (
+        row["cache_write_tokens"]
+        - (row["write_1h_tokens"] or 0)
+        - (row["write_12h_tokens"] or 0)
+    )
+    row["write_short_tokens"] = short if short >= 0 else None
     row["amount"] = sum(
         (Decimal(str(bucket["amount"])) for bucket in buckets), Decimal(0)
     )
@@ -207,9 +228,36 @@ def expand_price_rows(rows, options):
             )
             continue
         model = source["model_name"]
-        if model not in current:
-            current[model] = price_details(model, options)
-        expanded.extend(expand_historical_rows(source, current[model], historical))
+        plugins = {}
+        for bucket in source["tier_usage"]:
+            plugin = (bucket.get("price_snapshot") or {}).get("plugin_key") or ""
+            plugins.setdefault(plugin, []).append(bucket)
+        for index, (plugin, buckets) in enumerate(plugins.items()):
+            key = (model, plugin)
+            if key not in current:
+                override = (
+                    options.get("billing_setting.plugin_billing_expr", {}).get(
+                        f"{plugin}::{model}"
+                    )
+                    if plugin
+                    else None
+                )
+                opts = (
+                    {
+                        "billing_setting.billing_mode": {model: "tiered_expr"},
+                        "billing_setting.billing_expr": {model: override},
+                    }
+                    if override
+                    else options
+                )
+                current[key] = price_details(model, opts)
+            subrows = expand_historical_rows(
+                dict(source, tier_usage=buckets), current[key], historical
+            )
+            if index:
+                for row in subrows:
+                    row.update(failure_codes={}, failure_count=0)
+            expanded.extend(subrows)
     return expanded
 
 
@@ -220,7 +268,7 @@ def expand_historical_rows(source, details, prices_by_snapshot):
     )
     if details["pricing_mode"] == "ratio" and details["input_price"] is not None:
         candidates = [
-            {"name": "-", **{field: details[field] for field in PRICE_FIELDS}}
+            {"name": "-", **{field: details.get(field) for field in PRICE_FIELDS}}
         ]
     grouped = {}
     usage = source["tier_usage"]
@@ -239,33 +287,51 @@ def expand_historical_rows(source, details, prices_by_snapshot):
         snapshot = bucket.get("price_snapshot") or {}
         signature = tuple(snapshot.get(field) for field in SNAPSHOT_KEYS)
         if signature in prices_by_snapshot:
-            historical = prices_by_snapshot[signature]
+            historical, info = prices_by_snapshot[signature]
         else:
-            historical = request_prices(snapshot)
+            historical, info = observed(snapshot)
             # Per report, not a shared cache of deployment pricing/expressions.
             if len(prices_by_snapshot) < 1024:
-                prices_by_snapshot[signature] = historical
+                prices_by_snapshot[signature] = historical, info
         match = matching_current_price(historical, candidates, bucket)
         if match:
-            key = ("current", match["name"])
-            display = {field: match[field] for field in PRICE_FIELDS}
+            key = ("current", match["name"], price_key(historical))
+            display = {field: historical.get(field) for field in PRICE_FIELDS}
             tier_name = match["name"]
         elif historical is not None:
             key = ("historical", price_key(historical))
-            display = historical
+            display = {field: historical.get(field) for field in PRICE_FIELDS}
             tier_name = "-"
         else:
             # An unpriced request must never borrow a tariff from another row.
-            key = ("unknown", bucket.get("latest_id"))
+            key = (
+                ("other", signature)
+                if info["billing_unit"] != "unknown"
+                else ("unknown", bucket.get("latest_id"))
+            )
             display = dict.fromkeys(PRICE_FIELDS)
             tier_name = "-"
         ratio = number(bucket.get("group_ratio"))
         bucket["group_ratio"] = ratio
-        key = (*key, ratio)
+        key = (
+            *key,
+            ratio,
+            info["billing_method"],
+            info["billing_unit"],
+            info["rule_multiplier"],
+            info["rule_summary"],
+            info["pricing_rule"],
+            info["price_condition"],
+            info["historical_tier"],
+        )
+        if info["billing_unit"] in ("request", "image", "task", "dynamic"):
+            tier_name = info["historical_tier"] or "-"
         if key not in grouped:
             grouped[key] = {
                 "tier_name": tier_name,
                 "prices": display,
+                "billing": info,
+                "matched": bool(match),
                 "ratio": ratio,
                 "buckets": [],
             }
@@ -288,6 +354,10 @@ def expand_historical_rows(source, details, prices_by_snapshot):
         row = bucket_row(source, buckets, item["ratio"])
         row.update(details)
         row.update(item["prices"])
+        row.update(item["billing"])
+        row["matched_current"] = item["matched"]
+        if row["billing_unit"] == "task":
+            row["task_counts"] = task_counts(buckets)
         row["tier_name"] = item["tier_name"]
         row["pricing_buckets"] = buckets
         if item["ratio"] is None:
@@ -307,45 +377,36 @@ def expand_historical_rows(source, details, prices_by_snapshot):
 
 def historical_cost_formula(row):
     """Explain request-time prices and ratios without changing logged usage."""
-    prices = {field: row[field] for field in PRICE_FIELDS}
+    prices = {field: row.get(field) for field in PRICE_FIELDS}
     grouped = {}
     for source in row["pricing_buckets"]:
         ratio = source["group_ratio"]
-        read = int(source["cache_read_tokens"])
-        write = int(source["cache_write_tokens"])
-        input_count = int(source["pricing_input_tokens"])
-        # An expression without a cache term counts those tokens in p.
-        # A missing ratio for an actually used category is not such a rule.
-        if (source.get("price_snapshot") or {}).get("expr_b64"):
-            if prices["cache_price"] is None:
-                input_count, read = input_count + read, 0
-            if prices["write_price"] is None:
-                input_count, write = input_count + write, 0
-        terms = []
-        for label, count, price in (
-            ("计价输入", input_count, prices["input_price"]),
-            ("输出", int(source["output_tokens"]), prices["output_price"]),
-            ("缓存读", read, prices["cache_price"]),
-            ("缓存写", write, prices["write_price"]),
-        ):
-            weighted = (
-                Decimal(count) * price
-                if price is not None
-                else Decimal(0)
-                if count == 0
-                else None
+        unit = row.get("billing_unit", "token")
+        terms = token_terms(source, prices) if unit == "token" else []
+        calculated = None
+        count = int(source["request_count"])
+        if ratio is not None and row.get("pricing_status", "已拆分") == "已拆分":
+            factor = ratio * (
+                row["rule_multiplier"] if row.get("rule_multiplier") is not None else 1
             )
-            terms.append(
-                dict(label=label, tokens=count, price=price, weighted=weighted)
-            )
-        calculated = (
-            sum((term["weighted"] for term in terms), Decimal(0)) * ratio / 1000000
-            if ratio is not None
-            and any(price is not None for price in prices.values())
-            and all(term["weighted"] is not None for term in terms)
-            else None
-        )
-        key = ratio
+            if unit in ("image", "request") and row.get("fixed_price") is not None:
+                qty = source.get("image_count") if unit == "image" else count
+                if qty is not None:
+                    calculated = factor * qty * row["fixed_price"]
+            elif unit == "task" and row.get("task_rates"):
+                facts = task_counts([source])
+                if row["task_rates"].keys() <= facts.keys():
+                    calculated = factor * sum(
+                        facts[k] * v for k, v in row["task_rates"].items()
+                    )
+            elif (
+                terms
+                and any(price is not None for price in prices.values())
+                and all(term["weighted"] is not None for term in terms)
+            ):
+                calculated = sum(term["weighted"] for term in terms) * factor / 1000000
+        terms = terms or []
+        key = (ratio, tuple((term["label"], term["price"]) for term in terms))
         if key not in grouped:
             grouped[key] = dict(
                 ratio=ratio,
@@ -382,7 +443,7 @@ def historical_cost_formula(row):
         buckets=buckets,
         calculated=calculated,
         difference=row["amount"] - calculated if calculated is not None else None,
-        matched_tier=row["tier_name"] != "-",
+        matched_tier=row.get("matched_current", row["tier_name"] != "-"),
     )
 
 
@@ -406,6 +467,18 @@ def decorate(rows, options):
         if row.get("pricing_input_tokens") is not None:
             row["pricing_input_tokens"] = int(row["pricing_input_tokens"])
         row["cost_formula"] = historical_cost_formula(row)
+        if row["billing_unit"] == "token" and (
+            row["pricing_buckets"][0].get("price_snapshot") or {}
+        ).get("expr_b64"):
+            prices = row["cost_formula"]["prices"]
+            effective = effective_rates(prices, row)
+            prices.update(effective)
+            row.update(effective)
+        if (
+            row.get("pricing_status") == "已拆分"
+            and row["cost_formula"]["calculated"] is None
+        ):
+            row["pricing_status"] = "缺少历史用量明细"
     return rows
 
 
@@ -580,6 +653,7 @@ def load_report(
                     "ModelPrice",
                     "billing_setting.billing_mode",
                     "billing_setting.billing_expr",
+                    "billing_setting.plugin_billing_expr",
                     *display_currency.DISPLAY_OPTIONS,
                 ],
             ),
@@ -845,6 +919,41 @@ def _model_summary(rows, by_token):
         )
 
 
+def _rate_text(rates):
+    return (
+        "；".join(f"{name}: {value:f}" for name, value in (rates or {}).items()) or None
+    )
+
+
+def _extra_headers(rows):
+    result = {}
+    for price, count, label in DIMENSIONS.values():
+        if count in EXTRA_COUNTS and any(
+            row.get(count) or row.get(price) is not None for row in rows
+        ):
+            result[count] = label + " Token"
+            if price not in FIELDS:
+                result[price] = label + "价格（元/M）"
+    for key, label in (
+        ("billing_unit", "计费单位"),
+        ("billing_method", "计费方式"),
+        ("fixed_price", "固定价格（元/次或张）"),
+        ("image_count", "计费图片数"),
+        ("task_plugin", "任务插件"),
+        ("task_counts", "任务用量"),
+        ("task_rates", "任务单价（元/单位）"),
+        ("rule_multiplier", "请求规则倍率"),
+        ("rule_summary", "请求规则命中"),
+        ("pricing_rule", "计价规则"),
+        ("task_rule", "任务规则"),
+        ("historical_tier", "日志档位"),
+        ("pricing_status", "单价说明"),
+    ):
+        if any(row.get(key) not in (None, "", {}) for row in rows):
+            result[key] = label
+    return result
+
+
 def export_excel(
     rows,
     start,
@@ -865,6 +974,9 @@ def export_excel(
         rows = list(_model_summary(rows, by_token))
     fields = FIELDS + (["token_id", "token_name"] if by_token else [])
     headers = HEADERS + (["令牌 ID", "令牌名称"] if by_token else [])
+    extra = {} if summarize_models else _extra_headers(rows)
+    fields.extend(extra)
+    headers.extend(extra.values())
     right = get_column_letter(len(fields))
     # Display labels only. Keep raw dimensions until after aggregation, so a
     # real user named “未知用户” cannot absorb an unowned log entry.
@@ -874,6 +986,23 @@ def export_excel(
 
     def excel_value(row, field):
         value = row.get(field)
+        if field in ("task_counts", "task_rates"):
+            return _rate_text(value)
+        if field == "billing_method":
+            return {
+                "ratio": "倍率计费",
+                "expression": "表达式计费",
+                "fixed": "按次计费",
+            }.get(value)
+        if field == "billing_unit":
+            return UNITS.get(value)
+        if (
+            field in ("task_rule", "pricing_rule")
+            and value
+            and row.get("billing_unit") in ("dynamic", "task")
+        ):
+            divisor = " ÷ 1000000" if row["billing_unit"] == "dynamic" else ""
+            return f"({value}){divisor} × {usd_cny_rate}（元）"
         if field == "username":
             label = value or "未知用户"
             if not value or len(owners[value]) > 1:
@@ -938,6 +1067,15 @@ def export_excel(
         [24, 24, 18, 36, 18, 30, 22, 22, 30, 22, 12, 24, 24, 24, 24, 22], 1
     ):
         ws.column_dimensions[get_column_letter(i)].width = width
+    for col, field in enumerate(fields, 1):
+        if field not in extra:
+            continue
+        letter = get_column_letter(col)
+        ws.column_dimensions[letter].width = (
+            29 if field not in ("task_rule", "pricing_rule", "rule_summary") else 54
+        )
+        if field in EXTRA_COUNTS and all(row.get(field) is not None for row in rows):
+            ws.cell(last + 1, col, f"=SUM({letter}3:{letter}{last})")
     ws.freeze_panes = "F3"
     ws.auto_filter.ref = f"A2:{right}{last}"
     if by_token:
@@ -1046,64 +1184,73 @@ def export_excel(
         c.fill = PatternFill("solid", fgColor="156B59")
     summary.freeze_panes = "B3"
     expression_rows = {
-        row["model_name"]: row
+        (row["model_name"] or "", row.get("task_plugin") or ""): row
         for row in rows
         if not summarize_models and row.get("pricing_mode") == "expression"
     }
     if expression_rows:
         prices = wb.create_sheet("表达式价格")
         prices.append(
-            ["当前表达式配置的单价；元/百万 Token。历史消费金额仍以日志为准。"]
-        )
-        prices.append(
             [
-                "模型",
-                "档位",
-                "适用条件",
-                "输入价格",
-                "输出价格",
-                "缓存读价格",
-                "缓存写价格（5分钟）",
-                "拆分状态",
+                "当前配置（元/百万 Token）；固定价格按次或按张，任务按用量单位。历史金额取消费日志。"
             ]
         )
-        line = 2
-        for model, row in sorted(
-            expression_rows.items(), key=lambda item: item[0] or ""
-        ):
-            for tier in row["price_tiers"] or [None]:
+        names = [v[2] + "价格" for v in DIMENSIONS.values()]
+        labels = [
+            "模型",
+            "档位",
+            "适用条件",
+            *names[:4],
+            "拆分状态",
+            *names[4:],
+            "计费单位",
+            "固定价格（元/次或张）",
+            "任务插件",
+            "任务单价（元/单位）",
+            "附加规则 / 动态计价",
+        ]
+        prices.append(labels)
+        for (model, plugin), row in sorted(expression_rows.items()):
+            for t in row["price_tiers"] or [{}]:
+                unit = t.get("billing_unit", "token")
+                note = "已拆分" if t else row.get("price_reason") or "缺少价格表达式"
+                rule = t.get("dynamic_rule") or (
+                    t.get("task_expression") if not t.get("task_rates") else None
+                )
+                if rule:
+                    note = "动态计价"
+                    divisor = " ÷ 1000000" if unit == "dynamic" else ""
+                    rule = f"({rule}){divisor} × {usd_cny_rate}（元）"
+                amounts = [t.get(f) for f in PRICE_FIELDS]
                 append_literal(
                     prices,
                     [
                         model,
-                        tier["name"] if tier else None,
-                        tier["condition"] if tier else None,
-                        *(
-                            [
-                                tier[field]
-                                for field in (
-                                    "input_price",
-                                    "output_price",
-                                    "cache_price",
-                                    "write_price",
-                                )
-                            ]
-                            if tier
-                            else [None] * 4
-                        ),
-                        "已拆分" if tier else "表达式无法安全拆分",
+                        t.get("name"),
+                        t.get("condition"),
+                        *amounts[:4],
+                        note,
+                        *amounts[4:],
+                        UNITS.get(unit) if t else None,
+                        t.get("fixed_price"),
+                        plugin or None,
+                        _rate_text(t.get("task_rates")),
+                        "；".join(filter(None, [rule, t.get("rule")])) or None,
                     ],
                 )
-                line += 1
-                for column in range(4, 8):
-                    prices.cell(line, column).number_format = "#,##0.######"
         for cell_ in prices[2]:
             cell_.font = Font(bold=True, color="FFFFFF")
             cell_.fill = PatternFill("solid", fgColor="156B59")
-        for column in range(1, 9):
-            prices.column_dimensions[get_column_letter(column)].width = 26
+        for i in range(1, len(labels) + 1):
+            prices.column_dimensions[get_column_letter(i)].width = (
+                52 if i in (3, len(labels)) else 26
+            )
+        for rr in prices.iter_rows(min_row=3):
+            for cell_ in rr:
+                if cell_.data_type == "n":
+                    cell_.number_format = "#,##0.#########"
         prices.freeze_panes = "D3"
-        prices.auto_filter.ref = f"A2:H{line}"
+        prices.auto_filter.ref = f"A2:{get_column_letter(len(labels))}{prices.max_row}"
     result = BytesIO()
     wb.save(result)
     result.seek(0)
