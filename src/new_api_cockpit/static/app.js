@@ -8,9 +8,15 @@ let detailPage=null;
 let detailMode = 'summary';
 let modelMode = 'model';
 let ranking = 'model_amount';
-const tokenFields = ['total_tokens','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'];
-const priceFields = ['input_price','output_price','cache_price','write_price'];
-const modelSummaryColumns = ['group_ratio',...priceFields];
+const baseTokenFields = ['total_tokens','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'];
+const optionalCounts = ['write_short_tokens', 'write_1h_tokens', 'write_12h_tokens', 'image_input_tokens', 'image_cache_tokens', 'image_output_tokens', 'audio_input_tokens', 'audio_output_tokens', 'image_count'];
+const tokenFields = [...baseTokenFields,...optionalCounts];
+const tariffNotes = ['billing_unit', 'rule_multiplier', 'pricing_status', 'historical_tier', 'task_plugin'];
+const billingLabels = {token:'Token',image:'按张',request:'按次',task:'任务',dynamic:'动态计价'};
+const optionalPrices = ['write_1h_price', 'write_12h_price', 'image_input_price', 'image_cache_price', 'image_output_price', 'audio_input_price', 'audio_output_price', 'fixed_price'];
+const priceFields = ['input_price','output_price','cache_price','write_price',...optionalPrices];
+const optionalPricing = new Set([...optionalCounts,...optionalPrices,...tariffNotes]);
+const modelSummaryColumns = ['group_ratio',...priceFields,...tariffNotes];
 const numericDetailColumns = [...tokenFields,...modelSummaryColumns,'amount'];
 const detailColumns = new Set(['username','request_count','model_name','tier_name',...numericDetailColumns,'cache_hit_rate','amount_per_million','failure_requests']);
 const columnStorageKey = 'new-api-cockpit.visible-columns.v2';
@@ -229,11 +235,14 @@ function optionalCells(tr,row){
   cell(tr,lines.length?lines.join('\n'):'—','failure-requests','failure_requests');
 }
 function sumRows(data) {
-  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,0]))};
+  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,baseTokenFields.includes(k)?0:null]))};
   data.forEach(r=>{
     total.metadata_error_count+=Number(r.metadata_error_count||0);
     total.amount=currency.addAmounts(total.amount,r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
-    tokenFields.forEach(k=>total[k]=total[k]===null||r[k]===null?null:total[k]+Number(r[k]));
+    tokenFields.forEach(k=>{
+      if(baseTokenFields.includes(k))total[k]=total[k]===null||r[k]==null?null:total[k]+Number(r[k]);
+      else if(r[k]!=null)total[k]=(total[k]??0)+Number(r[k]);
+    });
     for(const [code,count] of Object.entries(r.failure_codes||{}))total.failure_codes[code]=(total.failure_codes[code]||0)+Number(count);
   });
   return total;
@@ -242,7 +251,7 @@ function renderSummary(data) {
   const total=sumRows(data);
   $('amount').dataset.usd=String(total.amount);
   updateSummaryAmount();
-  tokenFields.forEach(k=>$(k).textContent=number(total[k],0));
+  baseTokenFields.forEach(k=>$(k).textContent=number(total[k],0));
   const seconds=Number(snapshot.totals.duration_seconds);
   $('tpm').textContent=number(total.total_tokens===null?null:total.total_tokens*60/seconds,2);
   $('rpm').textContent=number(total.request_count*60/seconds,4);
@@ -270,6 +279,9 @@ function showDetailPage(index){
   hideMoneyTooltip();
   detailAmounts.clear();
   $('usage-viewport').scrollTop=0;
+  const visible=visibleColumns();
+  const rendered=key=>!optionalPricing.has(key)||visible.has(key);
+  const fields=numericDetailColumns.filter(rendered);
   const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds();
   rows.replaceChildren();totals.replaceChildren();
   for(let i=0;i<data.length;i++) {
@@ -280,9 +292,12 @@ function showDetailPage(index){
     }
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
     cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name||(modelMode==='summary'?'':'未知模型'),'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
-    for(const key of numericDetailColumns){
+    for(const key of fields){
       if(priceFields.includes(key)){
         moneyCell(tr,key,r[key],'price-breakdown');
+      }else if(tariffNotes.includes(key)){
+        const value=key==='billing_unit'?billingLabels[r[key]]:r[key];
+        cell(tr,value??'—','',key);
       }else if(key==='amount'){
         bindMoneyTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
       }else cell(tr,number(r[key],tokenFields.includes(key)?0:6),'',key);
@@ -292,8 +307,8 @@ function showDetailPage(index){
     rows.append(tr);
   }
   if(!data.length){const tr=document.createElement('tr');cell(tr,failureMode()?'该时间范围内暂无消费或失败请求':'该时间范围内暂无消费记录','empty').colSpan=visibleColumnCount();rows.append(tr);}
-  const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.forEach(k=>cell(tr,number(total[k],0),'',k));
-  for(const key of modelSummaryColumns)cell(tr,'','',key);
+  const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.filter(rendered).forEach(k=>cell(tr,number(total[k],0),'',k));
+  for(const key of modelSummaryColumns.filter(rendered))cell(tr,'','',key);
   const totalCell=moneyCell(tr,'amount',total.amount);
   bindMoneyTooltip(totalCell,()=>totalMoneyFormula(all,total.amount));
   optionalCells(tr,total);
@@ -329,7 +344,7 @@ function updateReportStatus(rows=selectedRows()){
   $('status').className='';
   $('status').textContent=`${snapshot.start.replace('T',' ')} 至 ${snapshot.end.replace('T',' ')} · ${rows.length} 条${label}`;
   if(rows.some(r=>r.metadata_error_count))$('status').textContent+=' · 部分日志元数据损坏：金额保留，无法确认的用量显示为 —';
-  if(modelMode==='model'&&rows.some(r=>r.request_count>0&&!r.metadata_error_count&&r.input_price===null)){
+  if(modelMode==='model'&&rows.some(r=>r.request_count>0&&!r.metadata_error_count&&!r.fixed_price&&(!r.billing_unit||r.billing_unit==='unknown')&&r.input_price===null)){
     $('status').textContent+=' · 部分请求没有可核对的历史价格，单价显示为 —';
   }
 }
@@ -605,14 +620,16 @@ document.querySelectorAll('[data-preset]').forEach(button=>button.addEventListen
 }));
 for(const id of ['start','end'])$(id).addEventListener('input',()=>document.querySelectorAll('[data-preset]').forEach(b=>b.setAttribute('aria-pressed','false')));
 $('query').addEventListener('submit',query);
-function columnSelectionChanged(){
-  saveVisibleColumns();applyColumnVisibility();
+function columnSelectionChanged(rebuild=false){
+  saveVisibleColumns();
+  if(rebuild&&detailPage)showDetailPage(detailPage.index);
+  else applyColumnVisibility();
   // Use the displayed report's range, not unsubmitted edits in the time inputs.
   if(snapshot&&failureMode()!==snapshotIncludesFailures)return query(undefined,{start:snapshot.start,end:snapshot.end});
 }
 document.querySelectorAll('[data-column-toggle]').forEach(input=>input.addEventListener('change',()=>{
   if(!document.querySelector('[data-column-toggle]:checked'))input.checked=true;
-  return columnSelectionChanged();
+  return columnSelectionChanged(optionalPricing.has(input.dataset.columnToggle));
 }));
 $('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged();});
 async function downloadReport(filtered){

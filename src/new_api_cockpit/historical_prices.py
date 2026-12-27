@@ -8,10 +8,10 @@ import base64
 import binascii
 from decimal import Decimal, InvalidOperation
 
-from .expression_prices import extract_prices
+from .expression_prices import PRICE_FIELDS, DIMENSIONS, parse_prices
+from .billing_usage import DETAIL_KEYS
 
 
-PRICE_FIELDS = ("input_price", "output_price", "cache_price", "write_price")
 EXPRESSION_KEYS = ("expr_b64", "matched_tier")
 RATIO_KEYS = (
     "model_price",
@@ -21,12 +21,19 @@ RATIO_KEYS = (
 )
 WRITE_SHORT = "cache_creation_ratio_5m"
 WRITE_DEFAULT = "cache_creation_ratio"
-SNAPSHOT_KEYS = (*EXPRESSION_KEYS, *RATIO_KEYS, WRITE_SHORT, WRITE_DEFAULT)
+SNAPSHOT_KEYS = (
+    *EXPRESSION_KEYS,
+    *RATIO_KEYS,
+    WRITE_SHORT,
+    WRITE_DEFAULT,
+    *DETAIL_KEYS,
+)
 USAGE_FIELDS = (
     "input_tokens",
     "output_tokens",
     "cache_read_tokens",
     "cache_write_tokens",
+    *(v[1] for v in list(DIMENSIONS.values())[4:]),
 )
 
 
@@ -60,25 +67,34 @@ def active_keys(snapshot):
     return (*RATIO_KEYS, _write_key(snapshot))
 
 
-def request_prices(snapshot):
-    """Return four historical unit prices, or None when not recoverable."""
-    snapshot = snapshot or {}
+def historical_tier(snapshot):
     encoded = snapshot.get("expr_b64")
-    if encoded:
-        if not isinstance(encoded, str) or len(encoded) > 90000:
-            return None
-        try:
-            expression = base64.b64decode(encoded, validate=True).decode("utf-8")
-        except (binascii.Error, UnicodeError, ValueError):
-            return None
-        tiers = extract_prices(expression)
-        if not tiers:
-            return None
-        matched = snapshot.get("matched_tier") or ""
-        tier = next((item for item in tiers if item["name"] == matched), None)
-        if tier is None and len(tiers) == 1 and not matched:
-            tier = tiers[0]
-        return {field: tier[field] for field in PRICE_FIELDS} if tier else None
+    if not isinstance(encoded, str) or len(encoded) > 90000:
+        return None, "表达式快照无效"
+    try:
+        expression = base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeError, ValueError):
+        return None, "表达式快照损坏"
+    tiers, reason = parse_prices(expression)
+    if not tiers:
+        return None, reason
+    matched = snapshot.get("matched_tier") or ""
+    candidates = [t for t in tiers if t["name"] == matched]
+    if not matched and len(tiers) == 1:
+        return tiers[0], ""
+    if len(candidates) != 1:
+        return None, "历史档位缺失或不唯一"
+    return candidates[0], ""
+
+
+def request_prices(snapshot):
+    """Recover Token prices only; never substitute today's tariff."""
+    snapshot = snapshot or {}
+    if snapshot.get("expr_b64"):
+        tier, _ = historical_tier(snapshot)
+        if tier and tier["billing_unit"] == "token":
+            return {field: tier[field] for field in PRICE_FIELDS}
+        return None
 
     fixed = snapshot.get("model_price")
     if fixed not in (None, "") and number(fixed, allow_sentinel=True) != -1:
@@ -102,7 +118,7 @@ def request_prices(snapshot):
 
 
 def price_key(prices):
-    return tuple(prices[field] for field in PRICE_FIELDS) if prices else None
+    return tuple(prices.get(field) for field in PRICE_FIELDS) if prices else None
 
 
 def matching_current_price(prices, candidates, usage):
@@ -115,12 +131,14 @@ def matching_current_price(prices, candidates, usage):
         return None
     matches = []
     for candidate in candidates:
+        if candidate.get("billing_unit", "token") != "token":
+            continue
         if any(prices[field] != candidate.get(field) for field in PRICE_FIELDS[:2]):
             continue
         for field, token in zip(PRICE_FIELDS[2:], USAGE_FIELDS[2:]):
-            historical, current = prices[field], candidate.get(field)
+            historical, current = prices.get(field), candidate.get(field)
             if historical != current and (
-                int(usage.get(token, 0)) > 0
+                int(usage.get(token) or 0) > 0
                 or (historical is not None and current is not None)
             ):
                 break

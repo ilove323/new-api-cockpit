@@ -31,7 +31,14 @@ def verify(folder):
         try:
             detail = book.active
             assert detail.max_row == count + 3
-            assert detail.max_column == (18 if filename in {"one", "long"} else 16)
+            # The original fee and optional KEY fields stay at P and Q:R.
+            start = 18 if filename in {"one", "long"} else 16
+            assert [c.value for c in detail[2][start:]] == [
+                "普通缓存写入 Token",
+                "计费单位",
+                "单价说明",
+            ]
+            assert [c.value for c in detail[3][start:]] == [0, "Token", "已拆分"]
             assert ("整个账本区间" if filename == "ledger" else "筛选明细") in detail[
                 "C1"
             ].value

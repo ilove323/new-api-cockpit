@@ -47,13 +47,35 @@ function rowMoneyFormula(row){
     `${f.matched_tier?'历史价格匹配当前档位':'请求发生时的价格'}；单位：${moneyUnit()} / 百万 Token`,
     `档位：${row.tier_name||'-'} · ${moneyNumber(row.request_count)} 次请求`,
     `总 Token ${moneyNumber(row.total_tokens)}；输入 ${moneyNumber(row.input_tokens)}；输出 ${moneyNumber(row.output_tokens)}；缓存读 ${moneyNumber(row.cache_read_tokens)}；缓存写 ${moneyNumber(row.cache_write_tokens)}`];
-  for(const [label,key] of [['输入','input_price'],['输出','output_price'],['缓存读','cache_price'],['缓存写（5 分钟）','write_price']])
-    lines.push(`${label}价格：${moneyValue(f.prices[key])}`);
+  if(['task','image','request','dynamic'].includes(row.billing_unit))lines[1]='请求发生时的计费规则 · '+moneyUnit();
+  if(row.pricing_status && row.pricing_status!=='已拆分')lines.push(row.pricing_status);
+  if(row.historical_tier && row.historical_tier!==row.tier_name)lines.push('日志档位：'+row.historical_tier);
+  if(row.price_condition)lines.push('适用条件：'+row.price_condition);
+  if(row.rule_summary)lines.push('请求规则：'+row.rule_summary);
+  if(row.task_plugin)lines.push('任务插件：'+row.task_plugin);
+  if(row.fixed_price!=null){
+    const perImage=row.billing_unit==='image';
+    lines.push('固定价格：'+moneyAmount(row.fixed_price)+(perImage?' / 张':' / 次'));
+    if(perImage)lines.push('计费图片：'+(row.image_count??'未记录'));
+  }
+  if(row.task_rule||row.pricing_rule){
+    const rule=row.task_rule||row.pricing_rule;
+    lines.push((row.billing_unit==='dynamic'||row.task_rule)?'计价规则：('+rule+')'+(row.billing_unit==='dynamic'?' ÷ 1,000,000':'')+' × '+moneyValue(1)+'（'+moneyUnit()+'）':'附加规则：'+rule);
+  }
+  for(const [key,value] of Object.entries(row.task_counts||{})){
+    const price=row.task_rates?.[key];
+    lines.push(key+'：'+moneyNumber(value)+(price!=null?' × '+moneyAmount(price):''));
+  }
+  for(const [label,key] of [['输入','input_price'],['输出','output_price'],['缓存读','cache_price'],['普通缓存写入','write_price'],
+      ['1小时缓存写入','write_1h_price'],['12小时缓存写入','write_12h_price'],['图片输入','image_input_price'],
+      ['图片缓存读','image_cache_price'],['图片输出','image_output_price'],['音频输入','audio_input_price'],['音频输出','audio_output_price']]){
+    if(f.prices[key]!=null)lines.push(label+'价格：'+moneyValue(f.prices[key]));
+  }
   for(const b of f.buckets){
     lines.push(`请求倍率 ${moneyNumber(b.ratio)} · ${moneyNumber(b.request_count)} 次请求`);
     if(b.terms.length){
-      const terms=b.terms.map(t=>t.tokens===0&&t.price===null?'0':`${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
-      lines.push(`(${terms.join(' + ')}) × ${moneyNumber(b.ratio)} ÷ 1,000,000`);
+      const terms=b.terms.map(t=>t.tokens===0&&t.price===null?'0':`${t.label?t.label+' ':''}${moneyNumber(t.tokens)} × ${moneyValue(t.price)}`);
+      lines.push(`(${terms.join(' + ')}) × ${moneyNumber(b.ratio)}${row.rule_multiplier!=null?' × '+moneyNumber(row.rule_multiplier):''} ÷ 1,000,000`);
     }
     lines.push(`试算：${b.calculated===null?'无法计算':moneyAmount(b.calculated)}；日志实际：${moneyAmount(b.actual)}`);
   }

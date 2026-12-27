@@ -432,7 +432,15 @@ class ReconcileTest(unittest.TestCase):
             return sum(sheet.cell(i, 16).value for i in range(3, sheet.max_row))
 
         full = workbook("&export_scope=ledger")
-        self.assertEqual(full.active.max_column, 16)
+        self.assertEqual(
+            [c.value for c in full.active[2][15:]],
+            ["消费金额（元）", "普通缓存写入 Token", "计费单位", "单价说明"],
+        )
+        exported = list(full.active.rows)[2:-1]
+        valid = [r for r in exported if r[16].value is not None]
+        self.assertEqual(sum(r[16].value for r in valid), 14)
+        self.assertTrue(all(r[17].value == "Token" for r in valid))
+        self.assertEqual(len(exported) - len(valid), 1)  # damaged metadata stays blank
         self.assertIn("整个账本区间", full.active["C1"].value)
         self.assertEqual(total(full.active), 49)
         mode = "&export_scope=filtered&by_token=1"

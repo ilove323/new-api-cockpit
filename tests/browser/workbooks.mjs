@@ -45,7 +45,7 @@ try {
   const formula = page.locator('#money-tooltip');
   await formula.waitFor();
   const lines = await formula.innerText();
-  assert.match(lines,/10 × 2 \+ 2 × 10/);
+  assert.match(lines,/计价输入 10 × 2 \+ 输出 2 × 10/);
   assert.match(lines,/试算合计：\$ 0\.00004/);
   assert.match(lines,/实际消费金额：\$ 1/);
   await page.keyboard.press('Escape');
