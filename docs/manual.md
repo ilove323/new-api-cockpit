@@ -46,8 +46,8 @@
 
 | 客户端 / 接入方式 | 支持的协议 | 地址与配置入口 | 官方资料 |
 | --- | --- | --- | --- |
-| Claude Code CLI | Messages | `ANTHROPIC_BASE_URL` 填根地址；在同一个终端配置并启动 | [网关](https://code.claude.com/docs/en/llm-gateway-connect)、[安装](https://code.claude.com/docs/en/setup) |
-| Claude Code VS Code 扩展 | Messages | VS Code **用户设置 JSON** 的 `claudeCode.environmentVariables`，不是项目设置或另一个终端的 export | [扩展](https://code.claude.com/docs/en/vs-code) |
+| Claude Code CLI | Messages | 在同一终端清除 `ANTHROPIC_API_KEY`，将 `ANTHROPIC_BASE_URL` 设为站点根地址、`ANTHROPIC_AUTH_TOKEN` 设为模型 KEY，再启动 Claude | [网关](https://code.claude.com/docs/en/llm-gateway-connect)、[安装](https://code.claude.com/docs/en/setup) |
+| Claude Code VS Code 扩展 | Messages | 在 VS Code **用户设置 JSON** 的 `claudeCode.environmentVariables` 中配置根地址，`ANTHROPIC_AUTH_TOKEN` 填模型 KEY，`ANTHROPIC_API_KEY` 留空 | [扩展](https://code.claude.com/docs/en/vs-code) |
 | Codex CLI / 桌面 / IDE 扩展 | Responses | `/v1`；同一个 `CODEX_HOME` 中的 `config.toml` + `auth.json` | [提供商](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)、[认证](https://learn.chatgpt.com/docs/auth#credential-storage) |
 | WorkBuddy 桌面端 | Chat | 设置 → 模型 → 自定义；开启高级“自定义协议”后填完整 `/v1/chat/completions` | [模型设置](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model) |
 | Hermes Agent | Chat / Responses / Messages | `config.yaml` 的 `providers.newapi`；OpenAI 用 `/v1`，Messages 用根地址；`transport` 分别为 `chat_completions` / `codex_responses` / `anthropic_messages` | [自定义提供商](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/integrations/providers.md#named-custom-providers) |
@@ -112,7 +112,7 @@ macOS/Linux 将含 KEY 的文件设为 `600`；Windows 限本人访问，不放�
 | 客户端 / 方式 | 放置位置 |
 | --- | --- |
 | Claude Code CLI | 第 2 步：当前终端连接；第 3 步：本次启动命令 |
-| Claude Code VS Code 扩展 | 第 3 步：用户 settings.json，不显示 CLI 环境步骤 |
+| Claude Code VS Code 扩展 | 第 3 步：用户 settings.json 只配置网关地址和认证信息，不写入模型 ID |
 | Codex CLI | 第 2 步：config.toml；第 3 步：auth.json；第 5 步：启动命令 |
 | Codex 桌面 / IDE | 第 2、3 步：两个文件；第 5 步：相应界面的重启和选模说明，不显示 CLI 启动命令 |
 | WorkBuddy | 第 2 步：供应商；第 3 步：完整 URL、KEY 和模型 |

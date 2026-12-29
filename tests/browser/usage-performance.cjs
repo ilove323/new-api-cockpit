@@ -21,7 +21,8 @@ with app.test_request_context('/cockpit/statistics/'):
 `],{cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},encoding:'utf8'}));
 const data=Array.from({length:2400},(_,i)=>({
   user_id:1+Math.floor(i/125),username:'员工'+(1+Math.floor(i/125)),display_name:'研发',model_name:'model-'+(i%125),
-  request_count:1,total_tokens:100,input_tokens:70,output_tokens:10,cache_read_tokens:20,cache_write_tokens:0,
+  request_count:1,total_tokens:100,input_tokens:60,output_tokens:10,cache_read_tokens:20,cache_write_tokens:10,
+  write_short_tokens:7,write_1h_tokens:2,write_12h_tokens:1,image_input_tokens:15,audio_output_tokens:3,
   amount:'1',input_price:'0.25',output_price:'0.5',cache_price:'0.1',write_price:null,tier_name:'-',group_ratio:'1',
   write_12h_price:'20',audio_input_price:'8',billing_unit:'token',pricing_status:'已拆分',
   report_id:'00000000-0000-4000-8000-000000000001',row_id:i
@@ -133,6 +134,23 @@ async function run(browser){
   await page.keyboard.press('Home');await page.keyboard.press('ArrowRight');
   assert.equal(await page.locator('#rows [data-column=model_name]').first().innerText(),'model-100');
   assert.equal(requests.length,beforePage);
+  const tokens=page.locator('#rows [data-column=total_tokens]').first(),tip=page.locator('#money-tooltip');
+  assert.equal(await page.locator('#usage-table th[data-column$="_tokens"]').count(),1);
+  await tokens.hover();
+  assert.equal(await tokens.getAttribute('aria-describedby'),'money-tooltip');
+  assert.match(await tip.innerText(),/model-100/);
+  assert.match(await tip.innerText(),/1 小时写入\s*2/);
+  assert.match(await tip.innerText(),/图片输入\s*15/);
+  await page.keyboard.press('Escape');
+  assert.equal(await tip.isVisible(),false);
+  await tokens.click();
+  assert.equal(await tip.isVisible(),true);
+  await page.locator('#totals [data-column=total_tokens]').focus();
+  assert.match(await tip.innerText(),/全部匹配合计/);
+  assert.match(await tip.innerText(),/总 Token（去重）\s*240,000/);
+  assert.match(await tip.innerText(),/音频输出\s*7,200/);
+  await page.keyboard.press('Escape');
+  assert.equal(requests.length,beforePage,'token details should only use the current report');
   const target=page.locator('#rows [data-column=amount]').first();
   await target.focus();await page.waitForFunction(()=>document.querySelector('#money-tooltip').innerText.includes('model-100'));
   await target.hover();await target.click();await page.keyboard.press('Escape');

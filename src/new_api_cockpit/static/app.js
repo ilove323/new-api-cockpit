@@ -8,17 +8,20 @@ let detailPage=null;
 let detailMode = 'summary';
 let modelMode = 'model';
 let ranking = 'model_amount';
-const baseTokenFields = ['total_tokens','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'];
-const optionalCounts = ['write_short_tokens', 'write_1h_tokens', 'write_12h_tokens', 'image_input_tokens', 'image_cache_tokens', 'image_output_tokens', 'audio_input_tokens', 'audio_output_tokens', 'image_count'];
-const tokenFields = [...baseTokenFields,...optionalCounts];
+const tokenLabels = {total_tokens:'总 Token（去重）',input_tokens:'输入（不含缓存）',output_tokens:'输出',cache_read_tokens:'缓存读取',cache_write_tokens:'缓存写入'};
+const writeLabels = {write_short_tokens:'普通写入',write_1h_tokens:'1 小时写入',write_12h_tokens:'12 小时写入'};
+const mediaLabels = {image_input_tokens:'图片输入',image_cache_tokens:'图片缓存读',image_output_tokens:'图片输出',audio_input_tokens:'音频输入',audio_output_tokens:'音频输出'};
+const baseTokenFields = Object.keys(tokenLabels);
+const tokenFields = [...baseTokenFields,...Object.keys(writeLabels),...Object.keys(mediaLabels)];
+const usageCounts = [...tokenFields,'image_count'];
 const tariffNotes = ['billing_method', 'billing_unit', 'rule_multiplier', 'pricing_status', 'historical_tier', 'task_plugin'];
 const methodLabels = {ratio:'倍率计费',expression:'表达式计费',fixed:'按次计费'};
 const billingLabels = {token:'Token',image:'按张',request:'按次',task:'任务',dynamic:'动态计价'};
-const optionalPrices = ['write_1h_price', 'write_12h_price', 'image_input_price', 'image_cache_price', 'image_output_price', 'audio_input_price', 'audio_output_price', 'fixed_price'];
-const priceFields = ['input_price','output_price','cache_price','write_price',...optionalPrices];
-const optionalPricing = new Set([...optionalCounts,...optionalPrices,...tariffNotes]);
+const amountOnlyPrices = ['input_price','output_price','cache_price','write_price'];
+const priceFields = ['write_1h_price', 'write_12h_price', 'image_input_price', 'image_cache_price', 'image_output_price', 'audio_input_price', 'audio_output_price', 'fixed_price'];
+const optionalPricing = new Set(['image_count',...priceFields,...tariffNotes]);
 const modelSummaryColumns = ['group_ratio',...priceFields,...tariffNotes];
-const numericDetailColumns = [...tokenFields,...modelSummaryColumns,'amount'];
+const numericDetailColumns = ['total_tokens','image_count',...modelSummaryColumns,'amount'];
 const detailColumns = new Set(['username','request_count','model_name','tier_name',...numericDetailColumns,'cache_hit_rate','amount_per_million','failure_requests']);
 const columnStorageKey = 'new-api-cockpit.visible-columns.v2';
 let modelColumnSelection = null;
@@ -126,7 +129,7 @@ function aggregateModels(data){
     if(!grouped.has(key))grouped.set(key,[]);
     grouped.get(key).push(row);
   }
-  const hiddenPrices=Object.fromEntries(modelSummaryColumns.map(field=>[field,null]));
+  const hiddenPrices=Object.fromEntries([...amountOnlyPrices,...modelSummaryColumns].map(field=>[field,null]));
   return [...grouped.values()].map(rows=>({
     ...rows[0],...sumRows(rows),...hiddenPrices,model_name:'',tier_name:'-',_sourceRows:rows
   }));
@@ -169,6 +172,9 @@ function loadVisibleColumns(){
     saved=JSON.parse(localStorage.getItem(columnStorageKey));
   }catch{}
   if(!Array.isArray(saved)||!saved.length)return;
+  // Old selections of individual counts or prices now point to their tooltip cells.
+  if(!saved.includes('total_tokens')&&tokenFields.some(key=>saved.includes(key)))saved.push('total_tokens');
+  if(!saved.includes('amount')&&amountOnlyPrices.some(key=>saved.includes(key)))saved.push('amount');
   document.querySelectorAll('[data-column-toggle]').forEach(input=>input.checked=saved.includes(input.dataset.columnToggle));
 }
 function selectedFilterValues(id){
@@ -236,17 +242,28 @@ function optionalCells(tr,row){
   cell(tr,lines.length?lines.join('\n'):'—','failure-requests','failure_requests');
 }
 function sumRows(data) {
-  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,baseTokenFields.includes(k)?0:null]))};
+  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(usageCounts.map(k=>[k,baseTokenFields.includes(k)?0:null]))};
   data.forEach(r=>{
     total.metadata_error_count+=Number(r.metadata_error_count||0);
     total.amount=currency.addAmounts(total.amount,r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
-    tokenFields.forEach(k=>{
+    usageCounts.forEach(k=>{
       if(baseTokenFields.includes(k))total[k]=total[k]===null||r[k]==null?null:total[k]+Number(r[k]);
       else if(r[k]!=null)total[k]=(total[k]??0)+Number(r[k]);
     });
     for(const [code,count] of Object.entries(r.failure_codes||{}))total.failure_codes[code]=(total.failure_codes[code]||0)+Number(count);
   });
   return total;
+}
+function tokenCell(tr,row,title){
+  const anchor=cell(tr,number(row.total_tokens,0),'','total_tokens');
+  bindDetailTooltip(anchor,()=>{
+    // The report already deduplicates tokens. Cache and media details can overlap.
+    const pairs=labels=>Object.entries(labels).map(([key,label])=>[label,number(row[key],0)]);
+    const lines=[title,...pairs(tokenLabels)];
+    if(row.cache_write_tokens>0)lines.push('缓存写入明细',...pairs(writeLabels));
+    if(Object.keys(mediaLabels).some(key=>row[key]!=null))lines.push('多模态明细',...pairs(mediaLabels));
+    return lines;
+  });
 }
 function renderSummary(data) {
   const total=sumRows(data);
@@ -294,24 +311,28 @@ function showDetailPage(index){
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
     cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name||(modelMode==='summary'?'':'未知模型'),'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
     for(const key of fields){
-      if(priceFields.includes(key)){
+      if(key==='total_tokens'){
+        tokenCell(tr,r,[labels.get(userKey(r)),detailMode==='token'&&r.token_name,r.model_name].filter(Boolean).join(' · '));
+      }else if(priceFields.includes(key)){
         moneyCell(tr,key,r[key],'price-breakdown');
       }else if(tariffNotes.includes(key)){
         const value=key==='billing_method'?methodLabels[r[key]]:key==='billing_unit'?billingLabels[r[key]]:r[key];
         cell(tr,value??'—','',key);
       }else if(key==='amount'){
-        bindMoneyTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
-      }else cell(tr,number(r[key],tokenFields.includes(key)?0:6),'',key);
+        bindDetailTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
+      }else cell(tr,number(r[key],key==='image_count'?0:6),'',key);
     }
     optionalCells(tr,r);
     logsCell(tr,r,bounds);
     rows.append(tr);
   }
   if(!data.length){const tr=document.createElement('tr');cell(tr,failureMode()?'该时间范围内暂无消费或失败请求':'该时间范围内暂无消费记录','empty').colSpan=visibleColumnCount();rows.append(tr);}
-  const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');tokenFields.filter(rendered).forEach(k=>cell(tr,number(total[k],0),'',k));
+  const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');
+  tokenCell(tr,total,'全部匹配合计');
+  if(rendered('image_count'))cell(tr,number(total.image_count,0),'','image_count');
   for(const key of modelSummaryColumns.filter(rendered))cell(tr,'','',key);
   const totalCell=moneyCell(tr,'amount',total.amount);
-  bindMoneyTooltip(totalCell,()=>totalMoneyFormula(all,total.amount));
+  bindDetailTooltip(totalCell,()=>totalMoneyFormula(all,total.amount));
   optionalCells(tr,total);
   cell(tr,'','','logs');
   totals.append(tr);
@@ -346,7 +367,7 @@ function updateReportStatus(rows=selectedRows()){
   $('status').textContent=`${snapshot.start.replace('T',' ')} 至 ${snapshot.end.replace('T',' ')} · ${rows.length} 条${label}`;
   if(rows.some(r=>r.metadata_error_count))$('status').textContent+=' · 部分日志元数据损坏：金额保留，无法确认的用量显示为 —';
   if(modelMode==='model'&&rows.some(r=>r.request_count>0&&!r.metadata_error_count&&!r.fixed_price&&(!r.billing_unit||r.billing_unit==='unknown')&&r.input_price===null)){
-    $('status').textContent+=' · 部分请求没有可核对的历史价格，单价显示为 —';
+    $('status').textContent+=' · 部分请求缺少历史价格，消费金额按日志显示';
   }
 }
 function renderDetailView(){
@@ -632,7 +653,7 @@ document.querySelectorAll('[data-column-toggle]').forEach(input=>input.addEventL
   if(!document.querySelector('[data-column-toggle]:checked'))input.checked=true;
   return columnSelectionChanged(optionalPricing.has(input.dataset.columnToggle));
 }));
-$('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged();});
+$('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged(true);});
 async function downloadReport(filtered){
   if(!snapshot||activeQuery||currency.rate===null||(filtered&&activeDetail))return;
   const version=viewVersion,epoch=Scope.epoch;

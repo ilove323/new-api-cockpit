@@ -99,6 +99,21 @@ async function verify(browser,viewport){
       assert.equal(result.status,0,result.stderr);
       return JSON.parse(result.stdout);
     }
+    await page.selectOption('#manual-tools','claude-code');
+    await page.selectOption('#manual-variant','cli');
+    await page.selectOption('#manual-platform','macos');
+    const preview=await page.locator('#manual-example-0').innerText();
+    assert(preview.includes("export ANTHROPIC_AUTH_TOKEN='API_KEY'"));
+    assert(!preview.includes('unset ANTHROPIC_AUTH_TOKEN'));
+    assert.deepEqual(parse('shlex.split(text)',await copyBlock(0)),[
+      'unset','ANTHROPIC_API_KEY','export','ANTHROPIC_BASE_URL='+origin,'export','ANTHROPIC_AUTH_TOKEN='+key,
+    ]);
+    await page.selectOption('#manual-variant','vscode');
+    assert(!(await page.locator('#manual-example-0').innerText()).includes('fixture-model'));
+    const vars=JSON.parse(await copyBlock(0))['claudeCode.environmentVariables'];
+    assert.deepEqual(Object.fromEntries(vars.map(v=>[v.name,v.value])),{
+      ANTHROPIC_BASE_URL:origin,ANTHROPIC_AUTH_TOKEN:key,ANTHROPIC_API_KEY:'',
+    });
     await page.selectOption('#manual-tools','codex');
     for(const platform of ['windows','linux','macos']){
       await page.selectOption('#manual-platform',platform);
@@ -124,7 +139,7 @@ async function verify(browser,viewport){
       assert(protocol==='responses'?body.input:Array.isArray(body.messages));
     }
     const keyReads=calls.filter(call=>call.endsWith('/key')).length;
-    assert.equal(keyReads,7);
+    assert.equal(keyReads,9); // One per credential copy: 1 field, 2 Claude, 3 Codex, 3 curl.
     await page.selectOption('#manual-tools','trae');
     const shots=page.locator('.manual-screenshot img');
     assert.equal(await shots.count(),2);

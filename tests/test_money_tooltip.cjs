@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function formulaLines(row,{rate='1',currency='CNY'}={}) {
+function billFor(row,{rate='1',currency='CNY'}={}) {
   const context = {
     document: {
       createElement: () => ({addEventListener() {}}),
@@ -25,7 +25,7 @@ function formulaLines(row,{rate='1',currency='CNY'}={}) {
 }
 
 test('one observed tariff and multiplier show the logged charge and rounding difference',()=>{
-  const lines=formulaLines({
+  const bill=billFor({
     username:'tester',model_name:'gpt',tier_name:'low',request_count:2,
     total_tokens:70,input_tokens:20,output_tokens:3,cache_read_tokens:47,cache_write_tokens:0,
     amount:'0.00027',cost_formula:{
@@ -36,30 +36,61 @@ test('one observed tariff and multiplier show the logged charge and rounding dif
       calculated:'0.00026996',difference:'0.00000004',
     }
   });
-  assert(lines.includes('档位：low · 2 次请求'));
-  assert(lines.includes('(20 × 2 + 3 × 10 + 47 × 0.2 + 0) × 3.4 ÷ 1,000,000'));
-  assert(lines.includes('实际消费金额：¥ 0.00027'));
-  assert(lines.includes('试算合计：¥ 0.00026996'));
-  assert(lines.includes('差额（实际 − 试算）：¥ 0.00000004'));
+  assert.equal(bill.meta,'2 次请求 · 70 Token');
+  assert.deepEqual(Array.from(bill.facts,p=>Array.from(p)),[['档位','low'],['分组倍率','3.4×']]);
+  assert.deepEqual(Array.from(bill.items,p=>Array.from(p)),[['输入','20','2'],['输出','3','10'],['缓存读','47','0.2']]);
+  assert.equal(bill.formulas[0].formula,'(输入 20 × 2 + 输出 3 × 10 + 缓存读 47 × 0.2) × 3.4 ÷ 1,000,000');
+  assert.equal(bill.actual,'¥ 0.00027');
+  assert.equal(bill.trial,'¥ 0.00026996');
+  assert.equal(bill.difference,'¥ 0.00000004');
 });
 test('unsupported snapshots keep the charge but cannot show a speculative formula',()=>{
   for(const cost_formula of [{mode:'future'},{mode:'historical',buckets:[]},null]){
-    const lines=formulaLines({username:null,model_name:null,amount:'0.01',cost_formula},{rate:'7.2'});
-    assert(lines.some(line=>line.includes('¥ 0.072')));
-    assert(!lines.some(line=>line.includes('×')));
-    assert(!lines.join('').includes('null'));
+    const bill=billFor({username:null,model_name:null,amount:'0.01',cost_formula},{rate:'7.2'});
+    assert.equal(bill.actual,'¥ 0.072');
+    assert.equal(bill.formulas.length,0);
+    assert.equal(bill.items.length,0);
   }
+});
+test('multiple buckets group only equal prices, keeping per-bucket calculations and unused rates separate',()=>{
+  const bill=billFor({amount:'3.1',request_count:3,input_tokens:200,total_tokens:900,rule_multiplier:'1.2',
+    price_condition:'len <= 272000',cost_formula:{
+      mode:'historical',prices:{input_price:'8',write_price:'10',audio_input_price:'8'},
+      buckets:[1,2,3].map(ratio=>({ratio,request_count:1,actual:'1',calculated:'1',
+        terms:[{label:'计价输入',tokens:80,price:'8'},{label:'普通缓存写入',tokens:0,price:'10'},
+          {label:'输出',tokens:4,price:ratio===1?'20':'40'}]})),
+      calculated:'3',difference:'0.1',
+    }});
+  assert.deepEqual(Array.from(bill.items,v=>Array.from(v)),[['输入','240','8'],['输出','4','20'],['输出','8','40']]);
+  assert.deepEqual(Array.from(bill.otherPrices,v=>Array.from(v)),[['普通缓存写入','10'],['音频输入','8']]);
+  assert.equal(bill.formulas.length,3);
+  assert.match(bill.formulas[1].formula,/× 2 × 1\.2 ÷ 1,000,000/);
+  assert.match(bill.formulas[1].subtotal,/实扣 ¥ 1/);
+  assert.equal(bill.rules[0][1],'len <= 272000');
+  assert.equal(bill.actual,'¥ 3.1');
+});
+test('fixed and task bills keep their own units and never acquire a token conversion',()=>{
+  const cost_formula={mode:'historical',prices:{},buckets:[{ratio:1,terms:[],actual:'2',calculated:'2'}],calculated:'2'};
+  const common={amount:2,request_count:1,cost_formula};
+  const image=billFor({...common,billing_unit:'image',image_count:4,fixed_price:'0.5'},{rate:'7'});
+  assert.equal(image.unit,'RMB / 张');
+  assert.deepEqual(Array.from(image.items[0]),['计费图片','4','3.5']);
+  assert.equal(image.formulas.length,0);
+  const task=billFor({...common,billing_unit:'task',task_counts:{seconds:10},task_rates:{seconds:'0.2'}},{currency:'USD'});
+  assert.equal(task.unit,'USD');
+  assert.deepEqual(Array.from(task.items[0]),['seconds','10','0.2']);
+  assert.equal(task.formulas.length,0);
 });
 test('tooltip keeps sub-minimum charges at source precision in either currency',()=>{
   const row={username:'tester',model_name:'gpt',amount:'0.000002',cost_formula:{mode:'unknown'}};
-  assert(formulaLines(row,{currency:'USD',rate:'7.3'}).includes('实际消费金额：$ 0.000002'));
-  assert(formulaLines(row,{currency:'CNY',rate:'7.3'}).includes('实际消费金额：¥ 0.0000146'));
+  assert.equal(billFor(row,{currency:'USD',rate:'7.3'}).actual,'$ 0.000002');
+  assert.equal(billFor(row,{currency:'CNY',rate:'7.3'}).actual,'¥ 0.0000146');
 });
 test('bad log metadata explains retained charges without a guessed calculation',()=>{
-  const lines=formulaLines({username:'fixture',model_name:'gpt',amount:'1.234567',cost_formula:{mode:'unknown',calculated:null}});
-  assert(lines.some(line=>line.includes('¥ 1.234567')));
-  assert(lines.some(line=>line.includes('无法确认')));
-  assert(!lines.some(line=>line.includes('×')));
+  const bill=billFor({username:'fixture',model_name:'gpt',amount:'1.234567',cost_formula:{mode:'unknown',calculated:null}});
+  assert.equal(bill.actual,'¥ 1.234567');
+  assert.match(bill.notice,/无法确认/);
+  assert.equal(bill.formulas.length,0);
 });
 function tooltipHarness(){
   const events={};
@@ -73,8 +104,8 @@ test('lazy hover fetches the existing snapshot exactly once without recomputatio
   h.context.Scope.request=async(path,options)=>{calls++;assert.equal(path,'/cockpit/api/statistics/usage/details');assert.deepEqual(JSON.parse(options.body),{report_id:'frozen-id',row_ids:[7]});return {ok:true,json:async()=>({rows:[{row_id:7,detail:{cost_formula:{mode:'unknown'}}}]})};};
   h.context.row={report_id:'frozen-id',row_id:7,username:'alice',model_name:'gpt',amount:'1.234567'};
   const [a,b]=await Promise.all([h.run('lazyRowMoneyFormula(row)'),h.run('lazyRowMoneyFormula(row)')]);
-  assert.equal(calls,1);assert.deepEqual(Array.from(a),Array.from(b));
-  assert(a.some(line=>line.includes('1.234567')));
+  assert.equal(calls,1);assert.deepEqual(a,b);
+  assert.equal(a.actual,'$ 1.234567');
 });
 test('late tooltip content cannot reappear after closing or switching the anchor',async()=>{
   const h=tooltipHarness();let resolve;
@@ -96,13 +127,13 @@ test('historical formulas convert prices and money but not Token counts or the g
       buckets:[{ratio:'2',request_count:1,terms:[{label:'输入',tokens:100,price:'2'}],calculated:'0.0004',actual:'0.0004'}],
       calculated:'0.0004',difference:'0'}};
   const before=JSON.stringify(row);
-  const rmb=formulaLines(row,{rate:'7.2'}),usd=formulaLines(row,{rate:'7.2',currency:'USD'});
-  assert(rmb.includes('实际消费金额：¥ 0.00288'));
-  assert(usd.includes('实际消费金额：$ 0.0004'));
-  assert(rmb.some(line=>line.includes('100 × 14.4')));
-  assert(usd.some(line=>line.includes('100 × 2')));
-  assert(rmb.some(line=>line.includes('× 2 ÷ 1,000,000')));
-  assert(rmb.some(line=>line.includes('RMB / 百万 Token')));
+  const rmb=billFor(row,{rate:'7.2'}),usd=billFor(row,{rate:'7.2',currency:'USD'});
+  assert.equal(rmb.actual,'¥ 0.00288');
+  assert.equal(usd.actual,'$ 0.0004');
+  assert.match(rmb.formulas[0].formula,/100 × 14\.4/);
+  assert.match(usd.formulas[0].formula,/100 × 2/);
+  assert.match(rmb.formulas[0].formula,/× 2 ÷ 1,000,000/);
+  assert.equal(rmb.unit,'RMB / 百万 Token');
   assert.equal(JSON.stringify(row),before);
 });
 test('switching currency reuses the same lazy raw detail instead of fetching or converting twice',async()=>{
@@ -110,9 +141,9 @@ test('switching currency reuses the same lazy raw detail instead of fetching or 
   h.context.window.CockpitReportCurrency.configure({default_currency:'CNY',usd_cny_rate:'7.2'});
   h.context.Scope.request=async()=>{calls++;return {ok:true,json:async()=>({rows:[{row_id:0,ttl_ms:5000,detail:{cost_formula:{mode:'unknown'}}}]})};};
   h.context.row={report_id:'same-snapshot',row_id:0,username:'fixture',model_name:'model',amount:'1.25'};
-  const rmb=await h.run('lazyRowMoneyFormula(row)');assert(rmb.some(line=>line.includes('¥ 9')));
+  const rmb=await h.run('lazyRowMoneyFormula(row)');assert.equal(rmb.actual,'¥ 9');
   h.context.window.CockpitReportCurrency.select('USD');
-  const usd=await h.run('lazyRowMoneyFormula(row)');assert(usd.some(line=>line.includes('$ 1.25')));
+  const usd=await h.run('lazyRowMoneyFormula(row)');assert.equal(usd.actual,'$ 1.25');
   assert.equal(calls,1);assert.equal(h.context.row.amount,'1.25');
 });
 test('tooltip cache respects server lifetime, failed reads, row identity and ledger changes',async()=>{

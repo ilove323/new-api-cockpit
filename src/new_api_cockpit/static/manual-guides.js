@@ -24,21 +24,21 @@
         },
         {
           "title": "设置本站地址和模型 KEY",
-          "body": "在准备启动 Claude 的同一个终端执行下方配置；地址用站点根地址，不加 /v1。这里只设置当前终端，不会改系统环境变量。",
+          "body": "在启动 Claude 的终端执行下方命令。命令会清除当前终端的 ANTHROPIC_API_KEY，把本站模型 KEY 写入 ANTHROPIC_AUTH_TOKEN。地址用站点根地址，不加 /v1。",
           "snippets": [
             0
           ]
         },
         {
           "title": "启动所选模型",
-          "body": "进入自己的项目目录后执行下方命令。--model 只选择本次会话的模型，不改原默认模型。",
+          "body": "进入自己的项目目录后执行下方命令。--model 原样传入所选模型 ID，只对本次会话生效，不改默认模型。",
           "snippets": [
             1
           ]
         },
         {
           "title": "检查连接",
-          "body": "在 Claude 中运行 /status，核对网关地址、认证来源和模型。第一次使用 API Key 时如出现授权提示，确认后再继续。"
+          "body": "在 Claude 中运行 /status，核对网关地址、认证来源和模型。"
         },
         {
           "title": "开始使用",
@@ -46,8 +46,7 @@
         }
       ],
       "notes": [
-        "通过 --model 原样传入所选 ID，不按 Claude、GLM 等模型名称做白名单判断。",
-        "ANTHROPIC_API_KEY 发送 x-api-key；ANTHROPIC_AUTH_TOKEN 发送 Bearer 凭据。本站示例使用前者。"
+        "本站使用 Bearer 认证。ANTHROPIC_AUTH_TOKEN 只填模型 KEY，不加 Bearer 前缀。"
       ],
       "sources": [
         {
@@ -1154,8 +1153,8 @@
     if (id === 'claude-code' && variant === 'vscode') steps = [
       {title: '安装 VS Code 扩展', body: '在 VS Code 扩展商店安装 Anthropic 的 Claude Code。此方案不要求在终端再执行 CLI 的 export。'},
       {title: '打开用户设置 JSON', body: '运行 Preferences: Open User Settings (JSON)。普通 VS Code 默认文件为 {vscodeFile}；Profile、Remote SSH 或 WSL 窗口请以该命令实际打开的位置为准，不要写入项目的 .vscode/settings.json。'},
-      {title: '合并连接配置', body: '将下方 claudeCode.environmentVariables 合并到用户设置；同名项替换，不重复追加。清除已有 ANTHROPIC_AUTH_TOKEN 冲突项。API Key 用本站模型 KEY，不能填用户 PAT。', snippets: [0]},
-      {title: '重载并选择模型', body: '保存 settings.json，运行 Developer: Reload Window。在 Claude 扩展的模型菜单选择新增模型；ANTHROPIC_CUSTOM_MODEL_OPTION 只添加可选项，不改原默认模型。'},
+      {title: '合并连接配置', body: '将下方 claudeCode.environmentVariables 合并到用户设置；同名项替换，不重复追加。ANTHROPIC_AUTH_TOKEN 填本站模型 KEY，ANTHROPIC_API_KEY 留空。不要填用户 PAT。', snippets: [0]},
+      {title: '重载 VS Code', body: '保存 settings.json，运行 Developer: Reload Window。配置只设置网关地址和认证信息，模型由你在 Claude 扩展中选择。'},
       {title: '核对调用', body: '新建会话并手动发一条短消息，在本站使用日志核对。若仍要求登录，检查的是 VS Code 用户设置里的环境变量，而不是另一个终端的 export。'},
     ];
     if (id === 'codex' && variant !== 'cli') steps = item.steps.map((step, index) => index === 4 ? {
@@ -1223,12 +1222,12 @@
       case 'claude-code': {
         if (selected.variant === 'vscode') return [block('Claude Code · VS Code 用户设置（合并勿覆盖）', 'json',
           json({'claudeCode.environmentVariables': [
-            {name: 'ANTHROPIC_BASE_URL', value: origin}, {name: 'ANTHROPIC_API_KEY', value: key},
-            {name: 'ANTHROPIC_CUSTOM_MODEL_OPTION', value: model},
+            {name: 'ANTHROPIC_BASE_URL', value: origin}, {name: 'ANTHROPIC_AUTH_TOKEN', value: key},
+            {name: 'ANTHROPIC_API_KEY', value: ''},
           ]}), true, filePaths.vscodeFile)];
-        const clear = platform === 'powershell' ? 'Remove-Item Env:ANTHROPIC_AUTH_TOKEN -ErrorAction SilentlyContinue' : 'unset ANTHROPIC_AUTH_TOKEN';
-        return [block('Claude Code CLI · 当前终端环境（x-api-key）', shellLanguage(platform),
-          [clear, env('ANTHROPIC_BASE_URL', origin, platform), env('ANTHROPIC_API_KEY', key, platform)].join('\n')),
+        const clear = platform === 'powershell' ? 'Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue' : 'unset ANTHROPIC_API_KEY';
+        return [block('Claude Code CLI · 当前终端环境（Bearer）', shellLanguage(platform),
+          [clear, env('ANTHROPIC_BASE_URL', origin, platform), env('ANTHROPIC_AUTH_TOKEN', key, platform)].join('\n')),
           launch('claude', model, platform)];
       }
       case 'codex':
