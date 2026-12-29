@@ -45,10 +45,12 @@ try {
   await cost.focus();
   const formula = page.locator('#money-tooltip');
   await formula.waitFor();
-  const lines = await formula.innerText();
-  assert.match(lines,/计价输入 10 × 2 \+ 输出 2 × 10/);
-  assert.match(lines,/试算合计：\$ 0\.00004/);
-  assert.match(lines,/实际消费金额：\$ 1/);
+  assert.equal(await formula.locator('.bill-actual strong').innerText(),'$ 1');
+  assert.equal(await formula.locator('.bill-metric strong').first().innerText(),'$ 0.00004');
+  await cost.press('Enter');
+  assert.equal(await formula.locator('summary:focus').count(),1);
+  await page.keyboard.press('Enter');
+  assert.match(await formula.locator('.bill-formula').innerText(),/计价输入 10 × 2 \+ 输出 2 × 10/);
   await page.keyboard.press('Escape');
   // Unsubmitted edits must not leak into either workbook.
   await page.locator('#start').fill('2026-10-10T00:00');

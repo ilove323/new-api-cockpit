@@ -18,7 +18,10 @@ const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/p
   {cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},encoding:'utf8'});
 assert.equal(rendered.status,0,rendered.stderr);
 const fixture=JSON.parse(rendered.stdout);
-const record={user_id:12,username:'账号甲',display_name:'',model_name:'fixture-model',request_count:4,amount:'2',total_tokens:100,input_tokens:50,output_tokens:50,cache_read_tokens:0,cache_write_tokens:0,group_ratio:'1',input_price:'2',output_price:'4',cache_price:'0.0049',write_price:'2.5'};
+const prices={input_price:'2',output_price:'4',cache_price:'0.0049',write_price:'2.5'};
+const record={user_id:12,username:'账号甲',display_name:'',model_name:'fixture-model',request_count:4,amount:'2',total_tokens:100,input_tokens:50,output_tokens:50,cache_read_tokens:0,cache_write_tokens:0,group_ratio:'1',...prices,
+  cost_formula:{mode:'historical',prices,calculated:'0.0003',
+    buckets:[{ratio:'1',request_count:4,terms:[{label:'计价输入',tokens:50,price:'2'},{label:'输出',tokens:50,price:'4'},{label:'缓存读',tokens:0,price:'0.0049'}],calculated:'0.0003',actual:'2'}]}};
 const channelRows=[
   {channel_id:1,channel_name:'渠道 A',amount:'2',user_count:2,request_count:4,users:[
     {user_id:12,username:'账号甲',display_name:'',amount:'1.5',percentage:'75',request_count:3},
@@ -97,18 +100,37 @@ async function verify(browser,viewport){
     await page.locator('[data-column-toggle="amount_per_million"]').check();
     await page.locator('.column-picker > summary').click();
     const perMillion=page.locator('#rows [data-column="amount_per_million"]');
-    const inputPrice=page.locator('#rows [data-column="input_price"]');
-    const cachePrice=page.locator('#rows [data-column="cache_price"]');
     const amount=page.locator('#rows [data-column="amount"]');
+    async function checkAmountPrices(actual,input,output,read,write,keyboard=false){
+      if(keyboard)await amount.focus();else await amount.hover();
+      const panel=page.locator('#money-tooltip');
+      assert.equal(await panel.locator('.bill-actual strong').innerText(),actual);
+      assert.deepEqual(await panel.locator('.bill-items td').allTextContents(),['输入','50',input,'输出','50',output]);
+      assert.equal(await panel.locator('.bill-formula').isVisible(),false);
+      if(keyboard){
+        await amount.press('Enter');
+        assert.equal(await panel.locator('summary:focus').count(),1);
+        await page.keyboard.press('Enter');
+      }else await panel.locator('summary').click();
+      await panel.locator('.bill-formula').waitFor();
+      assert.deepEqual(await panel.locator('.bill-more .detail-pair strong').allTextContents(),[read,write]);
+      assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      await page.keyboard.press('Escape');
+      assert.equal(await panel.isVisible(),false);
+      if(keyboard)assert.equal(await amount.evaluate(el=>document.activeElement===el),true);
+    }
+    for(const key of Object.keys(prices)){
+      assert.equal(await page.locator(`[data-column-toggle="${key}"],#usage-table [data-column="${key}"]`).count(),0);
+    }
     assert.equal(await page.locator('[data-detail-currency="CNY"]').getAttribute('aria-pressed'),'true');
-    assert.equal(await inputPrice.innerText(),'14.4');assert.equal(await amount.innerText(),'14.4');assert.equal(await perMillion.innerText(),'144,000');
-    assert.equal(await cachePrice.innerText(),'0.0353');
+    assert.equal(await amount.innerText(),'14.4');assert.equal(await perMillion.innerText(),'144,000');
+    await checkAmountPrices('¥ 14.4','14.4','28.8','0.03528','18');
     assert.equal(await page.locator('#amount').innerText(),'¥ 14.4');
     const requestsBeforeSwitch=usageCalls.length;
     const originalCell=await amount.elementHandle();
     await page.locator('[data-detail-currency="USD"]').click();
-    assert.equal(await inputPrice.innerText(),'2');assert.equal(await amount.innerText(),'2');assert.equal(await perMillion.innerText(),'20,000');
-    assert.equal(await cachePrice.innerText(),'0.0049');
+    assert.equal(await amount.innerText(),'2');assert.equal(await perMillion.innerText(),'20,000');
+    await checkAmountPrices('$ 2','2','4','0.0049','2.5',true);
     assert.equal(await page.locator('#amount').innerText(),'¥ 14.4');
     await page.locator('[data-detail-currency="CNY"]').click();
     assert.equal(await originalCell.evaluate(cell=>cell.isConnected),true);
@@ -117,7 +139,7 @@ async function verify(browser,viewport){
     assert.equal(await page.locator('#chart .bar-value').innerText(),'¥ 14.4');
     await page.locator('[data-ranking-currency="USD"]').click();
     assert.equal(await page.locator('#chart .bar-value').innerText(),'$ 2');
-    assert.equal(await inputPrice.innerText(),'14.4');assert.equal(usageCalls.length,requestsBeforeSwitch);
+    assert.equal(await amount.innerText(),'14.4');assert.equal(usageCalls.length,requestsBeforeSwitch);
 
     assert.deepEqual(await page.locator('[data-ranking]').allTextContents(),['模型消费','用户 Token','用户消费','渠道分流']);
     await page.locator('#tab-model').focus();await page.keyboard.press('End');

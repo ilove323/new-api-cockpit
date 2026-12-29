@@ -62,7 +62,7 @@ function harness({search='',preferences,site='CNY',rate='1',usageRows=[row]}={})
     window:{location:{search,assign:url=>{context.exportURL=url;}},addEventListener(){}},
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
     document:{getElementById:get,createElement:tag=>{const el=new Element();el.tag=tag;return el;},createTextNode:text=>{const el=new Element();el.textContent=text;return el;},querySelectorAll:select,querySelector:selector=>select(selector)[0]||null},
-    hideMoneyTooltip(){},bindMoneyTooltip:(cell,formula)=>{cell.formula=formula;},
+    hideMoneyTooltip(){},bindDetailTooltip:(cell,formula)=>{cell.formula=formula;},
     rowMoneyFormula:row=>row.amount,totalMoneyFormula:(rows,amount)=>amount,
   };
   vm.createContext(context);
@@ -131,10 +131,10 @@ test('fourth ranking tab queries all channels for the displayed report, not unse
   await h.elements.get('tab-model').fire('click');
   assert.equal(h.elements.get('chart').attrs['aria-labelledby'],'tab-model');
 });
-test('usage rows, prices and footer format money independently of ratios and tokens',()=>{
+test('usage rows and footer format money independently of ratios and tokens',()=>{
   const h=harness();h.run(`snapshot={rows:[${JSON.stringify(row)}]};renderDetails()`);
   const cells=new Map(h.elements.get('rows').children[0].children.map(c=>[c.dataset.column,c]));
-  for(const [column,expected] of Object.entries({input_price:'2',output_price:'10.12',cache_price:'0.0049',write_price:'—',amount:'1,234.57',amount_per_million:'1,234.57',group_ratio:'3.456789',total_tokens:'1,000,000'})){
+  for(const [column,expected] of Object.entries({amount:'1,234.57',amount_per_million:'1,234.57',group_ratio:'3.456789',total_tokens:'1,000,000'})){
     assert.equal(cells.get(column).textContent,expected,column);
   }
   const footer=h.elements.get('totals').children[0].children.find(c=>c.dataset.column==='amount');
@@ -316,13 +316,73 @@ test('token detail and model-summary tables keep the same presentation-only form
     assert.equal(amount.textContent,'1,234.57');assert.equal(Number(amount.formula()),row.amount);
   }
 });
+test('old price selections show the amount instead of adding columns, even with all columns enabled',async()=>{
+  const prices=['input_price','output_price','cache_price','write_price'];
+  const h=harness({preferences:['username',...prices]});
+  assert.deepEqual([...h.run('visibleColumns()')],['username','amount']);
+  await h.run('query()');
+  await h.elements.get('show-all-columns').fire('click');
+  for(const key of prices){
+    assert.equal(h.columns.has(key),false);
+    assert.equal(h.headers.has(key),false);
+    for(const section of ['rows','totals']){
+      assert.ok(!h.elements.get(section).children[0].children.some(c=>c.dataset.column===key));
+    }
+  }
+  assert.ok(h.columns.get('write_1h_price').checked);
+  assert.ok(h.columns.get('image_input_price').checked);
+  assert.ok(h.columns.get('fixed_price').checked);
+});
+test('old token column choices collapse into the total without changing unrelated preferences',()=>{
+  for(const field of ['input_tokens','cache_read_tokens','write_12h_tokens','audio_output_tokens']){
+    const h=harness({preferences:['username',field,'amount']});
+    assert.deepEqual([...h.run('visibleColumns()')],['username','total_tokens','amount']);
+    assert.equal(h.headers.get('total_tokens').hidden,false);
+    assert.equal(h.columns.has(field),false);
+    assert.equal(h.headers.has(field),false);
+  }
+  const hidden=harness({preferences:['username','image_count']});
+  assert.equal(hidden.headers.get('total_tokens').hidden,true);
+});
+test('token breakdown uses the deduplicated row, grouped and filtered counts without fetching details',async()=>{
+  const usageRows=[
+    {...row,total_tokens:100,input_tokens:0,output_tokens:10,cache_read_tokens:80,cache_write_tokens:30,
+      write_short_tokens:12,write_1h_tokens:10,write_12h_tokens:8,image_input_tokens:20,image_cache_tokens:5,
+      audio_input_tokens:0,audio_output_tokens:2,report_id:'snapshot',row_id:1},
+    {...row,model_name:'second'},
+  ];
+  const h=harness({usageRows});
+  await h.run('query()');
+  const tokens=(parent,index=0)=>h.elements.get(parent).children[index].children.find(c=>c.dataset.column==='total_tokens');
+  const fields=cell=>Object.fromEntries(cell.formula().filter(Array.isArray));
+  assert.deepEqual([...h.columns.keys()].filter(k=>k.endsWith('_tokens')),['total_tokens']);
+  assert.equal(tokens('rows').textContent,'100');
+  assert.deepEqual(fields(tokens('rows')),{
+    '总 Token（去重）':'100','输入（不含缓存）':'0','输出':'10','缓存读取':'80','缓存写入':'30',
+    '普通写入':'12','1 小时写入':'10','12 小时写入':'8',
+    '图片输入':'20','图片缓存读':'5','图片输出':'—','音频输入':'0','音频输出':'2',
+  });
+  assert.equal(tokens('rows',1).formula().includes('多模态明细'),false);
+  assert.equal(tokens('rows',1).formula().includes('缓存写入明细'),false);
+  assert.equal(tokens('totals').textContent,'1,000,100');
+  assert.equal(fields(tokens('totals'))['图片缓存读'],'5');
+  h.run("setModelMode('summary');renderDetails()");
+  assert.deepEqual(fields(tokens('rows')),fields(tokens('totals')));
+  assert.equal(fields(tokens('rows'))['缓存读取'],'200,070');
+  h.select('model','model:second');h.run('renderDetails()');
+  assert.equal(tokens('totals').textContent,'1,000,000');
+  assert.equal(tokens('totals').formula().includes('多模态明细'),false);
+  assert.equal(h.requests.length,1);
+});
 test('unknown cache counts propagate to table totals rather than pretending zero',()=>{
   const h=harness();h.run(`snapshot={rows:[${JSON.stringify({...row,cache_read_tokens:null,input_tokens:null,total_tokens:null})}],totals:{duration_seconds:60}};renderSummary(snapshot.rows);renderDetails()`);
   assert.equal(h.elements.get('cache_read_tokens').textContent,'—');
   assert.equal(h.elements.get('total_tokens').textContent,'—');
   assert.equal(h.elements.get('tpm').textContent,'—');
   const footer=h.elements.get('totals').children[0].children;
-  assert.equal(footer.find(c=>c.dataset.column==='cache_read_tokens').textContent,'—');
+  const total=footer.find(c=>c.dataset.column==='total_tokens');
+  assert.equal(total.textContent,'—');
+  assert.equal(Object.fromEntries(total.formula().filter(Array.isArray))['缓存读取'],'—');
   assert.equal(footer.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
 });
 test('log action is the last cell and safely filters user/model logs within the Beijing report period',()=>{
@@ -408,24 +468,26 @@ test('log time bounds preserve legacy dates, minute precision, and inclusive sin
     assert.equal(h.run(`newApiLogsURL(${JSON.stringify(row)})`),null);
   }
 });
-test('CNY site: detail toggle covers prices and totals in place without querying or mutating data',async()=>{
-  const h=harness({rate:'7.2'}),currency=h.context.window.CockpitReportCurrency;
+test('CNY site: detail toggle covers optional prices and totals in place without querying or mutating data',async()=>{
+  const h=harness({rate:'7.2',preferences:['amount','total_tokens','group_ratio','amount_per_million','image_input_price','image_output_price','image_cache_price','write_1h_price'],
+    usageRows:[{...row,image_input_price:2,image_output_price:10.123456,image_cache_price:0.0049,write_1h_price:null}]});
+  const currency=h.context.window.CockpitReportCurrency;
   await h.run('query()');
   const count=h.requests.length,first=h.elements.get('rows').children[0];
   const read=column=>h.elements.get('rows').children[0].children.find(c=>c.dataset.column===column).textContent;
   const controls=h.context.document.querySelectorAll('[data-detail-currency]');
-  assert.equal(currency.currency,'CNY');assert.equal(read('input_price'),'14.4');
-  assert.equal(read('output_price'),'72.89');assert.equal(read('cache_price'),'0.0353');assert.equal(read('write_price'),'—');
+  assert.equal(currency.currency,'CNY');assert.equal(read('image_input_price'),'14.4');
+  assert.equal(read('image_output_price'),'72.89');assert.equal(read('image_cache_price'),'0.0353');assert.equal(read('write_1h_price'),'—');
   assert.equal(read('amount'),'8,888.89');assert.equal(read('amount_per_million'),'8,888.89');
   assert.equal(read('group_ratio'),'3.456789');assert.equal(read('total_tokens'),'1,000,000');
   assert.match(h.elements.get('usage-exchange-rate').textContent,/1 USD = 7.2 RMB/);
   const before=h.run('JSON.stringify(snapshot.rows)');
   for(let i=0;i<4;i++){
     await controls.find(b=>b.dataset.detailCurrency==='USD').fire('click');
-    assert.equal(read('input_price'),'2');assert.equal(read('amount'),'1,234.57');
+    assert.equal(read('image_input_price'),'2');assert.equal(read('amount'),'1,234.57');
     assert.match(h.elements.get('usage-price-unit').textContent,/USD/);
     await controls.find(b=>b.dataset.detailCurrency==='CNY').fire('click');
-    assert.equal(read('input_price'),'14.4');assert.equal(read('amount'),'8,888.89');
+    assert.equal(read('image_input_price'),'14.4');assert.equal(read('amount'),'8,888.89');
   }
   assert.equal(h.requests.length,count);
   assert.equal(h.elements.get('rows').children[0],first);
@@ -492,15 +554,15 @@ test('historical prices never borrow a current tier, and filtering removes unrel
   await h.run('query()');
   const el=id=>h.elements.get(id);
   assert.match(el('status').textContent,/历史价格/);
-  const price=()=>el('rows').children[0].children.find(c=>c.dataset.column==='input_price').textContent;
-  assert.equal(price(),'—');
+  const price=()=>h.run('selectedRows()[0].input_price');
+  assert.equal(price(),null);
   await switchButton(h,'detail','USD').fire('click');
-  assert.equal(price(),'—');
+  assert.equal(price(),null);
   assert.equal(el('rows').children[0].children.find(c=>c.dataset.column==='amount').textContent,'1,234.57');
   h.select('model','model:known');
   await el('model-options').querySelectorAll('input:checked')[0].fire('change');
   assert.equal(el('rows').children.length,1);
-  assert.equal(price(),'2');
+  assert.equal(price(),2);
   assert.doesNotMatch(el('status').textContent,/历史价格|未配置/);
   assert.equal(h.requests.length,1);
 });

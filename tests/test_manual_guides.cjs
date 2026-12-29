@@ -271,9 +271,17 @@ test('POSIX quotes round-trip shell metacharacters using only a mocked curl buil
     assert.ok(args.includes(protocol === 'anthropic' ? 'x-api-key: ' + key : 'Authorization: Bearer ' + key));
     assert.ok(!body.model.includes(key));
   }
-  for (const [id, name] of [['claude-code', 'ANTHROPIC_API_KEY']]) {
-    const shell = build(id, options({model, key})).find(part => part.language === 'bash').content;
-    const output = execFileSync('/bin/sh', ['-c', shell + '\nprintf "%s" "$' + name + '"'], {env: {PATH: '/nonexistent'}, encoding: 'utf8'});
+});
+
+test('Claude Code replaces stale credentials with the selected Bearer token in the current shell', () => {
+  const key = "fixture-'$HOME-$(false)-;|&< >";
+  for (const platform of ['macos', 'linux']) {
+    const shell = build('claude-code', options({platform, key}))[0].content;
+    const check = 'test -z "${ANTHROPIC_API_KEY+x}" && printf "%s" "$ANTHROPIC_AUTH_TOKEN"';
+    const output = execFileSync('/bin/sh', ['-c', shell + '\n' + check], {
+      env: {PATH: '/nonexistent', ANTHROPIC_API_KEY: 'old-key', ANTHROPIC_AUTH_TOKEN: 'old-token'},
+      encoding: 'utf8',
+    });
     assert.equal(output, key);
   }
 });
@@ -285,7 +293,9 @@ test('PowerShell uses single-quoted literals and version-safe curl.exe argument 
   const codex = build('codex', options({platform: 'powershell', key, model}));
   assert.equal(JSON.parse(codex[1].content).OPENAI_API_KEY, key);
   const claude = content('claude-code', {platform: 'powershell', key, model});
-  assert.ok(claude.includes('$env:ANTHROPIC_API_KEY = ' + psLiteral(key)));
+  assert.match(claude, /^Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue$/m);
+  assert.ok(claude.includes('$env:ANTHROPIC_AUTH_TOKEN = ' + psLiteral(key)));
+  assert.doesNotMatch(claude, /\$env:ANTHROPIC_API_KEY\s*=/);
   assert.ok(claude.includes('claude --model=' + psLiteral(model)));
   assert.ok(!claude.includes('ANTHROPIC_MODEL'));
   for (const protocol of ['chat', 'responses', 'anthropic']) {
@@ -319,7 +329,7 @@ test('PowerShell typographic single quotes are escaped, not treated as shell del
     assert.fail('missing closing quote');
   };
   const shell = content('claude-code', {platform: 'powershell', model, key}).split('\n');
-  assert.equal(decode(shell.find(line => line.startsWith('$env:ANTHROPIC_API_KEY = ')).split(' = ')[1]), key);
+  assert.equal(decode(shell.find(line => line.startsWith('$env:ANTHROPIC_AUTH_TOKEN = ')).split(' = ')[1]), key);
   assert.equal(decode(shell.find(line => line.startsWith('claude --model=')).slice('claude --model='.length)), model);
   const curl = content('curl', {platform: 'powershell', model, key});
   assert.equal(JSON.parse(decode(curl.split('--data-raw ')[1])).model, model);
@@ -351,8 +361,8 @@ test('connection configs never pin a default model, role mapping, fallback or mo
   }
   const claude = JSON.parse(build('claude-code', options({variant: 'vscode'}))[0].content);
   assert.deepEqual(claude, {'claudeCode.environmentVariables': [
-    {name: 'ANTHROPIC_BASE_URL', value: origin}, {name: 'ANTHROPIC_API_KEY', value: 'API_KEY'},
-    {name: 'ANTHROPIC_CUSTOM_MODEL_OPTION', value: 'fixture-model'},
+    {name: 'ANTHROPIC_BASE_URL', value: origin}, {name: 'ANTHROPIC_AUTH_TOKEN', value: 'API_KEY'},
+    {name: 'ANTHROPIC_API_KEY', value: ''},
   ]});
 });
 
