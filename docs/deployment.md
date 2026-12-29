@@ -33,7 +33,7 @@ docker network ls -q | xargs -r docker network inspect -f '{{.Name}} {{range .IP
 ```bash
 set -euo pipefail
 umask 077
-TAG=v0.6.2
+TAG=v0.6.3
 ROOT=/root/new-api
 WORK=$(mktemp -d /var/tmp/cockpit-kit.XXXXXXXX)
 PKG="new-api-cockpit-$TAG-deploy.tar.gz"
