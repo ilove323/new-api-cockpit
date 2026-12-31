@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from new_api_cockpit import client_downloads
+from new_api_cockpit import __version__, client_downloads
 from new_api_cockpit.app import app
 
 
@@ -31,6 +31,7 @@ class ServerImageTest(unittest.TestCase):
         self.assertEqual(os.getuid(), 10001)
         self.assertEqual(Path.cwd(), Path("/app"))
         self.assertRegex(version("new-api-cockpit"), r"^\d+\.\d+\.\d+$")
+        self.assertEqual(__version__, version("new-api-cockpit"))
         self.assertIsNone(shutil.which("node"))
         for name in (
             ".git",

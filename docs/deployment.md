@@ -115,6 +115,8 @@ cd /root/new-api
 
 全量站应只有 `nginx`、`new-api`、`postgres`、`redis`、`cockpit` 五个常驻服务。镜像与声明一致、Nginx 语法通过，应用应显示 `web=200 image=200 chat=200`，关闭聊天时不显示 chat。v0.6.0 的监控库有 21 个迁移。只装网关时没有 Cockpit 检查。
 
+登录后，页头站点名称旁显示 Cockpit 版本，与 API 文档中的版本一致。它不是 New API 或 VS Code 插件的版本。多个开发提交可能共用同一版本号，核对具体测试镜像请看 `./ctl status`。
+
 以域名站为例：
 
 ```bash
