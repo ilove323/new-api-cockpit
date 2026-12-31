@@ -5,11 +5,13 @@ from session_fixture import fixture_identity, session_auth
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import tomllib
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from new_api_cockpit.app import app
+from new_api_cockpit.openapi import document
 
 
 ROOT = Path(__file__).resolve().parents[1] / "src/new_api_cockpit"
@@ -67,6 +69,26 @@ class UITest(unittest.TestCase):
             response.close()
             self.assertIn("Fixture &lt;site&gt;", body)
             return Page(body)
+
+    def test_header_and_api_show_the_project_version_for_both_roles(self):
+        project = tomllib.loads((ROOT.parents[1] / "pyproject.toml").read_text())
+        version = project["project"]["version"]
+        self.assertEqual(document()["info"]["version"], version)
+        for route, role in (("statistics/", 100), ("manual", 1)):
+            with (
+                self.subTest(route=route),
+                patch(
+                    "new_api_cockpit.app.request_identity",
+                    side_effect=lambda: {**fixture_identity(), "role": role},
+                ),
+                patch("new_api_cockpit.app.load_site_name", return_value="测试站点"),
+                self.client.get("/cockpit/" + route, auth=self.auth) as response,
+            ):
+                self.assertEqual(response.status_code, 200)
+                body = response.get_data(as_text=True)
+                header = body.split("</header>", 1)[0]
+                self.assertIn(f">v{version}</span>", header)
+                self.assertEqual(body.count('class="cockpit-version"'), 1)
 
     def test_four_pages_share_shell_theme_and_unique_ids(self):
         for route in ("statistics", "users", "keys", "operations"):

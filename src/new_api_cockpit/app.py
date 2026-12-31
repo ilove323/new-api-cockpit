@@ -25,7 +25,7 @@ from flask import (
 from flask.json.provider import DefaultJSONProvider
 import psycopg
 from werkzeug.exceptions import HTTPException
-from new_api_cockpit import user_pat, balance, model_settings
+from new_api_cockpit import __version__, user_pat, balance, model_settings
 from new_api_cockpit import pat_permissions
 from new_api_cockpit import scopes as scope_backend
 from new_api_cockpit.statistics_assets import asset_url, statistics_asset
@@ -82,7 +82,9 @@ app = Flask(__name__, static_url_path="/cockpit/static")
 app.add_url_rule(
     "/cockpit/static/statistics.<any(css,js):ext>", view_func=statistics_asset
 )
-app.jinja_env.globals["statistics_asset_url"] = asset_url
+app.jinja_env.globals.update(
+    statistics_asset_url=asset_url, cockpit_version=__version__
+)
 PAT_ONLY_ENDPOINTS = {"balance_api", "balance_alert_api"}
 # Every other route keeps its administrator requirement, including new routes.
 USER_ENDPOINTS = {

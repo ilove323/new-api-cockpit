@@ -16,7 +16,7 @@ const rendered=spawnSync(process.env.COCKPIT_PYTHON||path.join(root,'.venv/bin/p
   +' print(render_template("manual.html",site_name="模型使用离线检查"))'],
   {cwd:root,env:{...process.env,PYTHONPATH:path.join(root,'src')},encoding:'utf8'});
 assert.equal(rendered.status,0,rendered.stderr);
-const mime={'.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2','.webp':'image/webp'};
+const mime={'.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2','.webp':'image/webp','.png':'image/png'};
 async function verify(browser,viewport){
   const context=await browser.newContext({viewport}),page=await context.newPage(),calls=[],errors=[];
   page.on('pageerror',error=>errors.push(error.message));
@@ -46,7 +46,7 @@ async function verify(browser,viewport){
     await page.goto(origin+'/cockpit/manual');
     await page.locator('#manual-token').selectOption('1');
     await page.locator('#manual-model').selectOption('fixture-model');
-    assert.equal(await page.locator('#manual-tools option').count(),15);
+    assert.equal(await page.locator('#manual-tools option').count(),manual.guides.length);
     const before=calls.length;let cases=0;
     await page.locator('#manual-token-info summary').click();
     assert.equal(await page.locator('#manual-limit-value').innerText(),'¥ 2.56');
@@ -60,12 +60,33 @@ async function verify(browser,viewport){
       await page.locator('#manual-tools').selectOption(guide.id);
       for(const variant of guide.variants||[{id:''}]){
         if(variant.id)await page.locator('#manual-variant').selectOption(variant.id);
-        for(const platform of ['macos','windows','linux']){
+        const targets=guide.id==='cc-switch'?['claude-code','codex']:[undefined];
+        for(const target of targets) for(const platform of ['macos','windows','linux']){
+          if(target)await page.selectOption('#manual-target',target);
           await page.locator('#manual-platform').selectOption(platform);
           for(const protocol of manual.resolve(guide.id,{variant:variant.id,platform}).protocols){
             await page.locator('#manual-protocol').selectOption(protocol);
-            const expected=manual.build(guide.id,{origin,model:'fixture-model',variant:variant.id,platform,protocol});
+            const expected=manual.build(guide.id,{origin,model:'fixture-model',variant:variant.id,platform,protocol,target});
+            const tutorial=manual.resolve(guide.id,{variant:variant.id,platform,protocol,target});
             assert.equal(await page.locator('.manual-step-example').count(),expected.length);
+            assert.equal(await page.locator('#manual-sources a').count(),tutorial.sources.length,guide.id);
+            assert.equal(await page.locator('.manual-step-links a').count(),1+tutorial.steps.filter(s=>s.reference).length,guide.id);
+            assert.deepEqual(await page.locator('.manual-screenshot img').evaluateAll(imgs=>imgs.map(i=>i.getAttribute('src'))),
+              tutorial.steps.filter(s=>s.image).map(s=>s.image.src),guide.id);
+            if(guide.id==='github-copilot'){
+              const copy=page.getByRole('button',{name:'复制模型 JSON'});
+              assert.ok(await copy.isDisabled(),'no stale model specs on switching protocol');
+              const spec=page.locator('.manual-model-spec');
+              await spec.locator('[name=contextWindow]').fill('64000');
+              await spec.locator('[name=maxOutputTokens]').fill('64000');
+              await spec.locator('[name=toolCalling]').selectOption('true');
+              await spec.locator('[name=vision]').selectOption('false');
+              assert.ok(await copy.isDisabled(),'the output cannot take the whole context');
+              await spec.locator('[name=maxOutputTokens]').fill('4096');
+              await copy.click();
+              const entry=await page.evaluate(()=>JSON.parse(window.fixtureClipboard));
+              assert.deepEqual(entry,{...expected[1].copilotModel,contextWindow:64000,maxOutputTokens:4096,toolCalling:true,vision:false});
+            }
             assert.equal(await page.locator('.manual-step-example > .manual-copy-actions > button:disabled').count(),0);
             assert.ok(!(await page.locator('body').innerText()).includes(key));
             assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,`${guide.id}/${platform}/${protocol}: page overflow`);
@@ -74,11 +95,11 @@ async function verify(browser,viewport){
         }
       }
     }
-    assert.equal(cases,114);assert.equal(calls.length,before,'Tool/OS/protocol changes must not request upstream');
+    assert.equal(cases,129);assert.equal(calls.length,before,'Tool/OS/protocol changes must not request upstream');
     await page.locator('#manual-tools').selectOption('deepseek-harness');
     await page.locator('#manual-protocol').selectOption('responses');
     const fields=page.locator('#manual-example-1 .manual-field-row');
-    await fields.filter({has:page.locator('dt',{hasText:'基础 URL'})}).getByRole('button').click();
+    await fields.filter({has:page.locator('dt',{hasText:'API 地址'})}).getByRole('button').click();
     assert.equal(await page.evaluate(()=>window.fixtureClipboard),origin+'/v1');assert.equal(calls.length,before);
     await fields.filter({has:page.locator('dt',{hasText:'API 密钥'})}).getByRole('button').click();
     await page.waitForFunction(expected=>window.fixtureClipboard===expected,key);
@@ -138,22 +159,41 @@ async function verify(browser,viewport){
       assert.equal(body.model,'fixture-model');
       assert(protocol==='responses'?body.input:Array.isArray(body.messages));
     }
+    await page.selectOption('#manual-tools','github-copilot');
+    await page.getByRole('button',{name:'复制 API Key（含 KEY）',exact:true}).click();
+    await page.waitForFunction(expected=>window.fixtureClipboard===expected,key);
+    assert.ok(!(await page.content()).includes(key));
     const keyReads=calls.filter(call=>call.endsWith('/key')).length;
-    assert.equal(keyReads,9); // One per credential copy: 1 field, 2 Claude, 3 Codex, 3 curl.
-    await page.selectOption('#manual-tools','trae');
-    const shots=page.locator('.manual-screenshot img');
-    assert.equal(await shots.count(),2);
-    for(const picture of await shots.all()){
-      await picture.scrollIntoViewIfNeeded();
-      const loaded=await picture.evaluate(async img=>{
-        await img.decode();
-        const rect=img.getBoundingClientRect();
-        return rect.width>0 && rect.height>0 && rect.left>=-1 && rect.right<=innerWidth+1
-          && Math.abs(rect.height-rect.width*img.naturalHeight/img.naturalWidth)<2
-          && new URL(img.src).origin===location.origin;
-      });
-      assert(loaded,'both reference images fit the available width without distortion');
+    assert.equal(keyReads,10); // One each for Harness and Copilot, 2 Claude, 3 Codex, 3 curl.
+    async function checkImages(count){
+      const shots=page.locator('.manual-screenshot img');
+      assert.equal(await shots.count(),count);
+      for(const picture of await shots.all()){
+        await picture.scrollIntoViewIfNeeded();
+        const loaded=await picture.evaluate(async img=>{
+          await img.decode();
+          const rect=img.getBoundingClientRect();
+          return rect.width>0 && rect.height>0 && rect.left>=-1 && rect.right<=innerWidth+1
+            && Math.abs(rect.height-rect.width*img.naturalHeight/img.naturalWidth)<2
+            && img.naturalWidth===Number(img.getAttribute('width')) && img.naturalHeight===Number(img.getAttribute('height'))
+            && img.closest('a').href===img.src && new URL(img.src).origin===location.origin;
+        });
+        assert(loaded,'reference images fit without distortion and link to the local original');
+      }
     }
+    await checkImages(2);
+    await page.selectOption('#manual-tools','deepseek-harness');
+    await checkImages(2);
+    await page.selectOption('#manual-tools','cc-switch');
+    await page.selectOption('#manual-target','claude-code');
+    await page.selectOption('#manual-protocol','responses');
+    await checkImages(1);
+    await page.selectOption('#manual-target','codex');
+    await checkImages(0);
+    await page.selectOption('#manual-protocol','anthropic');
+    await checkImages(1);
+    await page.selectOption('#manual-tools','trae');
+    await checkImages(2);
     assert.equal(calls.filter(call=>call.endsWith('/key')).length,keyReads);
     if(process.env.COCKPIT_MANUAL_SCREENSHOTS){
       fs.mkdirSync(process.env.COCKPIT_MANUAL_SCREENSHOTS,{recursive:true});
@@ -161,7 +201,7 @@ async function verify(browser,viewport){
       await page.screenshot({path:path.join(process.env.COCKPIT_MANUAL_SCREENSHOTS,`manual-${viewport.width}.png`)});
     }
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({offline:true,width:viewport.width,clients:15,cases,field_copy:true,key_reads:keyReads,parsed_toml:true,parsed_curl:true,no_extra_queries:true,no_overflow:true}));
+    console.log(JSON.stringify({offline:true,width:viewport.width,clients:manual.guides.length,cases,field_copy:true,key_reads:keyReads,parsed_toml:true,parsed_curl:true,no_extra_queries:true,no_overflow:true}));
   }finally{await context.close();}
 }
 (async()=>{

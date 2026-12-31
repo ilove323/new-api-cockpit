@@ -35,8 +35,52 @@ of unrelated Cockpit code or incorporate upstream authentication/job services.
 
 TRAE tutorial screenshots retain the original rights of their respective owners;
 they are not relicensed under this project's Apache License.
-Documentation: https://docs.trae.cn/ide_models
+Documentation: https://docs.trae.cn/ide_custom-models
 Files: src/new_api_cockpit/static/manual-images/trae-add.webp and trae-manage.webp.
 Original images:
 https://p9-arcosite.byteimg.com/tos-cn-i-goo7wpa0wc/f2d7930d44a54f42ba53ee3dd406cd59~tplv-goo7wpa0wc-topic.webp
 https://p9-arcosite.byteimg.com/tos-cn-i-goo7wpa0wc/46a23e003cdb40d899a55e72b555c469~tplv-goo7wpa0wc-topic.webp
+
+GitHub Copilot in VS Code tutorial screenshots (unmodified)
+----------------------------------------------------------
+Copyright (c) Microsoft Corporation. All rights reserved.
+Visual Studio Code documentation, Creative Commons Attribution 3.0 US:
+https://github.com/microsoft/vscode-docs/blob/main/LICENSE.md
+https://creativecommons.org/licenses/by/3.0/us/
+copilot-models.png: Language Models editor
+https://github.com/microsoft/vscode-docs/blob/main/docs/agent-customization/images/language-models/language-models-editor.png
+copilot-provider.png: Reconfigure a model provider
+https://github.com/microsoft/vscode-docs/blob/main/docs/agent-customization/images/language-models/reconfigure-model-provider.png
+
+Model setup screenshots (unmodified upstream PNGs)
+---------------------------------------------------
+DeepSeek Harness: dsh-models.png, dsh-custom.png
+Copyright (c) 2026 DeepSeek
+https://github.com/deepseek-ai/deepseek-harness/tree/c66d0951286d8351e85186dc50d660ae2703ba4c/docs/user/guide
+Original files: providers-models-page.zh.png, providers-custom-form.zh.png
+
+CC Switch: cc-claude-responses.png, cc-codex-messages.png
+Copyright (c) 2025 Jason Young
+https://github.com/farion1231/cc-switch/tree/60e977cdca622636e9b0a7400de2b8a85625a070/docs/images
+Original files: claude-codex-routing/02-responses-provider-form.png,
+codex-claude-routing/02-claude-codex-provider-form.png
+
+The following MIT License applies to both sets of screenshots:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

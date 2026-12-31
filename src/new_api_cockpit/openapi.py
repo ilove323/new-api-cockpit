@@ -9,10 +9,9 @@ the authority; these annotations do not grant permissions.
 import json
 import re
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version
 
 from .expression_prices import PRICE_FIELDS, EXTRA_COUNTS
-from . import intelligence_policy as drawing_policy
+from . import __version__, intelligence_policy as drawing_policy
 
 
 def obj(properties=None, required=(), **extra):
@@ -2844,15 +2843,11 @@ def document():
         "description": "快照过期/账号或账本不匹配，重新查询报表。",
         "content": {"application/json": {"schema": ref("Error")}},
     }
-    try:
-        app_version = version("new-api-cockpit")
-    except PackageNotFoundError:
-        app_version = "development"
     return {
         "openapi": "3.1.0",
         "info": {
             "title": "New API Cockpit API",
-            "version": app_version,
+            "version": __version__,
             "description": "管理接口使用 New API 管理员 PAT 或管理员浏览器会话；manual、intelligence 和 image-studio 接口也允许启用的普通用户会话。image-studio 仅使用本人既有 KEY，管理员也不例外。PAT 不是模型调用 KEY，原值不添加 sk-。金额多为十进制字符串；balance/alert 使用 JSON number。写操作与真实计费操作须明确确认；确认头不是幂等键，认证失败不自动重放。结果不明确时查实际数据和 New API 日志，不自动重发。",
         },
         "servers": [{"url": "/", "description": "当前站点（保留协议、域名和端口）"}],

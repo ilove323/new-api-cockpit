@@ -72,11 +72,15 @@ test('multiple buckets group only equal prices, keeping per-bucket calculations 
 test('fixed and task bills keep their own units and never acquire a token conversion',()=>{
   const cost_formula={mode:'historical',prices:{},buckets:[{ratio:1,terms:[],actual:'2',calculated:'2'}],calculated:'2'};
   const common={amount:2,request_count:1,cost_formula};
-  const image=billFor({...common,billing_unit:'image',image_count:4,fixed_price:'0.5'},{rate:'7'});
+  const image=billFor({...common,billing_method:'expression',billing_unit:'image',image_count:4,fixed_price:'0.5'},{rate:'7'});
   assert.equal(image.unit,'RMB / 张');
   assert.deepEqual(Array.from(image.items[0]),['计费图片','4','3.5']);
+  assert.equal(Object.fromEntries(image.rules)['计费方式'],'表达式计费 · 按张');
+  assert.equal(Object.fromEntries(image.rules)['计费图片数'],undefined);
   assert.equal(image.formulas.length,0);
-  const task=billFor({...common,billing_unit:'task',task_counts:{seconds:10},task_rates:{seconds:'0.2'}},{currency:'USD'});
+  const task=billFor({...common,billing_unit:'task',task_plugin:'demo',image_count:3,historical_tier:'base',
+    task_counts:{seconds:10},task_rates:{seconds:'0.2'}},{currency:'USD'});
+  assert.deepEqual(Object.fromEntries(task.rules),{'计费方式':'任务','计费图片数':'3','任务插件':'demo','日志档位':'base'});
   assert.equal(task.unit,'USD');
   assert.deepEqual(Array.from(task.items[0]),['seconds','10','0.2']);
   assert.equal(task.formulas.length,0);

@@ -6,6 +6,7 @@
 .brand > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-mark { --ui-icon-size: 24px; color: var(--ui-primary); }
 .app-name { color: var(--ui-muted-text); font-size: 12px; white-space: nowrap; margin-left: 8px; }
+.cockpit-version { flex: none; padding: 2px 7px; border-radius: 6px; background: var(--ui-muted); color: var(--ui-muted-text); font-size: 11px; font-weight: 500; line-height: 1.4; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #updated { color: var(--ui-muted-text); font-size: 12px; }
 .app-sidebar { position: fixed; inset: var(--app-header-height) auto 0 0; width: var(--sidebar-width); z-index: 55; display: flex; flex-direction: column; gap: 8px; padding: 16px 12px; background: color-mix(in oklch, var(--ui-foreground) .5%, white); }
 .sidebar-heading { font-size: 11px; color: var(--ui-muted-text); padding: 4px 8px; margin: 0 0 4px; }

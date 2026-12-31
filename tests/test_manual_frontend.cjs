@@ -491,9 +491,21 @@ test('every client renders and copies all examples inside their own steps, never
         assert.equal(h.el('code').textContent, previews[snippet].content);
         assert.equal(h.el('preview').hidden, false);
         const count = h.calls.filter(call => call.url.endsWith('/key')).length;
+        let payload = expected[snippet].content;
+        if (expected[snippet].copilotModel) {
+          assert.equal(h.el('copy-key').disabled, true);
+          const controls = walk(h.example(snippet)).filter(n => n.name);
+          for (const node of controls) {
+            node.value = {contextWindow:'64000',maxOutputTokens:'4096',vision:'false',toolCalling:'true'}[node.name];
+            await node.fire(node.tagName==='SELECT'?'change':'input');
+          }
+          assert.equal(h.el('copy-key').disabled, false);
+          payload = JSON.stringify({...expected[snippet].copilotModel,
+            contextWindow:64000,maxOutputTokens:4096,toolCalling:true,vision:false}, null, 2);
+        }
         await h.fire('copy-key');
         assert.equal(h.calls.filter(call => call.url.endsWith('/key')).length - count, expected[snippet].containsKey ? 1 : 0);
-        assert.equal(h.writes.at(-1), expected[snippet].content);
+        assert.equal(h.writes.at(-1), payload);
         assert.equal(h.el('copy-status').textContent, '已复制。');
         assert.ok(!h.dom().includes(SECRET));
       }
@@ -598,21 +610,21 @@ test('official screenshots render local assets with source links, without clippi
   }
   const sourceLinks = find(h.el('steps')).filter(node => node.textContent === '官方截图');
   assert.equal(sourceLinks.length, 2);
-  assert.ok(sourceLinks.every(node => node.href === 'https://docs.trae.cn/ide_models' && node.rel === 'noopener noreferrer'));
+  assert.ok(sourceLinks.every(node => node.href === 'https://docs.trae.cn/ide_custom-models' && node.rel === 'noopener noreferrer'));
   assert.equal(h.calls.length, 1); // Only the personal token list, no image proxy or generation.
 });
 
 test('screenshot renderer rejects external images, path traversal and untrusted sources', async () => {
   const h = await harness();
   for (const image of [
-    {src: 'https://fixture.test/track.png', source: 'https://docs.trae.cn/ide_models'},
-    {src: '/cockpit/static/manual-images/../secret.png', source: 'https://docs.trae.cn/ide_models'},
+    {src: 'https://fixture.test/track.png', source: 'https://docs.trae.cn/ide_custom-models'},
+    {src: '/cockpit/static/manual-images/../secret.png', source: 'https://docs.trae.cn/ide_custom-models'},
     {src: '/cockpit/static/manual-images/fixture.webp', source: 'https://attacker.test/'},
   ]) {
     h.guides[1].steps[0].image = image;
     await h.tool(1);
-    const row = h.el('steps').children[0], body = row.children[1];
-    assert.ok(!body.children.some(node => node.tagName === 'FIGURE'));
+    const find = node => [node, ...node.children.flatMap(find)];
+    assert.ok(!find(h.el('steps')).some(node => node.tagName === 'FIGURE' || node.tagName === 'IMG'));
     await h.tool(0);
   }
 });
@@ -630,13 +642,13 @@ test('missing client protocols disables preview and copy without guessing chat',
   assert.equal(h.el('copy-key').disabled, true);
   assert.equal(h.el('preview').hidden, true); assert.match(h.el('protocol-help').textContent, /协议配置缺失/);
 });
-test('real content module: fifteen options, every official source, three systems and client protocols', async () => {
+test('real content module: sixteen options, every official source, three systems and client protocols', async () => {
   const h = await harness({actualGuides: true}); await h.choose();
-  assert.equal(h.guides.length, 15); assert.equal(h.el('tools').children.length, 15);
+  assert.equal(h.guides.length, 16); assert.equal(h.el('tools').children.length, h.guides.length);
   for (const [index, item] of h.guides.entries()) {
     await h.tool(index);
     assert.equal(h.el('sources').children.length, item.sources.length, `${item.id}: every official source must pass the whitelist`);
-    assert.deepEqual(h.el('sources').children.map(row => row.children[0].href), Array.from(item.sources, value => value.url));
+    assert.deepEqual(h.el('sources').children.map(row => row.children[0].href), Array.from(item.sources, value => new URL(value.url).href));
     for (const row of h.el('sources').children) assert.equal(row.children[0].rel, 'noopener noreferrer');
     for (const platform of ['macos', 'windows', 'linux']) {
       await h.fire('platform', 'change', platform);
@@ -669,7 +681,7 @@ test('field copy uses only its value; copying URL never reads KEY and copying KE
   await h.tool(h.guides.findIndex(item=>item.id==='deepseek-harness'));await h.fire('protocol','change','chat');
   const walk=node=>[node,...node.children.flatMap(walk)];
   const rows=walk(h.example(1)).filter(node=>node.className==='manual-field-row');
-  const url=rows.find(row=>row.children[0].textContent==='基础 URL');
+  const url=rows.find(row=>row.children[0].textContent==='API 地址');
   const key=rows.find(row=>row.children[0].textContent==='API 密钥');
   const calls=h.calls.length;
   await url.children[2].children[0].fire('click');await settle();
@@ -693,5 +705,9 @@ test('surface and OS selectors update real file paths and cancel pending credent
   assert.deepEqual(h.el('protocol').children.map(item=>[item.value,item.disabled]),[['chat',false],['responses',true],['anthropic',true]]);
   await h.fire('variant','change','cli');await h.fire('protocol','change','responses');
   assert.match(h.el('code').textContent,/openai-responses/);
-  await h.fire('protocol','change','anthropic');assert.match(h.el('code').textContent,/CODEBUDDY_BASE_URL/);
+  assert.equal(h.el('protocol').children.find(o=>o.value==='anthropic').disabled,true);
+  await h.fire('variant','change','ide');
+  assert.equal(h.el('protocol').value,'chat');
+  assert.match(h.el('code').textContent,/chat\/completions/);
+  assert.doesNotMatch(h.el('code').textContent,/openai-responses|CODEBUDDY_BASE_URL/);
 });

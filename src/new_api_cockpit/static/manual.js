@@ -51,7 +51,7 @@
   const model = () => state.models.find(item => item.id === state.modelId);
   const baseGuide = () => guides.find(item => item.id === state.guideId);
   const guide = () => typeof module?.resolve === 'function' && baseGuide()
-    ? module.resolve(state.guideId, {platform: state.platform, variant: state.variant, protocol: state.protocol}) : baseGuide();
+    ? module.resolve(state.guideId, {platform: state.platform, variant: state.variant, protocol: state.protocol, target: state.target}) : baseGuide();
   const session = () => document.querySelector('meta[name="cockpit-session"]')?.content || '';
   const declared = value => Array.isArray(value) ? [...new Set(value.filter(item => Object.hasOwn(protocolNames, item)))] : [];
   const ready = () => state.active && token()?.usable === true && !!model() && !!guide()
@@ -180,11 +180,13 @@
     $('protocol').disabled = !state.active || !model() || !state.protocol;
     for (const example of examples.filter(Boolean)) {
       const block = state.previews[example.index];
-      example.button.disabled = !ready() || !block || state.copying || !canClipboard();
+      const disabled = !ready() || !block || state.copying || !canClipboard();
+      example.button.disabled = disabled || (!!block?.copilotModel && !block.content);
       example.button.textContent = state.copying && state.snippet === example.index && state.field === -1 ? '正在复制…'
+        : block?.copilotModel ? '复制模型 JSON'
         : block?.fields ? (block.containsKey ? '复制全部字段（含 KEY）' : '复制全部字段')
           : (['bash', 'powershell'].includes(block?.language) ? '复制命令' : '复制配置') + (block?.containsKey === true ? '（含 KEY）' : '');
-      for (const field of example.fields || []) field.button.disabled = example.button.disabled;
+      for (const field of example.fields || []) field.button.disabled = disabled;
       if (state.active && !canClipboard() && !example.status.textContent) {
         example.status.textContent = '安全剪贴板不可用，请使用 HTTPS 或本机安全页面并允许剪贴板权限。';
         example.status.hidden = false; example.status.classList.toggle('error', true);
@@ -313,10 +315,10 @@
   const sourceHosts = new Set([
     'learn.chatgpt.com', 'platform.openai.com', 'developers.openai.com',
     'code.claude.com', 'platform.claude.com', 'cursor.com', 'forum.cursor.com',
+    'docs.grok.com', 'grok.com', 'code.visualstudio.com',
     'docs.trae.cn', 'docs.qoder.com', 'docs.openclaw.ai',
-    'workbuddy.cn', 'codebuddy.ai', 'codebuddy.cn', 'docs.cloudbase.net',
-    'claude.com', 'hermes-agent.nousresearch.com', 'pi.dev', 'chatboxai.app',
-    'curl.se', 'qoder.com', 'developers.cloudflare.com',
+    'workbuddy.cn', 'codebuddy.cn', 'claude.com', 'hermesagent.com',
+    'chatboxai.app', 'curl.se', 'qoder.com',
   ]);
   const githubSources = /^\/(?:farion1231\/cc-switch|chatboxai\/chatbox|openai\/codex|anthropics\/claude-code|NousResearch\/hermes-agent|earendil-works\/pi|deepseek-ai\/deepseek-harness)(?:\/|$)/i;
   function sourceURL(value) {
@@ -337,8 +339,50 @@
       if (item.fields !== undefined && (!Array.isArray(item.fields) || item.fields.some(field =>
         typeof field?.label !== 'string' || typeof field.value !== 'string' || typeof field.containsKey !== 'boolean'))) throw new Error('配置字段格式不完整。');
       return {title: text(item.title) || '配置片段', language: text(item.language), content: item.content,
-        containsKey: item.containsKey !== false, destination: text(item.destination), fields: item.fields};
+        containsKey: item.containsKey !== false, destination: text(item.destination), fields: item.fields, copilotModel: item.copilotModel};
     });
+  }
+  // The gateway catalog lists IDs, not the capabilities required by VS Code.
+  // Keep this editor local to one preview; never put a provider KEY in a model.
+  function copilotEditor(block, preview, status) {
+    const panel = element('fieldset', undefined, 'manual-model-spec');
+    panel.append(element('legend', '按模型和渠道实际规格填写'));
+    function control(title, name, choices) {
+      const label = element('label', title), input = element(choices ? 'select' : 'input');
+      input.name = name;
+      if (choices) {
+        input.append(option('', '请选择'), option('true', '支持'), option('false', '不支持'));
+      } else {
+        input.type = 'text'; input.inputMode = 'numeric'; input.placeholder = '正整数';
+      }
+      input.addEventListener(choices ? 'change' : 'input', update);
+      label.append(input); panel.append(label);
+      return input;
+    }
+    const context = control('总上下文窗口（Token）', 'contextWindow');
+    const output = control('最大输出（Token）', 'maxOutputTokens');
+    const tools = control('工具调用', 'toolCalling', true);
+    const vision = control('图片输入', 'vision', true);
+    const hint = element('p', '', 'hint'), pre = element('pre'), code = element('code');
+    pre.tabIndex = 0; pre.setAttribute('aria-label', '模型 JSON，不含 KEY');
+    pre.append(code); hint.setAttribute('aria-live', 'polite');
+    preview.append(panel, hint, pre);
+    function update() {
+      const limits = [context.value.trim(), output.value.trim()];
+      const [contextWindow, maxOutputTokens] = limits.map(Number);
+      const complete = limits.every(Boolean) && tools.value && vision.value;
+      const valid = limits.every(s => /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s))) && contextWindow > maxOutputTokens;
+      block.content = complete && valid ? JSON.stringify({...block.copilotModel,
+        contextWindow, maxOutputTokens, toolCalling: tools.value === 'true', vision: vision.value === 'true'}, null, 2) : '';
+      code.textContent = block.content; pre.hidden = !block.content;
+      hint.textContent = !complete ? '总窗口包含输入和输出。四项填齐后即可复制完整模型对象。'
+        : !valid ? '请输入正整数，最大输出必须小于总窗口。'
+          : tools.value === 'false' ? '该模型不支持工具调用，可能不会出现在 Agent 菜单中。' : '只复制一个模型对象，不含 KEY。';
+      hint.classList.toggle('error', !!complete && !valid);
+      status.textContent = ''; status.hidden = true;
+      controls();
+    }
+    update();
   }
   function exampleView(index, help, error) {
     const block = state.previews[index];
@@ -348,7 +392,7 @@
     hint.classList.toggle('error', error);
     const preview = element('div', undefined, 'manual-preview'); preview.hidden = !block;
     const heading = element('div', undefined, 'manual-code-heading');
-    const title = element('span', block?.destination ? '保存到：' + block.destination : block?.title), language = element('span', block?.language, 'hint');
+    const title = element('span', block?.destination ? '保存到：' + block.destination : block?.title), language = element('span', block?.copilotModel ? 'JSON' : block?.language, 'hint');
     const pre = element('pre'), code = element('code', block?.content);
     pre.tabIndex = 0; pre.setAttribute('aria-label', block?.title || '仅含占位符的配置示例');
     heading.append(title, language); pre.append(code); preview.append(heading, pre);
@@ -372,12 +416,20 @@
         view.fields.push({button: fieldButton, index: fieldIndex});
       });
       preview.append(list);
+      if (block.copilotModel) copilotEditor(block, preview, status);
     }
     button.addEventListener('click', () => {
       // Detached buttons from an earlier render cannot start a new KEY read.
       if (examples[index] === view) return copy(index);
     });
     return container;
+  }
+  function referenceLink(label, url) {
+    const href = sourceURL(url);
+    if (!href) return null;
+    const link = element('a', label);
+    link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    return link;
   }
   function renderGuide() {
     const item = guide(), selectedModel = model();
@@ -388,7 +440,7 @@
     $('tool-summary').textContent = item ? item.description + ' 支持协议：' + declared(item.protocols).map(value => protocolNames[value].split('（')[0]).join(' / ') + '。' : '';
     $('platform-help').textContent = item?.platformHint || '';
     $('guide-title').textContent = item?.title || '配置教程';
-    $('guide-description').textContent = text(item?.description);
+    $('guide-description').textContent = item?.checkedAt ? '资料核对：' + item.checkedAt : '';
     $('target-control').hidden = item?.id !== 'cc-switch';
     $('target').value = state.target;
     $('protocol-label').textContent = item?.id === 'cc-switch' ? 'CC Switch 上游协议'
@@ -430,41 +482,51 @@
     $('steps').replaceChildren();
     for (const [index, step] of (Array.isArray(item?.steps) ? item.steps : []).entries()) {
       const row = element('li', undefined, 'manual-step'), body = element('div');
-      body.append(element('h3', step.title), element('p', step.body));
-      if (index === 0) {
-        const href = sourceURL(item.installURL);
-        if (href) { const link = element('a', '打开官方安装说明'); link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer'; body.append(link); }
+      body.append(element('h3', step.title));
+      if (step.route) {
+        const path = element('div', undefined, 'manual-route');
+        for (const name of step.route.split(' → ')) path.append(element('span', name));
+        body.append(path);
       }
+      body.append(element('p', step.body));
+      const links = element('div', undefined, 'manual-step-links');
+      const install = index === 0 && referenceLink('打开官方安装说明', item.installURL);
+      const helpLink = step.reference && referenceLink(step.reference.title, step.reference.url);
+      if (install) links.append(install);
+      if (helpLink) links.append(helpLink);
+      if (links.children.length) body.append(links);
       for (const snippet of Array.isArray(step.snippets) ? step.snippets : []) {
         if (Number.isSafeInteger(snippet) && snippet >= 0 && !examples[snippet]) {
           body.append(exampleView(snippet, help, buildError));
         }
       }
-      const picture = step.image, href = sourceURL(picture?.source);
+      row.append(element('span', index + 1, 'manual-step-number'), body);
+      const picture = step.image, attribution = picture && referenceLink('官方截图', picture.source);
       // Official screenshots are bundled static assets. No remote image load,
       // HTML injection, arbitrary path, or account data in a third-party request.
-      if (picture && /^\/cockpit\/static\/manual-images\/[a-z0-9-]+\.(?:webp|png|jpg)$/.test(picture.src) && href) {
+      if (attribution && /^\/cockpit\/static\/manual-images\/[a-z0-9-]+\.(?:webp|png)$/.test(picture.src)) {
         const figure = element('figure', undefined, 'manual-screenshot');
         const link = element('a'), img = element('img');
         link.href = picture.src; link.target = '_blank'; link.rel = 'noopener noreferrer';
+        link.setAttribute('aria-label', '查看原图：' + picture.alt);
         img.src = picture.src; img.alt = text(picture.alt); img.loading = 'lazy'; img.decoding = 'async';
         if (Number.isSafeInteger(picture.width) && picture.width > 0) img.width = picture.width;
         if (Number.isSafeInteger(picture.height) && picture.height > 0) img.height = picture.height;
         link.append(img);
-        const caption = element('figcaption'), attribution = element('a', '官方截图');
-        attribution.href = href; attribution.target = '_blank'; attribution.rel = 'noopener noreferrer';
-        caption.append(element('span', picture.caption), attribution); figure.append(link, caption); body.append(figure);
+        const caption = element('figcaption');
+        caption.append(element('span', picture.caption), attribution); figure.append(link, caption);
+        row.classList.toggle('manual-illustrated', true);
+        row.append(figure);
       }
-      row.append(element('span', index + 1, 'manual-step-number'), body); $('steps').append(row);
+      $('steps').append(row);
     }
     $('notes').replaceChildren();
     for (const note of Array.isArray(item?.notes) ? item.notes : []) $('notes').append(element('li', note));
     $('sources').replaceChildren();
     for (const source of Array.isArray(item?.sources) ? item.sources : []) {
-      const href = sourceURL(source.url);
-      if (!href) continue;
-      const row = element('li'), link = element('a', source.title || '官方说明');
-      link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      const link = referenceLink(source.title || '官方说明', source.url);
+      if (!link) continue;
+      const row = element('li');
       row.append(link); $('sources').append(row);
     }
     if (!$('sources').children.length) $('sources').append(element('li', '暂无官方资料链接。'));
@@ -493,6 +555,7 @@
     state.field = field;
     if (!ready()) return;
     const preview = state.previews[index];
+    if (field === -1 && preview.copilotModel && !preview.content) return;
     if (field !== -1 && !preview.fields?.[field]) return;
     const withKey = (field === -1 ? preview : preview.fields[field]).containsKey !== false;
     if (!canClipboard()) { copyMessage('安全剪贴板不可用；本页不会展示真实 KEY 作为后备方案。', true); return; }

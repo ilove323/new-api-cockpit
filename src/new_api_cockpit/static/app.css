@@ -57,7 +57,7 @@
 #usage-table [data-column=logs] { text-align: center; }
 .usage-log-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 6px; border-radius: 8px; }
 .usage-log-link:hover { background: var(--ui-accent); }
-.failure-requests, .price-breakdown { white-space: pre-line !important; line-height: 1.7; }
+.failure-requests { white-space: pre-line !important; line-height: 1.7; }
 .detail-cell { cursor: help; text-decoration: underline dotted var(--ui-muted-text); text-underline-offset: 4px; }
 .money-tooltip { position: fixed; z-index: 1000; width: 448px; max-width: calc(100vw - 16px); max-height: min(640px,calc(100dvh - 16px)); overflow: auto; overscroll-behavior: contain; padding: 16px; border: 1px solid var(--ui-border); border-radius: 16px; background: var(--ui-background); box-shadow: 0 8px 24px #0000001a; color: var(--ui-foreground); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .money-tooltip p { margin: 6px 0; }

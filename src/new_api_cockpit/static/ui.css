@@ -99,8 +99,7 @@ details > summary::-webkit-details-marker { display: none; }
 .column-picker > summary::before { content: ''; width: 16px; height: 16px; background: currentColor; mask: url("icons/columns-3.svg") center/contain no-repeat; }
 .filter-menu, .column-menu, .picker-options, .management-picker > div { position: absolute; top: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 2px; min-width: 240px; width: max-content; max-width: min(390px, calc(100vw - 32px)); max-height: 320px; overflow: auto; padding: 6px; background: var(--ui-background); border: 1px solid var(--ui-border); border-radius: 13px; box-shadow: 0 8px 24px #00000014; }
 .column-menu { left: auto; right: 0; grid-template-columns: repeat(2,minmax(140px,1fr)); width: 350px; }
-.column-menu > button, .column-menu > strong { grid-column: 1/-1; }
-.column-menu > strong { border-top: 1px solid var(--ui-border); padding: 7px 6px 2px; font-size: 13px; }
+.column-menu > button { grid-column: 1/-1; }
 :is(.filter-menu,.column-menu,.picker-options,.management-picker > div) > label { color: var(--ui-foreground); flex-direction: row; align-items: center; gap: 8px; min-height: 32px; padding: 4px 6px; border-radius: 8px; font-size: 14px; cursor: pointer; white-space: nowrap; }
 :is(.filter-menu,.column-menu,.picker-options,.management-picker > div) > label:hover { background: var(--ui-muted); }
 :is(.filter-menu,.management-picker > div) > input[type=search] { position: sticky; top: 0; z-index: 1; width: 100%; background: var(--ui-background); border-radius: 8px; margin-bottom: 4px; }
