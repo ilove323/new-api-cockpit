@@ -13,16 +13,14 @@ const writeLabels = {write_short_tokens:'普通写入',write_1h_tokens:'1 小时
 const mediaLabels = {image_input_tokens:'图片输入',image_cache_tokens:'图片缓存读',image_output_tokens:'图片输出',audio_input_tokens:'音频输入',audio_output_tokens:'音频输出'};
 const baseTokenFields = Object.keys(tokenLabels);
 const tokenFields = [...baseTokenFields,...Object.keys(writeLabels),...Object.keys(mediaLabels)];
-const usageCounts = [...tokenFields,'image_count'];
-const tariffNotes = ['billing_method', 'billing_unit', 'rule_multiplier', 'pricing_status', 'historical_tier', 'task_plugin'];
-const methodLabels = {ratio:'倍率计费',expression:'表达式计费',fixed:'按次计费'};
-const billingLabels = {token:'Token',image:'按张',request:'按次',task:'任务',dynamic:'动态计价'};
-const amountOnlyPrices = ['input_price','output_price','cache_price','write_price'];
-const priceFields = ['write_1h_price', 'write_12h_price', 'image_input_price', 'image_cache_price', 'image_output_price', 'audio_input_price', 'audio_output_price', 'fixed_price'];
-const optionalPricing = new Set(['image_count',...priceFields,...tariffNotes]);
-const modelSummaryColumns = ['group_ratio',...priceFields,...tariffNotes];
-const numericDetailColumns = ['total_tokens','image_count',...modelSummaryColumns,'amount'];
-const detailColumns = new Set(['username','request_count','model_name','tier_name',...numericDetailColumns,'cache_hit_rate','amount_per_million','failure_requests']);
+// Restore the amount tooltip when a saved view previously showed billing columns.
+const retiredBillingColumns = new Set([
+  'input_price','output_price','cache_price','write_price','write_1h_price','write_12h_price',
+  'image_input_price','image_cache_price','image_output_price','audio_input_price','audio_output_price',
+  'image_count','fixed_price','billing_method','billing_unit','rule_multiplier','pricing_status','historical_tier','task_plugin',
+]);
+const modelSummaryColumns = ['group_ratio'];
+const detailColumns = new Set([...document.querySelectorAll('[data-column-toggle]')].map(input=>input.dataset.columnToggle));
 const columnStorageKey = 'new-api-cockpit.visible-columns.v2';
 let modelColumnSelection = null;
 let snapshotIncludesFailures = false;
@@ -52,7 +50,7 @@ const syncRanking=currency.bind('ranking',updateRankingAmounts,()=>ranking);
 const syncDetail=currency.bind('detail',()=>{
   hideMoneyTooltip();
   updateDetailUnit();
-  // Rates and unit prices recur across many rows. Only touch changed text;
+  // Amounts can recur across many rows. Only touch changed text;
   // retain the original cells, focus, selection and lazy detail bindings.
   const formatted=new Map();
   for(const [cell,value] of detailAmounts){
@@ -64,7 +62,7 @@ const syncDetail=currency.bind('detail',()=>{
   }
 });
 function updateDetailUnit(){
-  $('usage-price-unit').textContent=`价格：${currency.unit} / 百万 Token；金额：${currency.unit}`;
+  $('usage-price-unit').textContent=`金额：${currency.unit}`;
 }
 function updateCurrencies(settings){
   currency.configure(settings);
@@ -74,8 +72,8 @@ function updateCurrencies(settings){
 }
 
 const cell = (tr, value, cls='', column='') => {const td=document.createElement('td');td.textContent=value;td.className=cls;if(column)td.dataset.column=column;tr.append(td);return td;};
-function moneyCell(tr,key,value,cls=''){
-  const td=cell(tr,tableMoney(value),cls,key);
+function moneyCell(tr,key,value){
+  const td=cell(tr,tableMoney(value),'',key);
   if(value!=null)detailAmounts.set(td,value);
   return td;
 }
@@ -129,10 +127,12 @@ function aggregateModels(data){
     if(!grouped.has(key))grouped.set(key,[]);
     grouped.get(key).push(row);
   }
-  const hiddenPrices=Object.fromEntries([...amountOnlyPrices,...modelSummaryColumns].map(field=>[field,null]));
-  return [...grouped.values()].map(rows=>({
-    ...rows[0],...sumRows(rows),...hiddenPrices,model_name:'',tier_name:'-',_sourceRows:rows
-  }));
+  // A combined row has no single tariff or snapshot of its own.
+  return [...grouped.values()].map(rows=>{
+    const {user_id,username,display_name,token_id,token_name}=rows[0];
+    return {user_id,username,display_name,token_id,token_name,...sumRows(rows),
+      model_name:'',tier_name:'-',group_ratio:null,_sourceRows:rows};
+  });
 }
 function selectedRows(){
   if(!snapshot)return [];
@@ -174,7 +174,7 @@ function loadVisibleColumns(){
   if(!Array.isArray(saved)||!saved.length)return;
   // Old selections of individual counts or prices now point to their tooltip cells.
   if(!saved.includes('total_tokens')&&tokenFields.some(key=>saved.includes(key)))saved.push('total_tokens');
-  if(!saved.includes('amount')&&amountOnlyPrices.some(key=>saved.includes(key)))saved.push('amount');
+  if(!saved.includes('amount')&&saved.some(key=>retiredBillingColumns.has(key)))saved.push('amount');
   document.querySelectorAll('[data-column-toggle]').forEach(input=>input.checked=saved.includes(input.dataset.columnToggle));
 }
 function selectedFilterValues(id){
@@ -242,11 +242,11 @@ function optionalCells(tr,row){
   cell(tr,lines.length?lines.join('\n'):'—','failure-requests','failure_requests');
 }
 function sumRows(data) {
-  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(usageCounts.map(k=>[k,baseTokenFields.includes(k)?0:null]))};
+  const total={amount:0,request_count:0,metadata_error_count:0,failure_count:0,failure_codes:{},...Object.fromEntries(tokenFields.map(k=>[k,baseTokenFields.includes(k)?0:null]))};
   data.forEach(r=>{
     total.metadata_error_count+=Number(r.metadata_error_count||0);
     total.amount=currency.addAmounts(total.amount,r.amount);total.request_count+=Number(r.request_count);total.failure_count+=Number(r.failure_count||0);
-    usageCounts.forEach(k=>{
+    tokenFields.forEach(k=>{
       if(baseTokenFields.includes(k))total[k]=total[k]===null||r[k]==null?null:total[k]+Number(r[k]);
       else if(r[k]!=null)total[k]=(total[k]??0)+Number(r[k]);
     });
@@ -297,9 +297,6 @@ function showDetailPage(index){
   hideMoneyTooltip();
   detailAmounts.clear();
   $('usage-viewport').scrollTop=0;
-  const visible=visibleColumns();
-  const rendered=key=>!optionalPricing.has(key)||visible.has(key);
-  const fields=numericDetailColumns.filter(rendered);
   const rows=$('rows'),totals=$('totals'),bounds=reportLogBounds();
   rows.replaceChildren();totals.replaceChildren();
   for(let i=0;i<data.length;i++) {
@@ -310,18 +307,11 @@ function showDetailPage(index){
     }
     if(detailMode==='token')cell(tr,r.token_name||'未知令牌','token-name');
     cell(tr,number(r.request_count,0),'','request_count');cell(tr,r.model_name||(modelMode==='summary'?'':'未知模型'),'model','model_name');cell(tr,r.tier_name||'-','','tier_name');
-    for(const key of fields){
-      if(key==='total_tokens'){
-        tokenCell(tr,r,[labels.get(userKey(r)),detailMode==='token'&&r.token_name,r.model_name].filter(Boolean).join(' · '));
-      }else if(priceFields.includes(key)){
-        moneyCell(tr,key,r[key],'price-breakdown');
-      }else if(tariffNotes.includes(key)){
-        const value=key==='billing_method'?methodLabels[r[key]]:key==='billing_unit'?billingLabels[r[key]]:r[key];
-        cell(tr,value??'—','',key);
-      }else if(key==='amount'){
-        bindDetailTooltip(moneyCell(tr,key,r.amount),()=>modelMode==='summary'?totalMoneyFormula(r._sourceRows,r.amount):(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
-      }else cell(tr,number(r[key],key==='image_count'?0:6),'',key);
-    }
+    tokenCell(tr,r,[labels.get(userKey(r)),detailMode==='token'&&r.token_name,r.model_name].filter(Boolean).join(' · '));
+    cell(tr,number(r.group_ratio),'','group_ratio');
+    bindDetailTooltip(moneyCell(tr,'amount',r.amount),()=>modelMode==='summary'
+      ?totalMoneyFormula(r._sourceRows,r.amount)
+      :(r.report_id?lazyRowMoneyFormula(r):rowMoneyFormula(r)));
     optionalCells(tr,r);
     logsCell(tr,r,bounds);
     rows.append(tr);
@@ -329,8 +319,7 @@ function showDetailPage(index){
   if(!data.length){const tr=document.createElement('tr');cell(tr,failureMode()?'该时间范围内暂无消费或失败请求':'该时间范围内暂无消费记录','empty').colSpan=visibleColumnCount();rows.append(tr);}
   const tr=document.createElement('tr');cell(tr,pages>1?'全部匹配合计':'总计','','username');if(detailMode==='token')cell(tr,'','token-name');cell(tr,number(total.request_count,0),'','request_count');cell(tr,'','','model_name');cell(tr,'','','tier_name');
   tokenCell(tr,total,'全部匹配合计');
-  if(rendered('image_count'))cell(tr,number(total.image_count,0),'','image_count');
-  for(const key of modelSummaryColumns.filter(rendered))cell(tr,'','',key);
+  cell(tr,'','','group_ratio');
   const totalCell=moneyCell(tr,'amount',total.amount);
   bindDetailTooltip(totalCell,()=>totalMoneyFormula(all,total.amount));
   optionalCells(tr,total);
@@ -642,18 +631,17 @@ document.querySelectorAll('[data-preset]').forEach(button=>button.addEventListen
 }));
 for(const id of ['start','end'])$(id).addEventListener('input',()=>document.querySelectorAll('[data-preset]').forEach(b=>b.setAttribute('aria-pressed','false')));
 $('query').addEventListener('submit',query);
-function columnSelectionChanged(rebuild=false){
+function columnSelectionChanged(){
   saveVisibleColumns();
-  if(rebuild&&detailPage)showDetailPage(detailPage.index);
-  else applyColumnVisibility();
+  applyColumnVisibility();
   // Use the displayed report's range, not unsubmitted edits in the time inputs.
   if(snapshot&&failureMode()!==snapshotIncludesFailures)return query(undefined,{start:snapshot.start,end:snapshot.end});
 }
 document.querySelectorAll('[data-column-toggle]').forEach(input=>input.addEventListener('change',()=>{
   if(!document.querySelector('[data-column-toggle]:checked'))input.checked=true;
-  return columnSelectionChanged(optionalPricing.has(input.dataset.columnToggle));
+  return columnSelectionChanged();
 }));
-$('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged(true);});
+$('show-all-columns').addEventListener('click',()=>{document.querySelectorAll('[data-column-toggle]:not(:disabled)').forEach(input=>input.checked=true);return columnSelectionChanged();});
 async function downloadReport(filtered){
   if(!snapshot||activeQuery||currency.rate===null||(filtered&&activeDetail))return;
   const version=viewVersion,epoch=Scope.epoch;

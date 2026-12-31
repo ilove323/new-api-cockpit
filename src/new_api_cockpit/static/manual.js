@@ -51,7 +51,7 @@
   const model = () => state.models.find(item => item.id === state.modelId);
   const baseGuide = () => guides.find(item => item.id === state.guideId);
   const guide = () => typeof module?.resolve === 'function' && baseGuide()
-    ? module.resolve(state.guideId, {platform: state.platform, variant: state.variant, protocol: state.protocol}) : baseGuide();
+    ? module.resolve(state.guideId, {platform: state.platform, variant: state.variant, protocol: state.protocol, target: state.target}) : baseGuide();
   const session = () => document.querySelector('meta[name="cockpit-session"]')?.content || '';
   const declared = value => Array.isArray(value) ? [...new Set(value.filter(item => Object.hasOwn(protocolNames, item)))] : [];
   const ready = () => state.active && token()?.usable === true && !!model() && !!guide()
@@ -313,10 +313,10 @@
   const sourceHosts = new Set([
     'learn.chatgpt.com', 'platform.openai.com', 'developers.openai.com',
     'code.claude.com', 'platform.claude.com', 'cursor.com', 'forum.cursor.com',
+    'docs.grok.com', 'grok.com',
     'docs.trae.cn', 'docs.qoder.com', 'docs.openclaw.ai',
-    'workbuddy.cn', 'codebuddy.ai', 'codebuddy.cn', 'docs.cloudbase.net',
-    'claude.com', 'hermes-agent.nousresearch.com', 'pi.dev', 'chatboxai.app',
-    'curl.se', 'qoder.com', 'developers.cloudflare.com',
+    'workbuddy.cn', 'codebuddy.cn', 'claude.com', 'hermesagent.com',
+    'chatboxai.app', 'curl.se', 'qoder.com',
   ]);
   const githubSources = /^\/(?:farion1231\/cc-switch|chatboxai\/chatbox|openai\/codex|anthropics\/claude-code|NousResearch\/hermes-agent|earendil-works\/pi|deepseek-ai\/deepseek-harness)(?:\/|$)/i;
   function sourceURL(value) {
@@ -379,6 +379,13 @@
     });
     return container;
   }
+  function referenceLink(label, url) {
+    const href = sourceURL(url);
+    if (!href) return null;
+    const link = element('a', label);
+    link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    return link;
+  }
   function renderGuide() {
     const item = guide(), selectedModel = model();
     const variants = baseGuide()?.variants || [];
@@ -388,7 +395,7 @@
     $('tool-summary').textContent = item ? item.description + ' 支持协议：' + declared(item.protocols).map(value => protocolNames[value].split('（')[0]).join(' / ') + '。' : '';
     $('platform-help').textContent = item?.platformHint || '';
     $('guide-title').textContent = item?.title || '配置教程';
-    $('guide-description').textContent = text(item?.description);
+    $('guide-description').textContent = item?.checkedAt ? '资料核对：' + item.checkedAt : '';
     $('target-control').hidden = item?.id !== 'cc-switch';
     $('target').value = state.target;
     $('protocol-label').textContent = item?.id === 'cc-switch' ? 'CC Switch 上游协议'
@@ -430,41 +437,51 @@
     $('steps').replaceChildren();
     for (const [index, step] of (Array.isArray(item?.steps) ? item.steps : []).entries()) {
       const row = element('li', undefined, 'manual-step'), body = element('div');
-      body.append(element('h3', step.title), element('p', step.body));
-      if (index === 0) {
-        const href = sourceURL(item.installURL);
-        if (href) { const link = element('a', '打开官方安装说明'); link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer'; body.append(link); }
+      body.append(element('h3', step.title));
+      if (step.route) {
+        const path = element('div', undefined, 'manual-route');
+        for (const name of step.route.split(' → ')) path.append(element('span', name));
+        body.append(path);
       }
+      body.append(element('p', step.body));
+      const links = element('div', undefined, 'manual-step-links');
+      const install = index === 0 && referenceLink('打开官方安装说明', item.installURL);
+      const helpLink = step.reference && referenceLink(step.reference.title, step.reference.url);
+      if (install) links.append(install);
+      if (helpLink) links.append(helpLink);
+      if (links.children.length) body.append(links);
       for (const snippet of Array.isArray(step.snippets) ? step.snippets : []) {
         if (Number.isSafeInteger(snippet) && snippet >= 0 && !examples[snippet]) {
           body.append(exampleView(snippet, help, buildError));
         }
       }
-      const picture = step.image, href = sourceURL(picture?.source);
+      row.append(element('span', index + 1, 'manual-step-number'), body);
+      const picture = step.image, attribution = picture && referenceLink('官方截图', picture.source);
       // Official screenshots are bundled static assets. No remote image load,
       // HTML injection, arbitrary path, or account data in a third-party request.
-      if (picture && /^\/cockpit\/static\/manual-images\/[a-z0-9-]+\.(?:webp|png|jpg)$/.test(picture.src) && href) {
+      if (attribution && /^\/cockpit\/static\/manual-images\/[a-z0-9-]+\.(?:webp|png)$/.test(picture.src)) {
         const figure = element('figure', undefined, 'manual-screenshot');
         const link = element('a'), img = element('img');
         link.href = picture.src; link.target = '_blank'; link.rel = 'noopener noreferrer';
+        link.setAttribute('aria-label', '查看原图：' + picture.alt);
         img.src = picture.src; img.alt = text(picture.alt); img.loading = 'lazy'; img.decoding = 'async';
         if (Number.isSafeInteger(picture.width) && picture.width > 0) img.width = picture.width;
         if (Number.isSafeInteger(picture.height) && picture.height > 0) img.height = picture.height;
         link.append(img);
-        const caption = element('figcaption'), attribution = element('a', '官方截图');
-        attribution.href = href; attribution.target = '_blank'; attribution.rel = 'noopener noreferrer';
-        caption.append(element('span', picture.caption), attribution); figure.append(link, caption); body.append(figure);
+        const caption = element('figcaption');
+        caption.append(element('span', picture.caption), attribution); figure.append(link, caption);
+        row.classList.toggle('manual-illustrated', true);
+        row.append(figure);
       }
-      row.append(element('span', index + 1, 'manual-step-number'), body); $('steps').append(row);
+      $('steps').append(row);
     }
     $('notes').replaceChildren();
     for (const note of Array.isArray(item?.notes) ? item.notes : []) $('notes').append(element('li', note));
     $('sources').replaceChildren();
     for (const source of Array.isArray(item?.sources) ? item.sources : []) {
-      const href = sourceURL(source.url);
-      if (!href) continue;
-      const row = element('li'), link = element('a', source.title || '官方说明');
-      link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      const link = referenceLink(source.title || '官方说明', source.url);
+      if (!link) continue;
+      const row = element('li');
       row.append(link); $('sources').append(row);
     }
     if (!$('sources').children.length) $('sources').append(element('li', '暂无官方资料链接。'));

@@ -389,16 +389,37 @@ test('one-off launch flags preserve any selected model literally without executi
   }
 });
 
-test('official screenshot metadata references real bundled WebP assets and a primary source', () => {
+test('Pi receives separate CLI arguments even with shell metacharacters in the model ID', () => {
+  const model = "custom/模型-'$HOME;$(false) v2";
+  const command = build('pi-agent', options({model}))[2];
+  assert.equal(command.containsKey, false);
+  const script = 'pi() { printf "%s\\000" "$@"; };\n' + command.content;
+  const args = execFileSync('/bin/sh', ['-c', script], {env: {PATH: '/nonexistent'}, encoding: 'utf8'});
+  assert.deepEqual(args.split('\0').slice(0, -1), ['--provider', 'newapi', '--model', model]);
+});
+
+test('illustrations match the selected workflow and bundled files', () => {
   const pictures = guides.flatMap(item => item.steps.filter(step => step.image).map(step => step.image));
-  assert.equal(pictures.length, 2);
+  for (const target of ['claude-code', 'codex']) for (const protocol of ['anthropic', 'chat', 'responses']) {
+    const {steps} = resolve('cc-switch', {target, protocol});
+    const image = steps[1].image;
+    const expected = {'claude-code:responses': 'cc-claude-responses.png', 'codex:anthropic': 'cc-codex-messages.png'};
+    assert.equal(image && path.basename(image.src), expected[target + ':' + protocol]);
+    if (image) pictures.push(image);
+  }
+  const dir = path.join(__dirname, '../src/new_api_cockpit/static/manual-images');
+  assert.deepEqual(pictures.map(p => path.basename(p.src)).sort(), fs.readdirSync(dir).filter(f => /\.(webp|png)$/.test(f)).sort());
   for (const picture of pictures) {
-    assert.ok(picture.alt && picture.caption && picture.source === 'https://docs.trae.cn/ide_models');
-    const local = path.join(__dirname, '../src/new_api_cockpit/static', picture.src.slice('/cockpit/static/'.length));
-    const bytes = fs.readFileSync(local);
-    assert.equal(bytes.subarray(0, 4).toString(), 'RIFF');
-    assert.equal(bytes.subarray(8, 12).toString(), 'WEBP');
-    assert.ok(picture.width > 0 && picture.height > 0);
+    assert.ok(picture.alt && picture.caption && picture.width > 0 && picture.height > 0);
+    assert.ok(['docs.trae.cn', 'github.com'].includes(new URL(picture.source).hostname));
+    const bytes = fs.readFileSync(path.join(dir, path.basename(picture.src)));
+    if (picture.src.endsWith('.png')) {
+      assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+      assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [picture.width, picture.height]);
+    } else {
+      assert.equal(bytes.subarray(0, 4).toString(), 'RIFF');
+      assert.equal(bytes.subarray(8, 12).toString(), 'WEBP');
+    }
   }
 });
 
@@ -406,10 +427,11 @@ test('every system, surface and protocol has exactly one placement for each gene
   let cases = 0;
   for (const guide of guides) for (const platform of ['macos', 'windows', 'linux']) {
     assert.deepEqual(guide.platforms, ['macos', 'windows', 'linux']);
-    assert.equal(guide.checkedAt, '2026-10-30');
+    assert.match(guide.checkedAt, /^\d{4}-\d{2}-\d{2}$/);
     for (const surface of guide.variants || [{id: ''}]) {
-      for (const protocol of resolve(guide.id, {platform, variant: surface.id}).protocols) {
-        const opts = {platform, variant: surface.id, protocol};
+      const targets = guide.id === 'cc-switch' ? ['claude-code', 'codex'] : [undefined];
+      for (const target of targets) for (const protocol of resolve(guide.id, {platform, variant: surface.id}).protocols) {
+        const opts = {platform, variant: surface.id, protocol, target};
         const tutorial = resolve(guide.id, opts), result = build(guide.id, options(opts));
         assert.equal(tutorial.title, guide.title);
         assert.ok(tutorial.platformHint && tutorial.installURL);
@@ -423,7 +445,7 @@ test('every system, surface and protocol has exactly one placement for each gene
       }
     }
   }
-  assert.equal(cases, 114);
+  assert.equal(cases, 120);
 });
 
 test('CLI and GUI surfaces do not mix each other’s configuration steps', () => {
@@ -447,12 +469,12 @@ test('Pi, DeepSeek Harness and CodeBuddy honor distinct protocol and address con
     assert.equal(pi.baseUrl,origin+(protocol==='anthropic'?'':'/v1'));
     const harness = build('deepseek-harness',options({protocol}));
     assert.equal(harness[0].containsKey,false);
-    assert.equal(harness[1].fields.find(field=>field.label==='基础 URL').value,pi.baseUrl);
+    assert.equal(harness[1].fields.find(field=>field.label==='API 地址').value,pi.baseUrl);
     assert.equal(harness[2].fields.find(field=>field.label==='模型 ID').value,'fixture-model');
-    const buddy = build('codebuddy',options({protocol,variant:'cli'}));
     if(protocol==='anthropic') {
-      assert.equal(buddy[0].language,'bash');assert.ok(buddy[0].content.includes("CODEBUDDY_BASE_URL='"+origin+"'"));
+      assert.throws(()=>build('codebuddy',options({protocol,variant:'cli'})), /协议/);
     } else {
+      const buddy = build('codebuddy',options({protocol,variant:'cli'}));
       const config=JSON.parse(buddy[0].content);assert.equal(config.models[0].url,origin+(protocol==='responses'?'/v1':'/v1/chat/completions'));
       assert.equal(config.models[0].api,protocol==='responses'?'openai-responses':undefined);
       assert.equal(config.availableModels,undefined);

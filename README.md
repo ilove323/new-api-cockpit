@@ -71,7 +71,8 @@ Token 按消费日志统计，倍率显示请求当时的值。
 收到完整图画就能预览和重播，页面显示用量、停止原因及 New API 实际消费。刷新后清空，不保存测试历史。
 调用正常计费，实际输出仍受 New API 和上游限制，详见[智力测试](docs/intelligence.md)。
 
-模型使用教程覆盖 Claude Code、Codex、WorkBuddy、Hermes、Claude App、Cursor、CC Switch、TRAE、Qoder、Chatbox、OpenClaw、Pi Agent、DeepSeek Harness、CodeBuddy 和 curl。
+模型使用教程覆盖 Claude Code、Codex、WorkBuddy、Hermes、Claude App、Cursor（Grok Build）、CC Switch、TRAE、Qoder、Chatbox、OpenClaw、Pi Agent、DeepSeek Harness、CodeBuddy 和 curl。
+选择客户端和系统后可逐步复制配置；DeepSeek Harness、CC Switch 和 TRAE 的[操作截图](docs/manual.md#看图找入口)可点开查看原图。
 地址取当前站点，按工具分别生成 Chat Completions、Responses 或 Anthropic Messages 配置；
 模型在客户端会话中选择，配置不固定默认模型；需要转换协议的 CC Switch 接入会列出本地路由设置。
 只查询本人令牌和模型，不改分组或额度，也不发起收费生成，详见[模型使用](docs/manual.md)。

@@ -30,6 +30,8 @@ const moneyNumber=n=>n===null||n===undefined?'未配置':moneyFormatter.format(n
 const moneyValue=n=>moneyNumber(window.CockpitReportCurrency.convert(n));
 const moneyAmount=n=>window.CockpitReportCurrency.symbol+' '+moneyValue(n);
 const moneyUnit=()=>window.CockpitReportCurrency.unit;
+const methodLabels={ratio:'倍率计费',expression:'表达式计费',fixed:'固定价格'};
+const billingLabels={token:'Token',image:'按张',request:'按次',task:'任务',dynamic:'动态计价'};
 const tokenPriceLabels={
   input_price:'输入',output_price:'输出',cache_price:'缓存读',write_price:'普通缓存写入',
   write_1h_price:'1小时缓存写入',write_12h_price:'12小时缓存写入',image_input_price:'图片输入',
@@ -52,11 +54,17 @@ function rowMoneyFormula(row){
   }
   const perToken=!['task','image','request','dynamic'].includes(row.billing_unit);
   bill.unit=moneyUnit()+(perToken?' / 百万 Token':row.billing_unit==='image'?' / 张':row.billing_unit==='request'?' / 次':'');
+  const method=methodLabels[row.billing_method],unit=billingLabels[row.billing_unit];
+  if(method||unit)bill.rules.push(['计费方式',[method,unit].filter(Boolean).join(' · ')]);
+  if(row.image_count!=null&&!(row.billing_unit==='image'&&row.fixed_price!=null)){
+    bill.rules.push(['计费图片数',moneyNumber(row.image_count)]);
+  }
   if(row.tier_name&&row.tier_name!=='-')bill.facts.push(['档位',row.tier_name]);
   const ratios=new Set(f.buckets.map(b=>b.ratio==null?'未记录':moneyNumber(b.ratio)+'×'));
   bill.facts.push(['分组倍率',ratios.size===1?[...ratios][0]:'多档']);
   if(row.rule_multiplier!=null)bill.facts.push(['规则倍率',moneyNumber(row.rule_multiplier)+'×']);
-  if(row.pricing_status&&row.pricing_status!=='已拆分')bill.notice=row.pricing_status;
+  if(row.pricing_status==='已拆分')bill.rules.push(['单价说明',row.pricing_status]);
+  else if(row.pricing_status)bill.notice=row.pricing_status;
   if(row.historical_tier&&row.historical_tier!==row.tier_name)bill.rules.push(['日志档位',row.historical_tier]);
   if(row.price_condition)bill.rules.push(['适用条件',row.price_condition]);
   if(row.rule_summary)bill.rules.push(['请求规则',row.rule_summary]);
@@ -244,7 +252,12 @@ function leaveDetail(){
 }
 function bindDetailTooltip(anchor,content){
   anchor.classList.add('detail-cell');anchor.tabIndex=0;
-  for(const event of ['pointerenter','focus','click'])anchor.addEventListener(event,()=>showMoneyTooltip(anchor,content));
+  // Paging or scrolling can put a new row under a stationary pointer and fire
+  // pointerenter. Only an actual hover, focus or click should fetch a bill.
+  anchor.addEventListener('pointermove',e=>{
+    if(e.pointerType!=='touch')showMoneyTooltip(anchor,content);
+  });
+  for(const event of ['focus','click'])anchor.addEventListener(event,()=>showMoneyTooltip(anchor,content));
   anchor.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch'&&moneyAnchor===anchor)leaveDetail();});
   anchor.addEventListener('blur',e=>{if(moneyAnchor===anchor&&!moneyTip.contains(e.relatedTarget))hideMoneyTooltip();});
   anchor.addEventListener('keydown',e=>{

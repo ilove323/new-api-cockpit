@@ -32,12 +32,23 @@
 .manual-basics > summary { cursor: pointer; font-size: 15px; font-weight: 600; }
 .manual-guide-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 .manual-notice { padding: 10px 12px; border: 1px solid color-mix(in oklch, var(--ui-warning) 25%, var(--ui-border)); border-radius: 13px; background: color-mix(in oklch, var(--ui-warning) 5%, white); font-size: 12px; line-height: 1.7; }
-.manual-steps { display: grid; gap: 12px; margin: 18px 0; padding: 0; list-style: none; }
+.manual-steps { display: grid; gap: 12px; margin: 18px 0; padding: 0; list-style: none; container-type: inline-size; }
 .manual-step { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; padding: 12px; border: 1px solid var(--ui-border); border-radius: 13px; }
 .manual-step h3 { margin: 2px 0 6px; }
 .manual-step p { margin: 0; line-height: 1.8; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.manual-screenshot { margin: 14px 0 0; max-width: 760px; }
-.manual-screenshot img { display: block; max-width: 100%; width: auto; height: auto; max-height: 480px; object-fit: contain; border: 1px solid var(--ui-border); border-radius: 10px; }
+.manual-route, .manual-step-links { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
+.manual-step-links { margin-top: 6px; }
+.manual-route { margin: 8px 0; }
+.manual-route span { position: relative; max-width: 100%; overflow-wrap: anywhere; padding: 3px 8px; background: var(--ui-muted); border-radius: 6px; }
+.manual-route span:last-child { background: var(--ui-accent); color: var(--ui-primary-text); font-weight: 600; }
+.manual-route span:not(:last-child)::after { content: '›'; position: absolute; right: -10px; color: var(--ui-muted-text); }
+.manual-screenshot { grid-column: 2; margin: 0; min-width: 0; max-width: 520px; }
+.manual-screenshot img { display: block; max-width: 100%; width: auto; height: auto; max-height: 400px; object-fit: contain; border: 1px solid var(--ui-border); border-radius: 10px; cursor: zoom-in; }
+.manual-screenshot a:first-child { display: block; width: fit-content; max-width: 100%; }
+@container (min-width: 840px) {
+  .manual-illustrated { grid-template-columns: 26px minmax(0, 1fr) minmax(300px, 36%); }
+  .manual-screenshot { grid-column: 3; margin-left: 8px; }
+}
 .manual-screenshot figcaption { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 6px; font-size: 12px; color: var(--ui-muted-text); }
 .manual-step-example { min-width: 0; margin-top: 14px; }
 .manual-step-example > .hint { margin-bottom: 8px; }

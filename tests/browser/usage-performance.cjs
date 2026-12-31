@@ -24,7 +24,7 @@ const data=Array.from({length:2400},(_,i)=>({
   request_count:1,total_tokens:100,input_tokens:60,output_tokens:10,cache_read_tokens:20,cache_write_tokens:10,
   write_short_tokens:7,write_1h_tokens:2,write_12h_tokens:1,image_input_tokens:15,audio_output_tokens:3,
   amount:'1',input_price:'0.25',output_price:'0.5',cache_price:'0.1',write_price:null,tier_name:'-',group_ratio:'1',
-  write_12h_price:'20',audio_input_price:'8',billing_unit:'token',pricing_status:'已拆分',
+  write_12h_price:'20',audio_input_price:'8',billing_method:'expression',billing_unit:'token',pricing_status:'已拆分',
   report_id:'00000000-0000-4000-8000-000000000001',row_id:i
 }));
 function stats(values){
@@ -48,7 +48,10 @@ async function run(browser){
     if(p.endsWith('/balance/status'))return route.fulfill({json:{configured:false}});
     if(p.endsWith('/usage/details')){
       const body=req.postDataJSON();details.push(body.row_ids);
-      return route.fulfill({json:{rows:body.row_ids.map(row_id=>({row_id,ttl_ms:899000,detail:{cost_formula:{mode:'unknown'}}}))}});
+      return route.fulfill({json:{rows:body.row_ids.map(row_id=>({row_id,ttl_ms:899000,detail:{cost_formula:{
+        mode:'historical',prices:{write_12h_price:'20',audio_input_price:'8'},
+        buckets:[{ratio:1,request_count:1,terms:[{label:'12小时缓存写入',tokens:1,price:'20'}]}],
+      }}}))}});
     }
     if(p.endsWith('/export'))return route.fulfill({headers:{'Content-Disposition':'attachment; filename="fixture.xlsx"'},contentType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',body:'fixture'});
     if(p.includes('/usage'))return route.fulfill({json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),
@@ -152,9 +155,23 @@ async function run(browser){
   await page.keyboard.press('Escape');
   assert.equal(requests.length,beforePage,'token details should only use the current report');
   const target=page.locator('#rows [data-column=amount]').first();
-  await target.focus();await page.waitForFunction(()=>document.querySelector('#money-tooltip').innerText.includes('model-100'));
-  await target.hover();await target.click();await page.keyboard.press('Escape');
-  assert.deepEqual(details,[[100]],'the selected row keeps the original snapshot ID');
+  async function checkPrices(write,audio){
+    await target.focus();
+    await tip.locator('.bill-items').waitFor();
+    assert.match(await tip.innerText(),/model-100/);
+    assert.deepEqual(await tip.locator('.bill-items td').allTextContents(),['12小时缓存写入','1',write]);
+    await tip.locator('summary').click();
+    const more=tip.locator('.bill-more');
+    assert.match(await more.innerText(),/表达式计费 · Token/);
+    assert.match(await more.innerText(),/已拆分/);
+    assert.equal(await more.locator('.detail-pair').filter({hasText:'音频输入'}).locator('strong').innerText(),audio);
+    await page.keyboard.press('Escape');
+  }
+  await checkPrices('20','8');
+  await page.locator('[data-detail-currency="CNY"]').click();
+  await checkPrices('140','56');
+  await page.locator('[data-detail-currency="USD"]').click();
+  assert.deepEqual(details,[[100]],'the original snapshot is reused across price currency changes');
   assert.match(await page.locator('#rows .usage-log-link').first().getAttribute('href'),/model-100/);
   const combined=page.locator('#totals [data-column=amount]');
   await combined.focus();
@@ -175,20 +192,12 @@ async function run(browser){
   assert.equal(requests.length,beforePage+2,'one detail plus one export only');
   const picker=page.locator('.column-picker > summary');
   await picker.click();
-  for(const name of ['write_12h_price','audio_input_price','pricing_status']){
-    const toggle=page.locator('[data-column-toggle="'+name+'"]');
-    assert.equal(await toggle.isChecked(),false);
-    await toggle.check();
+  for(const name of ['write_12h_price','audio_input_price','pricing_status','billing_method','image_count','task_plugin']){
+    assert.equal(await page.locator('[data-column-toggle="'+name+'"],#usage-table [data-column="'+name+'"]').count(),0);
   }
+  assert.doesNotMatch(await page.locator('.column-menu').innerText(),/长效缓存单价|多模态单价|其他计费/);
   await picker.click();
-  const read=field=>page.locator('#rows [data-column="'+field+'"]').first().innerText();
-  assert.equal(await read('write_12h_price'),'20');
-  assert.equal(await read('audio_input_price'),'8');
-  assert.equal(await read('pricing_status'),'已拆分');
-  await page.locator('[data-detail-currency="CNY"]').click();
-  assert.equal(await read('write_12h_price'),'140');
-  assert.equal(await read('audio_input_price'),'56');
-  assert.equal(requests.length,beforePage+2,'extra columns and exchange rate changes remain local');
+  assert.equal(requests.length,beforePage+2,'opening the column menu does not fetch billing details');
   assert.deepEqual(errors,[]);
   if(process.env.COCKPIT_STRICT_PERF==='1'){
     assert.ok(runs>=30);assert.ok(metrics.render_ms.p95<=100);assert.ok(metrics.toggle_ms.p95<=50);

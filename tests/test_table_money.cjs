@@ -316,10 +316,15 @@ test('token detail and model-summary tables keep the same presentation-only form
     assert.equal(amount.textContent,'1,234.57');assert.equal(Number(amount.formula()),row.amount);
   }
 });
-test('old price selections show the amount instead of adding columns, even with all columns enabled',async()=>{
-  const prices=['input_price','output_price','cache_price','write_price'];
+test('retired billing selections open the amount column and cannot reappear via show all',async()=>{
+  const prices=['input_price','output_price','cache_price','write_price','write_1h_price','write_12h_price',
+    'image_input_price','image_cache_price','image_output_price','audio_input_price','audio_output_price',
+    'image_count','fixed_price','billing_method','billing_unit','rule_multiplier','pricing_status','historical_tier','task_plugin'];
+  for(const field of prices){
+    const old=harness({preferences:['username',field]});
+    assert.deepEqual([...old.run('visibleColumns()')],['username','amount'],field);
+  }
   const h=harness({preferences:['username',...prices]});
-  assert.deepEqual([...h.run('visibleColumns()')],['username','amount']);
   await h.run('query()');
   await h.elements.get('show-all-columns').fire('click');
   for(const key of prices){
@@ -329,9 +334,9 @@ test('old price selections show the amount instead of adding columns, even with 
       assert.ok(!h.elements.get(section).children[0].children.some(c=>c.dataset.column===key));
     }
   }
-  assert.ok(h.columns.get('write_1h_price').checked);
-  assert.ok(h.columns.get('image_input_price').checked);
-  assert.ok(h.columns.get('fixed_price').checked);
+  const saved=JSON.parse(h.storage.get('new-api-cockpit.visible-columns.v2'));
+  assert.deepEqual(saved,[...h.columns.keys()]);
+  assert.ok(saved.includes('amount')&&saved.includes('total_tokens'));
 });
 test('old token column choices collapse into the total without changing unrelated preferences',()=>{
   for(const field of ['input_tokens','cache_read_tokens','write_12h_tokens','audio_output_tokens']){
@@ -468,7 +473,7 @@ test('log time bounds preserve legacy dates, minute precision, and inclusive sin
     assert.equal(h.run(`newApiLogsURL(${JSON.stringify(row)})`),null);
   }
 });
-test('CNY site: detail toggle covers optional prices and totals in place without querying or mutating data',async()=>{
+test('CNY site: detail toggle covers amounts and totals in place without querying or mutating data',async()=>{
   const h=harness({rate:'7.2',preferences:['amount','total_tokens','group_ratio','amount_per_million','image_input_price','image_output_price','image_cache_price','write_1h_price'],
     usageRows:[{...row,image_input_price:2,image_output_price:10.123456,image_cache_price:0.0049,write_1h_price:null}]});
   const currency=h.context.window.CockpitReportCurrency;
@@ -476,18 +481,18 @@ test('CNY site: detail toggle covers optional prices and totals in place without
   const count=h.requests.length,first=h.elements.get('rows').children[0];
   const read=column=>h.elements.get('rows').children[0].children.find(c=>c.dataset.column===column).textContent;
   const controls=h.context.document.querySelectorAll('[data-detail-currency]');
-  assert.equal(currency.currency,'CNY');assert.equal(read('image_input_price'),'14.4');
-  assert.equal(read('image_output_price'),'72.89');assert.equal(read('image_cache_price'),'0.0353');assert.equal(read('write_1h_price'),'—');
+  assert.equal(currency.currency,'CNY');
+  assert.ok(!first.children.some(c=>c.dataset.column?.endsWith('_price')));
   assert.equal(read('amount'),'8,888.89');assert.equal(read('amount_per_million'),'8,888.89');
   assert.equal(read('group_ratio'),'3.456789');assert.equal(read('total_tokens'),'1,000,000');
   assert.match(h.elements.get('usage-exchange-rate').textContent,/1 USD = 7.2 RMB/);
   const before=h.run('JSON.stringify(snapshot.rows)');
   for(let i=0;i<4;i++){
     await controls.find(b=>b.dataset.detailCurrency==='USD').fire('click');
-    assert.equal(read('image_input_price'),'2');assert.equal(read('amount'),'1,234.57');
+    assert.equal(read('amount_per_million'),'1,234.57');assert.equal(read('amount'),'1,234.57');
     assert.match(h.elements.get('usage-price-unit').textContent,/USD/);
     await controls.find(b=>b.dataset.detailCurrency==='CNY').fire('click');
-    assert.equal(read('image_input_price'),'14.4');assert.equal(read('amount'),'8,888.89');
+    assert.equal(read('amount_per_million'),'8,888.89');assert.equal(read('amount'),'8,888.89');
   }
   assert.equal(h.requests.length,count);
   assert.equal(h.elements.get('rows').children[0],first);
