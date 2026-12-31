@@ -41,6 +41,17 @@ Original images:
 https://p9-arcosite.byteimg.com/tos-cn-i-goo7wpa0wc/f2d7930d44a54f42ba53ee3dd406cd59~tplv-goo7wpa0wc-topic.webp
 https://p9-arcosite.byteimg.com/tos-cn-i-goo7wpa0wc/46a23e003cdb40d899a55e72b555c469~tplv-goo7wpa0wc-topic.webp
 
+GitHub Copilot in VS Code tutorial screenshots (unmodified)
+----------------------------------------------------------
+Copyright (c) Microsoft Corporation. All rights reserved.
+Visual Studio Code documentation, Creative Commons Attribution 3.0 US:
+https://github.com/microsoft/vscode-docs/blob/main/LICENSE.md
+https://creativecommons.org/licenses/by/3.0/us/
+copilot-models.png: Language Models editor
+https://github.com/microsoft/vscode-docs/blob/main/docs/agent-customization/images/language-models/language-models-editor.png
+copilot-provider.png: Reconfigure a model provider
+https://github.com/microsoft/vscode-docs/blob/main/docs/agent-customization/images/language-models/reconfigure-model-provider.png
+
 Model setup screenshots (unmodified upstream PNGs)
 ---------------------------------------------------
 DeepSeek Harness: dsh-models.png, dsh-custom.png

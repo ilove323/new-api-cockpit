@@ -11,7 +11,7 @@ const origin = 'https://fixture.test:24443';
 const options = extras => ({origin, model: 'fixture-model', ...extras});
 const content = (id, extras) => build(id, options(extras)).map(item => item.content).join('\n');
 const jsonBlock = extras => JSON.parse(build('openclaw', options(extras))[0].content);
-const titles = ['Claude Code', 'Codex', 'WorkBuddy', 'Hermes', 'Claude App', 'Cursor', 'CC Switch', 'TRAE', 'Qoder', 'Chatbox', 'OpenClaw', 'Pi Agent', 'DeepSeek Harness', 'CodeBuddy', 'curl'];
+const titles = ['Claude Code', 'Codex', 'GitHub Copilot', 'WorkBuddy', 'Hermes', 'Claude App', 'Cursor', 'CC Switch', 'TRAE', 'Qoder', 'Chatbox', 'OpenClaw', 'Pi Agent', 'DeepSeek Harness', 'CodeBuddy', 'curl'];
 
 test('new clients use their documented paths and cannot confuse user PAT with model configuration', () => {
   const work = build('workbuddy', options())[1];
@@ -31,7 +31,7 @@ test('new clients use their documented paths and cannot confuse user PAT with mo
 
 test('all clients attach each example to its operation step on every platform and protocol', () => {
   const expected = {
-    'claude-code': {2: [0], 3: [1]}, codex: {2: [0], 3: [1], 5: [2]},
+    'claude-code': {2: [0], 3: [1]}, codex: {2: [0], 3: [1], 5: [2]}, 'github-copilot': {3: [0], 4: [1]},
     workbuddy: {2: [0], 3: [1]}, hermes: {2: [0], 4: [1]},
     'claude-app': {2: [0], 3: [1]}, cursor: {1: [0], 2: [1], 3: [2]},
     'cc-switch': {2: [0], 4: [1]}, trae: {2: [0]}, qoder: {2: [0], 3: [1]},
@@ -50,6 +50,25 @@ test('all clients attach each example to its operation step on every platform an
         }
       }
     }
+  }
+});
+
+test('VS Code Custom Endpoint uses a model-level full URL and keeps the provider key separate', () => {
+  const model = 'team/model-"quoted"', key = 'test-only-key';
+  for (const [protocol, apiType, path, label] of [
+    ['chat','chat-completions','/v1/chat/completions','Chat Completions'],
+    ['responses','responses','/v1/responses','Responses'],
+    ['anthropic','messages','/v1/messages','Messages'],
+  ]) {
+    const [provider, details] = build('github-copilot', options({protocol, model, key, origin: origin + '/'}));
+    assert.equal(provider.fields.find(f=>f.containsKey).value, key);
+    assert.equal(provider.fields.find(f=>f.label==='API Type').value, label);
+    assert.deepEqual(details.copilotModel, {id:model, name:model, url:origin+path, apiType});
+    assert.equal(details.containsKey, false);
+    assert.ok(!JSON.stringify(details).includes(key));
+    const guide = resolve('github-copilot', {protocol, platform:'windows'});
+    assert.match(guide.steps[1].body, /Ctrl\+Shift\+P/);
+    assert.equal(guide.steps[5].body.includes('statefulResponses'), protocol === 'responses');
   }
 });
 
@@ -80,9 +99,9 @@ test('MCP examples contain only user-PAT placeholders, need no model/key, and pr
   assert.throws(() => buildMcp('codex', 'https://fixture.test/path'));
 });
 
-test('fifteen tools expose complete, immutable metadata and client protocols', () => {
+test('sixteen tools expose complete, immutable metadata and client protocols', () => {
   assert.deepEqual(guides.map(item => item.title), titles);
-  assert.equal(new Set(guides.map(item => item.id)).size, 15);
+  assert.equal(new Set(guides.map(item => item.id)).size, titles.length);
   for (const item of guides) {
     assert.equal(item.status, undefined);
     assert.ok(item.description && item.steps.length && item.notes.length && item.sources.length);
@@ -343,7 +362,7 @@ test('browser module exports only pure builders and performs no UI, network or s
   for (const name of ['document', 'navigator', 'localStorage', 'sessionStorage']) Object.defineProperty(context, name, {get: forbidden});
   vm.runInNewContext(source, context);
   assert.deepEqual(Object.keys(window.CockpitManualGuides), ['guides', 'resolve', 'build', 'buildMcp']);
-  assert.equal(window.CockpitManualGuides.guides.length, 15);
+  assert.equal(window.CockpitManualGuides.guides.length, titles.length);
   for (const item of window.CockpitManualGuides.guides) assert.ok(window.CockpitManualGuides.build(item.id, options()).length);
   assert.ok(Object.isFrozen(window.CockpitManualGuides));
 });
@@ -411,7 +430,7 @@ test('illustrations match the selected workflow and bundled files', () => {
   assert.deepEqual(pictures.map(p => path.basename(p.src)).sort(), fs.readdirSync(dir).filter(f => /\.(webp|png)$/.test(f)).sort());
   for (const picture of pictures) {
     assert.ok(picture.alt && picture.caption && picture.width > 0 && picture.height > 0);
-    assert.ok(['docs.trae.cn', 'github.com'].includes(new URL(picture.source).hostname));
+    assert.ok(['docs.trae.cn', 'github.com', 'code.visualstudio.com'].includes(new URL(picture.source).hostname));
     const bytes = fs.readFileSync(path.join(dir, path.basename(picture.src)));
     if (picture.src.endsWith('.png')) {
       assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
@@ -445,7 +464,7 @@ test('every system, surface and protocol has exactly one placement for each gene
       }
     }
   }
-  assert.equal(cases, 120);
+  assert.equal(cases, 129);
 });
 
 test('CLI and GUI surfaces do not mix each other’s configuration steps', () => {

@@ -180,11 +180,13 @@
     $('protocol').disabled = !state.active || !model() || !state.protocol;
     for (const example of examples.filter(Boolean)) {
       const block = state.previews[example.index];
-      example.button.disabled = !ready() || !block || state.copying || !canClipboard();
+      const disabled = !ready() || !block || state.copying || !canClipboard();
+      example.button.disabled = disabled || (!!block?.copilotModel && !block.content);
       example.button.textContent = state.copying && state.snippet === example.index && state.field === -1 ? '正在复制…'
+        : block?.copilotModel ? '复制模型 JSON'
         : block?.fields ? (block.containsKey ? '复制全部字段（含 KEY）' : '复制全部字段')
           : (['bash', 'powershell'].includes(block?.language) ? '复制命令' : '复制配置') + (block?.containsKey === true ? '（含 KEY）' : '');
-      for (const field of example.fields || []) field.button.disabled = example.button.disabled;
+      for (const field of example.fields || []) field.button.disabled = disabled;
       if (state.active && !canClipboard() && !example.status.textContent) {
         example.status.textContent = '安全剪贴板不可用，请使用 HTTPS 或本机安全页面并允许剪贴板权限。';
         example.status.hidden = false; example.status.classList.toggle('error', true);
@@ -313,7 +315,7 @@
   const sourceHosts = new Set([
     'learn.chatgpt.com', 'platform.openai.com', 'developers.openai.com',
     'code.claude.com', 'platform.claude.com', 'cursor.com', 'forum.cursor.com',
-    'docs.grok.com', 'grok.com',
+    'docs.grok.com', 'grok.com', 'code.visualstudio.com',
     'docs.trae.cn', 'docs.qoder.com', 'docs.openclaw.ai',
     'workbuddy.cn', 'codebuddy.cn', 'claude.com', 'hermesagent.com',
     'chatboxai.app', 'curl.se', 'qoder.com',
@@ -337,8 +339,50 @@
       if (item.fields !== undefined && (!Array.isArray(item.fields) || item.fields.some(field =>
         typeof field?.label !== 'string' || typeof field.value !== 'string' || typeof field.containsKey !== 'boolean'))) throw new Error('配置字段格式不完整。');
       return {title: text(item.title) || '配置片段', language: text(item.language), content: item.content,
-        containsKey: item.containsKey !== false, destination: text(item.destination), fields: item.fields};
+        containsKey: item.containsKey !== false, destination: text(item.destination), fields: item.fields, copilotModel: item.copilotModel};
     });
+  }
+  // The gateway catalog lists IDs, not the capabilities required by VS Code.
+  // Keep this editor local to one preview; never put a provider KEY in a model.
+  function copilotEditor(block, preview, status) {
+    const panel = element('fieldset', undefined, 'manual-model-spec');
+    panel.append(element('legend', '按模型和渠道实际规格填写'));
+    function control(title, name, choices) {
+      const label = element('label', title), input = element(choices ? 'select' : 'input');
+      input.name = name;
+      if (choices) {
+        input.append(option('', '请选择'), option('true', '支持'), option('false', '不支持'));
+      } else {
+        input.type = 'text'; input.inputMode = 'numeric'; input.placeholder = '正整数';
+      }
+      input.addEventListener(choices ? 'change' : 'input', update);
+      label.append(input); panel.append(label);
+      return input;
+    }
+    const context = control('总上下文窗口（Token）', 'contextWindow');
+    const output = control('最大输出（Token）', 'maxOutputTokens');
+    const tools = control('工具调用', 'toolCalling', true);
+    const vision = control('图片输入', 'vision', true);
+    const hint = element('p', '', 'hint'), pre = element('pre'), code = element('code');
+    pre.tabIndex = 0; pre.setAttribute('aria-label', '模型 JSON，不含 KEY');
+    pre.append(code); hint.setAttribute('aria-live', 'polite');
+    preview.append(panel, hint, pre);
+    function update() {
+      const limits = [context.value.trim(), output.value.trim()];
+      const [contextWindow, maxOutputTokens] = limits.map(Number);
+      const complete = limits.every(Boolean) && tools.value && vision.value;
+      const valid = limits.every(s => /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s))) && contextWindow > maxOutputTokens;
+      block.content = complete && valid ? JSON.stringify({...block.copilotModel,
+        contextWindow, maxOutputTokens, toolCalling: tools.value === 'true', vision: vision.value === 'true'}, null, 2) : '';
+      code.textContent = block.content; pre.hidden = !block.content;
+      hint.textContent = !complete ? '总窗口包含输入和输出。四项填齐后即可复制完整模型对象。'
+        : !valid ? '请输入正整数，最大输出必须小于总窗口。'
+          : tools.value === 'false' ? '该模型不支持工具调用，可能不会出现在 Agent 菜单中。' : '只复制一个模型对象，不含 KEY。';
+      hint.classList.toggle('error', !!complete && !valid);
+      status.textContent = ''; status.hidden = true;
+      controls();
+    }
+    update();
   }
   function exampleView(index, help, error) {
     const block = state.previews[index];
@@ -348,7 +392,7 @@
     hint.classList.toggle('error', error);
     const preview = element('div', undefined, 'manual-preview'); preview.hidden = !block;
     const heading = element('div', undefined, 'manual-code-heading');
-    const title = element('span', block?.destination ? '保存到：' + block.destination : block?.title), language = element('span', block?.language, 'hint');
+    const title = element('span', block?.destination ? '保存到：' + block.destination : block?.title), language = element('span', block?.copilotModel ? 'JSON' : block?.language, 'hint');
     const pre = element('pre'), code = element('code', block?.content);
     pre.tabIndex = 0; pre.setAttribute('aria-label', block?.title || '仅含占位符的配置示例');
     heading.append(title, language); pre.append(code); preview.append(heading, pre);
@@ -372,6 +416,7 @@
         view.fields.push({button: fieldButton, index: fieldIndex});
       });
       preview.append(list);
+      if (block.copilotModel) copilotEditor(block, preview, status);
     }
     button.addEventListener('click', () => {
       // Detached buttons from an earlier render cannot start a new KEY read.
@@ -510,6 +555,7 @@
     state.field = field;
     if (!ready()) return;
     const preview = state.previews[index];
+    if (field === -1 && preview.copilotModel && !preview.content) return;
     if (field !== -1 && !preview.fields?.[field]) return;
     const withKey = (field === -1 ? preview : preview.fields[field]).containsKey !== false;
     if (!canClipboard()) { copyMessage('安全剪贴板不可用；本页不会展示真实 KEY 作为后备方案。', true); return; }

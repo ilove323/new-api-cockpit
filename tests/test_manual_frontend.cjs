@@ -491,9 +491,21 @@ test('every client renders and copies all examples inside their own steps, never
         assert.equal(h.el('code').textContent, previews[snippet].content);
         assert.equal(h.el('preview').hidden, false);
         const count = h.calls.filter(call => call.url.endsWith('/key')).length;
+        let payload = expected[snippet].content;
+        if (expected[snippet].copilotModel) {
+          assert.equal(h.el('copy-key').disabled, true);
+          const controls = walk(h.example(snippet)).filter(n => n.name);
+          for (const node of controls) {
+            node.value = {contextWindow:'64000',maxOutputTokens:'4096',vision:'false',toolCalling:'true'}[node.name];
+            await node.fire(node.tagName==='SELECT'?'change':'input');
+          }
+          assert.equal(h.el('copy-key').disabled, false);
+          payload = JSON.stringify({...expected[snippet].copilotModel,
+            contextWindow:64000,maxOutputTokens:4096,toolCalling:true,vision:false}, null, 2);
+        }
         await h.fire('copy-key');
         assert.equal(h.calls.filter(call => call.url.endsWith('/key')).length - count, expected[snippet].containsKey ? 1 : 0);
-        assert.equal(h.writes.at(-1), expected[snippet].content);
+        assert.equal(h.writes.at(-1), payload);
         assert.equal(h.el('copy-status').textContent, '已复制。');
         assert.ok(!h.dom().includes(SECRET));
       }
@@ -630,9 +642,9 @@ test('missing client protocols disables preview and copy without guessing chat',
   assert.equal(h.el('copy-key').disabled, true);
   assert.equal(h.el('preview').hidden, true); assert.match(h.el('protocol-help').textContent, /协议配置缺失/);
 });
-test('real content module: fifteen options, every official source, three systems and client protocols', async () => {
+test('real content module: sixteen options, every official source, three systems and client protocols', async () => {
   const h = await harness({actualGuides: true}); await h.choose();
-  assert.equal(h.guides.length, 15); assert.equal(h.el('tools').children.length, 15);
+  assert.equal(h.guides.length, 16); assert.equal(h.el('tools').children.length, h.guides.length);
   for (const [index, item] of h.guides.entries()) {
     await h.tool(index);
     assert.equal(h.el('sources').children.length, item.sources.length, `${item.id}: every official source must pass the whitelist`);

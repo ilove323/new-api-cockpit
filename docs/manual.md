@@ -6,7 +6,7 @@
 ## 页面操作
 
 1. 选本人令牌，读取模型，选择要用的模型 ID。
-2. 用工具下拉框选择客户端。列表保留全部十五个客户端，选中后显示完整适用范围和协议。
+2. 从工具下拉框中选择客户端，查看适用范围和协议。
 3. 选择 macOS、Windows 或 Linux / WSL。Claude Code、Codex、CodeBuddy 还可以选择 CLI、桌面或扩展等接入方式，只展示该方式的步骤。
 4. 在对应步骤复制地址、KEY、配置文件或启动命令，保存后到客户端选择模型。
 
@@ -49,6 +49,7 @@
 | --- | --- | --- | --- |
 | Claude Code CLI | Messages | 在同一终端清除 `ANTHROPIC_API_KEY`，将 `ANTHROPIC_BASE_URL` 设为站点根地址、`ANTHROPIC_AUTH_TOKEN` 设为模型 KEY，再启动 Claude | [网关](https://code.claude.com/docs/en/llm-gateway-connect)、[安装](https://code.claude.com/docs/en/setup) |
 | Claude Code VS Code 扩展 | Messages | 在 VS Code **用户设置 JSON** 的 `claudeCode.environmentVariables` 中配置根地址，`ANTHROPIC_AUTH_TOKEN` 填模型 KEY，`ANTHROPIC_API_KEY` 留空 | [扩展](https://code.claude.com/docs/en/vs-code) |
+| [GitHub Copilot（VS Code 内置聊天）](#github-copilot) | Chat / Responses / Messages | Chat: Manage Language Models → Add Models → Custom Endpoint；完整接口地址放在 `chatLanguageModels.json` 的模型对象中 | [微软官方配置](https://code.visualstudio.com/docs/agent-customization/model-providers#add-a-custom-endpoint-model) |
 | Codex CLI / 桌面 / IDE 扩展 | Responses | `/v1`；同一个 `CODEX_HOME` 中的 `config.toml` + `auth.json` | [提供商](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)、[认证](https://learn.chatgpt.com/docs/auth#credential-storage) |
 | WorkBuddy 桌面端 | Chat | 头像 → 设置 → 模型 → 添加模型 → 自定义；在高级配置开启「自定义协议」，接口地址填完整 `/v1/chat/completions` | [模型设置](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model) |
 | Hermes Agent | Chat / Responses / Messages | `config.yaml` 的 `providers.newapi`；OpenAI 用 `/v1`，Messages 用根地址；`transport` 分别为 `chat_completions` / `codex_responses` / `anthropic_messages` | [自定义提供商](https://hermesagent.com/docs/integrations/providers#named-custom-providers) |
@@ -68,6 +69,39 @@
 ### 看图找入口
 
 截图按**当前客户端和协议**显示。点图可在新标签页中看原图；图片随 Cockpit 安装，打开教程不会向第三方网站加载图片。
+
+### GitHub Copilot
+
+在桌面版 VS Code 的 **Copilot 聊天**中使用本站模型，无需安装 Cockpit 余额插件。此设置不替换 Tab 行内补全或语义搜索，也不配置 Claude Code、Codex 扩展。[微软说明](https://code.visualstudio.com/docs/setup/copilot)
+
+1. **启用自带密钥（BYOK）。** 在 VS Code 设置中搜索并启用 `chat.agentHost.byokModels.enabled`（Copilot 会话的实验选项）。使用 Business 或 Enterprise 账号时，组织需允许 **Bring Your Own Language Model Key in VS Code**。[适用条件](https://code.visualstudio.com/docs/agent-customization/model-providers#bring-your-own-language-model-key)
+2. **添加端点。** macOS 按 `⌘⇧P`，Windows、Linux 按 `Ctrl+Shift+P`，执行 `Chat: Manage Language Models`。点右上角 **Add Models → Custom Endpoint**，不要选厂商预设。也可从聊天框的模型选择器点齿轮进入。[管理模型](https://code.visualstudio.com/docs/agent-customization/language-models#manage-language-models)
+
+   ![VS Code 的 Language Models 页面右上角有 Add Models 按钮](../src/new_api_cockpit/static/manual-images/copilot-models.png)
+
+3. **输入密钥。** 在 Cockpit 选择本人令牌、模型和调用协议。为连接起一个容易识别的名称，把「复制 KEY」得到的值粘贴到 VS Code 的 API Key 输入框，不加 `Bearer`，不用 PAT。选择与本页一致的 API Type：
+
+   | VS Code 的 API Type | 模型对象中的 `apiType` | `url`（示例域名，页面自动替换） |
+   | --- | --- | --- |
+   | Chat Completions | `chat-completions` | `https://gateway.example.com/v1/chat/completions` |
+   | Responses | `responses` | `https://gateway.example.com/v1/responses` |
+   | Messages | `messages` | `https://gateway.example.com/v1/messages` |
+
+4. **复制模型 JSON。** 按所选模型和渠道规格填写总上下文窗口、最大输出、工具调用和图片输入。总窗口包含输入和输出，最大输出须小于总窗口。支持工具调用的模型才能在 Agent 中使用。页面不按名称猜测能力，也不把 KEY 写进模型配置。[字段说明](https://code.visualstudio.com/docs/agent-customization/model-providers#custom-endpoint-configuration-reference)
+
+   在 VS Code 自动打开的 `chatLanguageModels.json` 中找到 `"vendor": "customendpoint"` 的对应分组。保留分组的 `apiKey` 密钥引用，将「复制模型 JSON」得到的**单个对象**粘贴到 `models` 数组中。已有同 ID 模型时替换它，其他模型保留。不要覆盖整个文件，不要把对象放到 `settings.json`。手动列出模型时不要在分组上另设 `url`，否则客户端会优先自动发现模型。
+
+5. **验证连接。** 保存文件，新建 Copilot 会话，手动选择本站分组下的模型，不用 Auto。发送一条短消息并到本站使用日志核对，可能计费。如果列表没有更新，重启 VS Code，检查 BYOK 开关、组织策略和工具调用支持。
+6. **更新密钥。** 在 Language Models 中点击本站分组右侧的齿轮，无需重新添加模型。下图是微软的其他供应商示例，只参考齿轮位置。[官方步骤](https://code.visualstudio.com/docs/agent-customization/model-providers#update-model-provider-details)
+
+   ![模型提供商右侧的配置齿轮](../src/new_api_cockpit/static/manual-images/copilot-provider.png)
+
+**常见问题**
+
+- 首轮成功，续问提示找不到 `previous_response_id`：如果 Responses 服务不保存会话，在对应模型对象中设 `"statefulResponses": false`，后续请求将发送完整历史。[Responses 状态说明](https://code.visualstudio.com/docs/agent-customization/model-providers#stateful-responses-api-endpoints)
+- SSH 或 WSL 远程 Agent Host 看不到模型：远程直连需要主机可访问的公开 HTTPS 地址。启用 `chat.agentHost.byokModels.directEndpoints.enabled` 会向 Agent Host 提供密钥，仅对可信主机考虑开启。[远程连接要求](https://code.visualstudio.com/docs/agent-customization/model-providers#bring-your-own-language-model-key)
+
+### 其他客户端
 
 <details>
 <summary>DeepSeek Harness：自定义提供商入口与 API 地址</summary>
@@ -123,6 +157,7 @@
 | 客户端 | macOS | Windows 原生 | Linux / WSL |
 | --- | --- | --- | --- |
 | Claude Code | CLI / 扩展 | CLI / 扩展，命令用 PowerShell | CLI / 扩展 |
+| GitHub Copilot | VS Code 桌面端 | VS Code 桌面端 | VS Code 桌面端；远程 Agent Host 另见[远程连接说明](#github-copilot) |
 | Codex | CLI / 桌面 / IDE | CLI / 桌面 / IDE | CLI / IDE；[桌面版为预览](https://learn.chatgpt.com/docs/linux/linux-app) |
 | WorkBuddy | 官方桌面版 | 官方桌面版 | 按官方[统信 UOS](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Installation-UOS-Guide) / 银河麒麟说明，不概括为任意发行版 |
 | Hermes Agent | CLI | [原生安装](https://github.com/NousResearch/hermes-agent#quick-install)，不强制 WSL | CLI；WSL 使用 Linux 用户目录 |
@@ -161,6 +196,7 @@ macOS/Linux 将含 KEY 的文件设为 `600`；Windows 限本人访问，不放�
 | --- | --- |
 | Claude Code CLI | 第 2 步：当前终端连接；第 3 步：本次启动命令 |
 | Claude Code VS Code 扩展 | 第 3 步：用户 settings.json 只配置网关地址和认证信息，不写入模型 ID |
+| GitHub Copilot | 第 3 步：VS Code 的密钥输入框和 API 类型；第 4 步：填写模型规格，复制单个模型对象到 `chatLanguageModels.json` 的 `models` 数组 |
 | Codex CLI | 第 2 步：config.toml；第 3 步：auth.json；第 5 步：启动命令 |
 | Codex 桌面 / IDE | 第 2、3 步：两个文件；第 5 步：相应界面的重启和选模说明，不显示 CLI 启动命令 |
 | WorkBuddy | 第 2 步：供应商；第 3 步：完整 URL、KEY 和模型 |
@@ -253,8 +289,8 @@ API 调试器不允许执行这三个接口；无新增数据库表、权限、�
 
 ## 本地验证
 
-- 纯配置生成与 DOM 用例覆盖三系统、所有接入方式及已启用协议，含 CC Switch 两个目标共 120 种组合；单独检查地址、文件路径、JSON/TOML/YAML、字面值转义和每一步的片段放置。
-- 离线浏览器 `tests/browser/manual-regression.cjs` 使用真实模板和资源，覆盖桌面 / 手机布局、十五个工具下拉项、逐字段复制、KEY 不回显，以及切换时不增加上游请求。
-- 上述验证不安装或启动十五个真实客户端，不调用真实模型，不等同于逐客户端真实网关验收。
+- 纯配置生成与 DOM 用例覆盖三系统、所有接入方式及已启用协议，含 CC Switch 两个目标共 129 种组合；单独检查地址、文件路径、JSON/TOML/YAML、字面值转义和每一步的片段放置。
+- 离线浏览器 `tests/browser/manual-regression.cjs` 使用真实模板和资源，覆盖桌面 / 手机布局、16 个工具下拉项、逐字段复制、KEY 不回显，以及切换时不增加上游请求。
+- 上述验证不安装或启动真实客户端，不调用真实模型，不等同于逐客户端真实网关验收。
 
-TRAE、DeepSeek Harness、CC Switch 的六张官方截图均为同源静态资源，来源和许可见 [NOTICE](../NOTICE)。
+GitHub Copilot、TRAE、DeepSeek Harness、CC Switch 的八张官方截图均为同源静态资源，来源和许可见 [NOTICE](../NOTICE)。

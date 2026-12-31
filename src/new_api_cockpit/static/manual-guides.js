@@ -200,6 +200,87 @@
       ]
     },
     {
+      "id": "github-copilot",
+      "title": "GitHub Copilot",
+      "scope": "VS Code 内置聊天 / 自定义端点",
+      "description": "用本站 KEY 在 VS Code 的 Copilot 聊天中选用模型。此配置不接管 Tab 行内补全，无需安装 Cockpit 余额插件。",
+      "protocols": ["chat", "responses", "anthropic"],
+      "defaultProtocol": "chat",
+      "platforms": ["macos", "windows", "linux"],
+      "checkedAt": "2027-01-01",
+      "installURL": "https://code.visualstudio.com/docs/setup/copilot",
+      "steps": [
+        {
+          "title": "允许 Copilot 使用自己的模型",
+          "route": "VS Code 设置 → 搜索 chat.agentHost.byokModels.enabled → 启用",
+          "body": "在桌面版 VS Code 打开聊天，选择 Copilot。使用 Copilot 会话时开启上面的实验选项。若使用公司管理的 Business 或 Enterprise 账号，还需要组织允许自带模型密钥（BYOK）。",
+          "reference": {
+            "title": "查看自带密钥的要求",
+            "url": "https://code.visualstudio.com/docs/agent-customization/model-providers#bring-your-own-language-model-key"
+          }
+        },
+        {
+          "title": "添加自定义端点",
+          "route": "Chat: Manage Language Models → Add Models → Custom Endpoint",
+          "body": "按 {commandPalette} 打开命令面板，运行上面的命令。也可从聊天框的模型菜单点齿轮进入。添加本站网关时请选 Custom Endpoint，不选 OpenAI 或 Anthropic 官方服务。",
+          "image": {
+            "src": "/cockpit/static/manual-images/copilot-models.png",
+            "width": 2062,
+            "height": 790,
+            "alt": "VS Code 的 Language Models 页面，右上角有 Add Models 按钮",
+            "caption": "点击右上角的 Add Models…，再选 Custom Endpoint。",
+            "source": "https://code.visualstudio.com/docs/agent-customization/language-models#manage-language-models"
+          }
+        },
+        {
+          "title": "在 VS Code 的输入框里填 KEY",
+          "body": "分组名和显示名可自定，方便在聊天时找到本站。用「复制 KEY」把模型 KEY 粘贴到 API Key 输入框，不加 Bearer 前缀。API Type 选下面这一项。已有同一连接时直接编辑，换 KEY 可看最后一步。",
+          "snippets": [0],
+          "reference": {
+            "title": "官方自定义端点步骤",
+            "url": "https://code.visualstudio.com/docs/agent-customization/model-providers#add-a-custom-endpoint-model"
+          }
+        },
+        {
+          "title": "配置所选模型",
+          "route": "chatLanguageModels.json → vendor 为 customendpoint 的分组 → models 数组",
+          "body": "填好下方四项规格后，点「复制模型 JSON」。在 VS Code 自动打开的文件里，将对象放进 models 数组；已有示例或同 ID 对象时替换它，保留其他模型和 apiKey 引用。不要覆盖整个文件，也不要粘贴到 settings.json。",
+          "snippets": [1],
+          "reference": {
+            "title": "查看字段和上下文窗口说明",
+            "url": "https://code.visualstudio.com/docs/agent-customization/model-providers#custom-endpoint-configuration-reference"
+          }
+        },
+        {
+          "title": "选择模型并验证",
+          "route": "聊天 → 新建 Copilot 会话 → 模型选择器 → 本站分组",
+          "body": "保存文件，在模型菜单中手动选中所加模型，不用 Auto。若未出现，重启 VS Code，检查 BYOK 开关和组织策略。Agent 需要模型和渠道都支持工具调用。发一条短消息后到本站使用日志核对，实际调用可能计费。"
+        },
+        {
+          "title": "更换 KEY 或排查连接",
+          "body": "重新运行 Chat: Manage Language Models，点击本站分组右侧的齿轮更换 KEY。401 检查密钥和有效期；404 检查 apiType 和完整地址，路径中只应有一个 /v1。",
+          "image": {
+            "src": "/cockpit/static/manual-images/copilot-provider.png",
+            "width": 1713,
+            "height": 489,
+            "alt": "VS Code 模型提供商一行最右侧的齿轮",
+            "caption": "微软示例图：在你创建的分组上找齿轮，图中供应商仅作示意。",
+            "source": "https://code.visualstudio.com/docs/agent-customization/model-providers#update-model-provider-details"
+          }
+        }
+      ],
+      "notes": [
+        "这里使用模型 KEY，不使用 GitHub 访问令牌或本站用户 PAT。VS Code 保存密钥，模型 JSON 不含 KEY。",
+        "手动配置模型时只在模型对象内填写 url。如果分组也设置了 url，VS Code 会改用自动发现，忽略 models 列表。",
+        "使用 SSH、WSL 等远程 Agent Host 时，只有受信任的主机才考虑开启 chat.agentHost.byokModels.directEndpoints.enabled。远程主机会收到密钥并直接调用网关，要求可访问的公开 HTTPS 地址。"
+      ],
+      "sources": [
+        {"title": "VS Code：自带密钥与自定义端点", "url": "https://code.visualstudio.com/docs/agent-customization/model-providers"},
+        {"title": "VS Code：选择和管理聊天模型（图文）", "url": "https://code.visualstudio.com/docs/agent-customization/language-models"},
+        {"title": "VS Code：启用 GitHub Copilot", "url": "https://code.visualstudio.com/docs/setup/copilot"}
+      ]
+    },
+    {
       "id": "workbuddy",
       "title": "WorkBuddy",
       "description": "WorkBuddy 桌面端：用可视化自定义模型连接 OpenAI Chat。",
@@ -1278,6 +1359,7 @@
   function paths(os) {
     const home = os === 'windows' ? '%USERPROFILE%\\' : '~/';
     return {
+      commandPalette: os === 'macos' ? '⌘⇧P' : 'Ctrl+Shift+P',
       codexDir: home + '.codex', hermesFile: home + '.hermes' + (os === 'windows' ? '\\' : '/') + 'config.yaml',
       piFile: home + '.pi' + (os === 'windows' ? '\\agent\\' : '/agent/') + 'models.json',
       buddyFile: home + '.codebuddy' + (os === 'windows' ? '\\' : '/') + 'models.json',
@@ -1329,6 +1411,9 @@
         + '在新会话的模型菜单中选择模型。若找不到自定义别名，可切换到 CLI 教程，用 --model 指定本次会话。'};
       steps[5] = {title: '确认连接', body: '手动发送一条短消息，到本站使用日志核对模型。没有请求时，检查当前提供商是否为 newapi，配置目录是否正确。'};
     }
+    if (id === 'github-copilot' && protocol === 'responses') {
+      steps[5].body += '若首轮成功、续问却提示找不到 previous_response_id，确认服务不保存会话后，可在模型对象中加入 "statefulResponses": false。';
+    }
     if (id === 'cc-switch') {
       const target = options.target ?? 'claude-code';
       const direct = ccDirect(target, protocol);
@@ -1367,6 +1452,7 @@
     result.platformHint = os === 'windows' ? 'Windows 原生；本页命令使用 PowerShell。WSL 内运行请选择 Linux。'
       : os === 'macos' ? 'macOS；终端命令使用 Bash / Zsh，桌面启动不继承另一个终端的环境变量。'
         : 'Linux；选择客户端提供的发行版和架构，终端使用 Bash。';
+    if (id === 'github-copilot') result.platformHint = '在 VS Code 桌面端操作。用 ' + values.commandPalette + ' 打开命令面板，无需执行终端命令。';
     if (id === 'workbuddy') result.platformHint = {
       macos: 'macOS：按芯片选择 ARM64 或 x64 安装包，拖到「应用程序」。',
       windows: 'Windows：下载安装包，双击运行安装程序。',
@@ -1377,8 +1463,9 @@
     return result;
   }
 
+  const endpointPaths = {chat: '/v1/chat/completions', responses: '/v1/responses', anthropic: '/v1/messages'};
   function curlText(origin, model, key, platform, protocol) {
-    const path = {chat: '/v1/chat/completions', responses: '/v1/responses', anthropic: '/v1/messages'}[protocol];
+    const path = endpointPaths[protocol];
     const payload = protocol === 'responses' ? {model, input: '你好'}
       : {model, ...(protocol === 'anthropic' ? {max_tokens: 1024} : {}), messages: [{role: 'user', content: '你好'}]};
     const headers = ['Content-Type: application/json', protocol === 'anthropic' ? 'x-api-key: ' + key : 'Authorization: Bearer ' + key];
@@ -1430,6 +1517,17 @@
             json({auth_mode: 'apikey', OPENAI_API_KEY: key}), true, filePaths.codexDir + (os === 'windows' ? '\\' : '/') + 'auth.json'),
           ...(selected.variant === 'cli' ? [launch('codex', model, platform)] : []),
         ];
+      case 'github-copilot': {
+        const apiType = {chat: 'chat-completions', responses: 'responses', anthropic: 'messages'}[protocol];
+        const group = 'New API · ' + new URL(origin).host;
+        const entry = {id: model, name: model, apiType, url: origin + endpointPaths[protocol]};
+        const [connection] = fields('GitHub Copilot · Custom Endpoint', [
+          ['分组名 / 显示名', group], ['API Key', key, true],
+          ['API Type', {chat: 'Chat Completions', responses: 'Responses', anthropic: 'Messages'}[protocol]],
+        ]);
+        const [modelFields] = fields('chatLanguageModels.json · models[]', Object.entries(entry));
+        return [connection, {...modelFields, title: 'chatLanguageModels.json · 单个模型对象', copilotModel: entry}];
+      }
       case 'workbuddy':
         return [...fields('WorkBuddy · 供应商', [['供应商', '自定义 / Custom']]),
           ...fields('WorkBuddy · 自定义模型（完整 URL）', [
