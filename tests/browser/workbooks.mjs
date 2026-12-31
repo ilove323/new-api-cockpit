@@ -40,7 +40,8 @@ try {
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '906.25');
   await page.locator('[data-detail-currency="USD"]').click();
   assert.equal(await page.locator('#totals [data-column=amount]').innerText(), '125');
-  assert.equal(await page.locator('#rows [data-column=billing_method]').first().innerText(), '倍率计费');
+  // The web table folds billing into the amount; verify() checks the XLSX columns separately.
+  assert.equal(await page.locator('[data-column-toggle="billing_method"], #usage-table [data-column="billing_method"]').count(), 0);
   const cost = page.locator('#rows [data-column=amount]').first();
   await cost.focus();
   const formula = page.locator('#money-tooltip');
@@ -50,6 +51,9 @@ try {
   await cost.press('Enter');
   assert.equal(await formula.locator('summary:focus').count(),1);
   await page.keyboard.press('Enter');
+  const method = formula.locator('.bill-rule').filter({hasText:'计费方式'}).locator('strong');
+  await method.waitFor({state:'visible'});
+  assert.equal(await method.innerText(), '倍率计费 · Token');
   assert.match(await formula.locator('.bill-formula').innerText(),/计价输入 10 × 2 \+ 输出 2 × 10/);
   await page.keyboard.press('Escape');
   // Unsubmitted edits must not leak into either workbook.
